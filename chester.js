@@ -83,7 +83,9 @@ async function sendPromptToAI(promptLines) {
 
 	try {
 		const { text, model } = await llm.chat(messages, {
-			max_tokens: 8192,
+			// Reasoning tokens count against this, and a reply must finish inside
+			// llm.js's per-model time limit (about 80-100 tokens/s on free models).
+			max_tokens: 2048,
 			temperature: 1,
 		});
 		analytics.recordLlmCall(true, model).catch(() => { });

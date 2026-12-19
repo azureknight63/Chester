@@ -86,6 +86,40 @@ describe('filtering — text-only output', () => {
     });
 });
 
+describe('filtering — chat-capable models only', () => {
+    // Real shape from OpenRouter: "constrained decoding" tool-call models list
+    // only tools/tool_choice and answer a plain chat request with HTTP 400.
+    const TOOL_ONLY = makeModel({
+        id: 'scaledown/toolcall-fast:free', created: 9_999_999_999,
+        supported_parameters: ['tool_choice', 'tools'],
+    });
+    const CHATTY = makeModel({
+        id: 'vendor/chatty', created: 1_000,
+        supported_parameters: ['max_tokens', 'temperature', 'reasoning'],
+    });
+
+    test('tool-only model is excluded even though it is the newest', async () => {
+        mockFetches([], [TOOL_ONLY, CHATTY]);
+        expect(await load().refreshModels()).toEqual(['vendor/chatty']);
+    });
+
+    test('throws when the only free models are tool-only', async () => {
+        mockFetches([], [TOOL_ONLY]);
+        await expect(load().refreshModels()).rejects.toThrow('No suitable free text-only models found.');
+    });
+
+    test('a model that lists max_completion_tokens instead of max_tokens is kept', async () => {
+        const m = makeModel({ id: 'vendor/completion-only', supported_parameters: ['max_completion_tokens'] });
+        mockFetches([], [m]);
+        expect(await load().refreshModels()).toEqual(['vendor/completion-only']);
+    });
+
+    test('a model with no supported_parameters field is kept', async () => {
+        mockFetches([], [MODEL_A]);
+        expect(await load().refreshModels()).toEqual(['vendor/model-a']);
+    });
+});
+
 describe('rankModels — sort order', () => {
     test('roleplay-tagged model sorts before a newer untagged model', async () => {
         const rp = makeModel({ id: 'vendor/rp', created: 1_000 });
@@ -121,12 +155,12 @@ describe('rankModels — sort order', () => {
         expect((await load().refreshModels())[0]).toBe('vendor/alpha');
     });
 
-    test('result is capped at 5 models', async () => {
-        const models = Array.from({ length: 10 }, (_, i) =>
+    test('result is capped at 8 models', async () => {
+        const models = Array.from({ length: 12 }, (_, i) =>
             makeModel({ id: `vendor/model-${i}`, created: i }),
         );
         mockFetches([], models);
-        expect(await load().refreshModels()).toHaveLength(5);
+        expect(await load().refreshModels()).toHaveLength(8);
     });
 });
 
@@ -158,9 +192,29 @@ describe('writeCache — atomic write', () => {
     });
 });
 
+describe('cache — versioning', () => {
+    test('a cache written by older ranking rules (no version) is ignored and refetched', async () => {
+        fs.readFileSync.mockReturnValue(JSON.stringify({
+            fetchedAt: Date.now() - 1_000, models: ['scaledown/toolcall-fast:free'],
+        }));
+        mockFetches([], [MODEL_A]);
+        expect(await load().getFreeModels()).toEqual(['vendor/model-a']);
+        expect(axios.get).toHaveBeenCalledTimes(2);
+    });
+
+    test('refreshed lists are written to disk with the current version', async () => {
+        mockFetches([], [MODEL_A]);
+        await load().refreshModels();
+        const written = JSON.parse(fs.writeFileSync.mock.calls[0][1]);
+        expect(written.version).toBe(2);
+        expect(written.models).toEqual(['vendor/model-a']);
+    });
+});
+
 describe('cache — isCacheValid', () => {
     function makeCache(overrides = {}) {
         return JSON.stringify({
+            version: 2,
             fetchedAt: Date.now() - 1_000,
             models: ['vendor/model-a'],
             ...overrides,
@@ -214,8 +268,8 @@ describe('in-memory cache', () => {
 
     test('clearMemoryCache forces disk re-check on next call', async () => {
         fs.readFileSync
-            .mockReturnValueOnce(JSON.stringify({ fetchedAt: Date.now() - 100, models: ['vendor/first'] }))
-            .mockReturnValueOnce(JSON.stringify({ fetchedAt: Date.now() - 100, models: ['vendor/second'] }));
+            .mockReturnValueOnce(JSON.stringify({ version: 2, fetchedAt: Date.now() - 100, models: ['vendor/first'] }))
+            .mockReturnValueOnce(JSON.stringify({ version: 2, fetchedAt: Date.now() - 100, models: ['vendor/second'] }));
         const { getFreeModels, clearMemoryCache } = load();
         const first = await getFreeModels();
         clearMemoryCache();

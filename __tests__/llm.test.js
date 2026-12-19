@@ -17,7 +17,7 @@ let cron;
 let modelManager;
 
 const FREE_MODELS = ['vendor/roleplay-model', 'vendor/general-model'];
-const FALLBACK_MODEL = 'mistralai/mistral-7b-instruct:free';
+const FALLBACK_MODEL = 'vendor/hard-fallback';
 
 const chatOk = (text) => ({
     data: { choices: [{ message: { content: text } }] },
@@ -44,7 +44,13 @@ beforeEach(() => {
     modelManager = require('../modelManager');
     process.env.OPENROUTER_API_KEY = 'test-key';
     process.env.OPENROUTER_FALLBACK_MODEL = FALLBACK_MODEL;
+    process.env.LLM_HEALTH_FILE = 'off';   // keep the failure memory in-process unless a test opts in
     modelManager.getFreeModels.mockResolvedValue([...FREE_MODELS]);
+});
+
+afterEach(() => {
+    for (const k of ['LLM_REASONING_EFFORT', 'LLM_TIMEOUT_MS', 'LLM_TOTAL_TIMEOUT_MS', 'LLM_HEALTH_FILE']) delete process.env[k];
+    jest.restoreAllMocks();
 });
 
 describe('daily refresh cron', () => {
@@ -107,6 +113,29 @@ describe('callModel — request body', () => {
         mockClient(post);
         await load().chat(messages);
         expect(post.mock.calls[0][1].messages).toEqual(messages);
+    });
+});
+
+describe('callModel — reasoning effort', () => {
+    const run = async () => {
+        const post = jest.fn().mockResolvedValue(chatOk('hello'));
+        mockClient(post);
+        await load().chat([{ role: 'user', content: 'hi' }]);
+        return post.mock.calls[0][1];
+    };
+
+    test('asks for low reasoning effort by default', async () => {
+        expect((await run()).reasoning).toEqual({ effort: 'low' });
+    });
+
+    test('LLM_REASONING_EFFORT overrides the effort', async () => {
+        process.env.LLM_REASONING_EFFORT = 'Medium';
+        expect((await run()).reasoning).toEqual({ effort: 'medium' });
+    });
+
+    test.each(['off', 'none', ''])('LLM_REASONING_EFFORT=%p sends no reasoning parameter', async (v) => {
+        process.env.LLM_REASONING_EFFORT = v;
+        expect((await run()).reasoning).toBeUndefined();
     });
 });
 
@@ -184,6 +213,199 @@ describe('chat() — waterfall fallback', () => {
         const result = await load().chat([{ role: 'user', content: 'hi' }]);
         expect(result.model).toBe(FALLBACK_MODEL);
         expect(post).toHaveBeenCalledTimes(1);
+    });
+});
+
+describe('chat() — hard time limits', () => {
+    // A post() that never answers on its own but honours the AbortSignal, as axios does.
+    const hang = (_url, _body, config) => new Promise((_, reject) => {
+        config.signal.addEventListener('abort', () => reject(Object.assign(new Error('canceled'), { code: 'ERR_CANCELED' })));
+    });
+
+    test('every request carries an abort signal', async () => {
+        const post = jest.fn().mockResolvedValue(chatOk('hello'));
+        mockClient(post);
+        await load().chat([{ role: 'user', content: 'hi' }]);
+        expect(post.mock.calls[0][2].signal).toBeInstanceOf(AbortSignal);
+    });
+
+    test('a model that never replies is abandoned after LLM_TIMEOUT_MS and the next one is used', async () => {
+        process.env.LLM_TIMEOUT_MS = '60';
+        const post = jest.fn()
+            .mockImplementationOnce(hang)
+            .mockResolvedValueOnce(chatOk('Second model to the rescue.'));
+        mockClient(post);
+        const started = Date.now();
+        const result = await load().chat([{ role: 'user', content: 'hi' }]);
+        expect(result).toEqual({ text: 'Second model to the rescue.', model: FREE_MODELS[1] });
+        expect(Date.now() - started).toBeLessThan(2000);
+    });
+
+    test('the timeout is reported as such rather than as a generic cancel', async () => {
+        process.env.LLM_TIMEOUT_MS = '40';
+        mockClient(jest.fn().mockImplementation(hang));
+        await expect(load().chat([{ role: 'user', content: 'hi' }])).rejects.toThrow(/no reply within/);
+    });
+
+    test('gives up without calling any model once the overall budget is too small', async () => {
+        process.env.LLM_TOTAL_TIMEOUT_MS = '1000';
+        const post = jest.fn().mockResolvedValue(chatOk('never sent'));
+        mockClient(post);
+        await expect(load().chat([{ role: 'user', content: 'hi' }])).rejects.toThrow(/overall limit reached/);
+        expect(post).not.toHaveBeenCalled();
+    });
+});
+
+describe('chat() — remembering recent failures', () => {
+    const triedModels = (post) => post.mock.calls.map((c) => c[1].model);
+
+    test('a model that just failed is tried last on the next call', async () => {
+        const post = jest.fn()
+            .mockRejectedValueOnce(apiErr('too many requests'))       // call 1: model 0 fails
+            .mockResolvedValueOnce(chatOk('from model 1'))            // call 1: model 1 answers
+            .mockResolvedValue(chatOk('from model 1 again'));         // call 2
+        mockClient(post);
+        const { chat } = load();
+        await chat([{ role: 'user', content: 'one' }]);
+        await chat([{ role: 'user', content: 'two' }]);
+        expect(triedModels(post)).toEqual([FREE_MODELS[0], FREE_MODELS[1], FREE_MODELS[1]]);
+    });
+
+    test('a failed model is still tried as a last resort', async () => {
+        const post = jest.fn().mockRejectedValue(apiErr('down'));
+        mockClient(post);
+        const { chat } = load();
+        await expect(chat([{ role: 'user', content: 'one' }])).rejects.toThrow('All models exhausted');
+        await expect(chat([{ role: 'user', content: 'two' }])).rejects.toThrow('All models exhausted');
+        expect(post).toHaveBeenCalledTimes(6);
+    });
+
+    test('a model that succeeds again is restored to the front', async () => {
+        const [A] = FREE_MODELS;
+        const post = jest.fn()
+            .mockRejectedValueOnce(apiErr('blip'))          // call 1: A fails
+            .mockResolvedValueOnce(chatOk('B answers'))     // call 1: B answers; A now cooling
+            .mockRejectedValueOnce(apiErr('B down'))        // call 2: B (healthy models go first)
+            .mockRejectedValueOnce(apiErr('fallback down')) // call 2: the hard fallback
+            .mockResolvedValueOnce(chatOk('A is back'))     // call 2: A, tried last, succeeds
+            .mockResolvedValue(chatOk('ok'));               // call 3
+        mockClient(post);
+        const { chat } = load();
+        await chat([{ role: 'user', content: 'one' }]);
+        const second = await chat([{ role: 'user', content: 'two' }]);
+        expect(second.model).toBe(A);
+        post.mockClear();
+        await chat([{ role: 'user', content: 'three' }]);
+        expect(triedModels(post)[0]).toBe(A);               // success cleared A's cooldown
+    });
+
+    test('an empty reply that hit the token limit is explained as spent reasoning', async () => {
+        const post = jest.fn().mockResolvedValue({
+            data: { choices: [{ finish_reason: 'length', message: { content: '' } }] },
+        });
+        mockClient(post);
+        await expect(load().chat([{ role: 'user', content: 'hi' }])).rejects.toThrow(/ran out of tokens/);
+    });
+});
+
+describe('chat() — rest periods grow while a model keeps failing', () => {
+    const MIN = 60_000;
+    const triedModels = (post) => post.mock.calls.map((c) => c[1].model);
+    const timeout = () => Object.assign(new Error('no reply within 30s'), { code: 'LLM_TIMEOUT' });
+
+    // FREE_MODELS[0] always fails; the other models answer. Returns the models tried by one call.
+    async function oneCall(chat, post) {
+        post.mockClear();
+        post.mockImplementation(async (_u, body) => {
+            if (body.model === FREE_MODELS[0]) throw timeout();
+            return chatOk('ok');
+        });
+        await chat([{ role: 'user', content: 'hi' }]);
+        return triedModels(post);
+    }
+
+    test('first failure rests 30 min, the second 1 h, the third 2 h', async () => {
+        let now = 1_000_000_000_000;
+        jest.spyOn(Date, 'now').mockImplementation(() => now);
+        const post = jest.fn();
+        mockClient(post);
+        const { chat } = load();
+
+        expect(await oneCall(chat, post)).toEqual([FREE_MODELS[0], FREE_MODELS[1]]);   // fails -> rests 30 min
+        now += 29 * MIN;
+        expect(await oneCall(chat, post)).toEqual([FREE_MODELS[1]]);                   // still resting
+        now += 2 * MIN;                                                                // 31 min in: rested
+        expect(await oneCall(chat, post)).toEqual([FREE_MODELS[0], FREE_MODELS[1]]);   // fails again -> rests 1 h
+        now += 59 * MIN;
+        expect(await oneCall(chat, post)).toEqual([FREE_MODELS[1]]);
+        now += 2 * MIN;
+        expect(await oneCall(chat, post)).toEqual([FREE_MODELS[0], FREE_MODELS[1]]);   // third failure -> rests 2 h
+        now += 119 * MIN;
+        expect(await oneCall(chat, post)).toEqual([FREE_MODELS[1]]);
+    });
+
+    test('rate limits (429) rest for only a minute', async () => {
+        let now = 1_000_000_000_000;
+        jest.spyOn(Date, 'now').mockImplementation(() => now);
+        const post = jest.fn().mockRejectedValueOnce(apiErr('slow down', 429)).mockResolvedValue(chatOk('ok'));
+        mockClient(post);
+        const { chat } = load();
+        await chat([{ role: 'user', content: 'one' }]);
+        post.mockClear();
+        now += 61_000;
+        await chat([{ role: 'user', content: 'two' }]);
+        expect(triedModels(post)[0]).toBe(FREE_MODELS[0]);                             // back in its place
+    });
+
+    test('failures are remembered across a restart when a health file is configured', async () => {
+        const fs = require('fs');
+        const os = require('os');
+        const file = require('path').join(fs.mkdtempSync(require('path').join(os.tmpdir(), 'chester-health-')), 'h.json');
+        process.env.LLM_HEALTH_FILE = file;
+        try {
+            const post1 = jest.fn();
+            mockClient(post1);
+            expect(await oneCall(load().chat, post1)).toEqual([FREE_MODELS[0], FREE_MODELS[1]]);
+            expect(JSON.parse(fs.readFileSync(file, 'utf8'))[FREE_MODELS[0]].failures).toBe(1);
+
+            // "Restart": fresh module instance, same file.
+            jest.resetModules();
+            axios = require('axios');
+            modelManager = require('../modelManager');
+            modelManager.getFreeModels.mockResolvedValue([...FREE_MODELS]);
+            const post2 = jest.fn();
+            mockClient(post2);
+            expect(await oneCall(load().chat, post2)).toEqual([FREE_MODELS[1]]);       // goes straight to the good model
+        } finally {
+            fs.rmSync(require('path').dirname(file), { recursive: true, force: true });
+        }
+    });
+
+    test('a corrupt health file is ignored', async () => {
+        const fs = require('fs');
+        const os = require('os');
+        const dir = fs.mkdtempSync(require('path').join(os.tmpdir(), 'chester-health-'));
+        const file = require('path').join(dir, 'h.json');
+        fs.writeFileSync(file, '{ not json');
+        process.env.LLM_HEALTH_FILE = file;
+        try {
+            const post = jest.fn().mockResolvedValue(chatOk('fine'));
+            mockClient(post);
+            expect((await load().chat([{ role: 'user', content: 'hi' }])).model).toBe(FREE_MODELS[0]);
+        } finally {
+            fs.rmSync(dir, { recursive: true, force: true });
+        }
+    });
+});
+
+describe('default fallback model', () => {
+    test('is openrouter/free when OPENROUTER_FALLBACK_MODEL is not set', async () => {
+        delete process.env.OPENROUTER_FALLBACK_MODEL;
+        modelManager.getFreeModels.mockRejectedValue(new Error('down'));
+        const post = jest.fn().mockResolvedValue(chatOk('ok'));
+        mockClient(post);
+        const result = await load().chat([{ role: 'user', content: 'hi' }]);
+        expect(result.model).toBe('openrouter/free');
     });
 });
 
