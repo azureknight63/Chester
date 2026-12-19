@@ -5,21 +5,30 @@
  * OpenAI-compatible chat-completions dialect, so adding a host is one entry
  * here and nothing in llm.js.
  *
- * Which hosts are used is an explicit opt-in:
+ * Hosts are tried fastest first (DEFAULT_PROVIDERS below). A host with no API key
+ * is skipped without being contacted, so keys can be added one at a time, and a
+ * deployment that only has OpenRouter's key behaves exactly as it did before the
+ * other hosts existed.
  *
- *   LLM_PROVIDERS=groq,cerebras,openrouter   ordered, first is tried first
+ * LLM_PROVIDERS overrides the order or restricts the set, and doubles as the
+ * off-switch (LLM_PROVIDERS=openrouter goes back to OpenRouter alone):
  *
- * Unset (the default) means OpenRouter only, exactly as before this existed.
- * A key sitting in `.env` is not consent to use a provider, so a host that is
- * not listed is never contacted. A host that IS listed but has no key is skipped
- * quietly rather than failing every request, so keys can be added one at a time.
+ *   LLM_PROVIDERS=cerebras,groq,openrouter   ordered, first is tried first
+ *
+ * A host that is listed there but has no key is reported once, as that is
+ * probably a mistake; a host that is only in the default order is skipped silently.
  *
  * Design follows the multi-provider chain in the Heart of Virtue project.
  */
 
 'use strict';
 
-const DEFAULT_PROVIDERS = ['openrouter'];
+// Fastest first. Measured from the production server (5 identical Chester-style
+// requests): Groq answered in 0.26-0.51 s (median 0.44 s); OpenRouter's free
+// models took 5-20 s when they answered at all. Cerebras is built for speed too
+// but its free tier returned 402 until billing is added, so it could not be timed;
+// reorder with LLM_PROVIDERS once it has been.
+const DEFAULT_PROVIDERS = ['groq', 'cerebras', 'openrouter'];
 
 // OpenRouter's own router for free models: it picks one that is currently
 // available, so unlike a pinned model id it can't be retired out from under us.
@@ -73,15 +82,17 @@ const REASONING_KEYS = new Set(
 );
 
 /**
- * The ordered provider names asked for by LLM_PROVIDERS (case-insensitive,
- * duplicates dropped). Unset or blank means the default. Unknown names are
+ * The ordered provider names to use: LLM_PROVIDERS (case-insensitive, duplicates
+ * dropped), or the default order when it is unset or blank. Unknown names are
  * returned separately so the caller can warn about a typo instead of guessing.
+ * `explicit` says whether the operator named the providers, which decides how
+ * loudly a missing key is reported.
  *
- * @returns {{ names: string[], unknown: string[] }}
+ * @returns {{ names: string[], unknown: string[], explicit: boolean }}
  */
 function requestedProviders(env = process.env) {
   const raw = (env.LLM_PROVIDERS ?? '').trim();
-  if (!raw) return { names: [...DEFAULT_PROVIDERS], unknown: [] };
+  if (!raw) return { names: [...DEFAULT_PROVIDERS], unknown: [], explicit: false };
 
   const names = [];
   const unknown = [];
@@ -91,7 +102,7 @@ function requestedProviders(env = process.env) {
     if (!PROVIDERS[name]) { if (!unknown.includes(name)) unknown.push(name); continue; }
     if (!names.includes(name)) names.push(name);
   }
-  return { names, unknown };
+  return { names, unknown, explicit: true };
 }
 
 /** OpenRouter's last-resort model: OPENROUTER_FALLBACK_MODEL, else the free router. */

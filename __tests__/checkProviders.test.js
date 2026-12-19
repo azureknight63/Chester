@@ -3,8 +3,10 @@
 const { checkProvider, checkAll, catalogueIds, render } = require('../tools/check-providers');
 
 const catalogue = (...ids) => ({ data: { data: ids.map((id) => ({ id })) } });
-const httpError = (status) => Object.assign(new Error(`HTTP ${status}`), { response: { status } });
-const fakeHttp = (impl) => ({ get: jest.fn(impl) });
+const httpError = (status, message) => Object.assign(new Error(`HTTP ${status}`), {
+  response: { status, data: message ? { error: { message } } : undefined },
+});
+const fakeHttp = (impl, post = async () => ({ data: {} })) => ({ get: jest.fn(impl), post: jest.fn(post) });
 
 const ENV = { GROQ_API_KEY: 'gsk-secret', CEREBRAS_API_KEY: 'csk-secret', OPENROUTER_API_KEY: 'or-secret' };
 
@@ -117,11 +119,77 @@ describe('checkProvider', () => {
   });
 });
 
+describe('checkProvider --probe (one real request)', () => {
+  const served = async () => catalogue('gpt-oss-120b');
+
+  test('without --probe no inference request is ever sent', async () => {
+    const http = fakeHttp(served);
+    await checkProvider('cerebras', { env: ENV, http });
+    expect(http.post).not.toHaveBeenCalled();
+  });
+
+  test('with --probe a tiny request is sent to the provider with its own key and dialect', async () => {
+    const http = fakeHttp(served);
+    const r = await checkProvider('cerebras', { env: ENV, http, probe: true });
+    expect(r).toMatchObject({ ok: true, state: 'ok' });
+    expect(r.detail).toContain('a real request succeeded');
+    const [url, body, config] = http.post.mock.calls[0];
+    expect(url).toBe('https://api.cerebras.ai/v1/chat/completions');
+    expect(body).toMatchObject({ model: 'gpt-oss-120b', max_tokens: 64, reasoning_effort: 'low' });
+    expect(config.headers.Authorization).toBe('Bearer csk-secret');
+  });
+
+  test('402 on the real request is reported even though the catalogue was readable', async () => {
+    const http = fakeHttp(served, async () => { throw httpError(402, 'Payment required to access this resource.'); });
+    const r = await checkProvider('cerebras', { env: ENV, http, probe: true });
+    expect(r).toMatchObject({ ok: false, state: 'no-quota' });
+    expect(r.detail).toMatch(/billing is needed.*Payment required/);
+  });
+
+  test('429 on the real request is reported with the host message', async () => {
+    const http = fakeHttp(async () => catalogue('openrouter/free'), async () => { throw httpError(429, 'Rate limit exceeded: free-models-per-day'); });
+    const r = await checkProvider('openrouter', { env: ENV, http, probe: true });
+    expect(r).toMatchObject({ ok: false, state: 'rate-limited' });
+    expect(r.detail).toContain('free-models-per-day');
+  });
+
+  test('401, other statuses and network failures on the real request are told apart', async () => {
+    const run = (err) => checkProvider('cerebras', { env: ENV, probe: true, http: fakeHttp(served, async () => { throw err; }) });
+    expect((await run(httpError(401))).state).toBe('bad-key');
+    expect(await run(httpError(500, 'boom'))).toMatchObject({ state: 'error', detail: expect.stringContaining('500') });
+    expect((await run(Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' }))).state).toBe('unreachable');
+  });
+
+  test('a missing model fails before any real request is spent', async () => {
+    const http = fakeHttp(async () => catalogue('other/model'));
+    const r = await checkProvider('cerebras', { env: ENV, http, probe: true });
+    expect(r.state).toBe('missing-model');
+    expect(http.post).not.toHaveBeenCalled();
+  });
+
+  test('no probe result ever contains an API key', async () => {
+    const http = fakeHttp(served, async () => { throw httpError(402, 'Payment required'); });
+    expect(JSON.stringify(await checkProvider('cerebras', { env: ENV, http, probe: true }))).not.toMatch(/secret/);
+  });
+
+  test('checkAll passes the option through to every provider', async () => {
+    const http = fakeHttp(async (url) => (url.includes('cerebras') ? catalogue('gpt-oss-120b') : url.includes('groq') ? catalogue('openai/gpt-oss-120b') : catalogue('openrouter/free')));
+    await checkAll({ env: ENV, http, probe: true });
+    expect(http.post).toHaveBeenCalledTimes(3);
+  });
+});
+
 describe('checkAll and render', () => {
   const everything = fakeHttp(async (url) => {
     if (url.includes('groq')) return catalogue('openai/gpt-oss-120b');
     if (url.includes('openrouter')) return catalogue('openrouter/free');
     throw httpError(401);
+  });
+
+  test('by default every provider is in use, and the label says so', async () => {
+    const results = await checkAll({ env: ENV, http: everything });
+    expect(results.every((r) => r.enabled)).toBe(true);
+    expect(render(results)).toMatch(/OK\s+groq\s+\(in use\)/);
   });
 
   test('covers every known provider and marks which are enabled by LLM_PROVIDERS', async () => {

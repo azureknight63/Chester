@@ -40,34 +40,42 @@ platform. Such actions are beyond the scope of this Readme file.
 
 
 ## LLM providers ##
-Chester's chat replies come from free-tier LLM hosts. By default he uses
-[OpenRouter](https://openrouter.ai) alone, picking from its free models (re-ranked every
-midnight UTC). He can also use other OpenAI-compatible hosts as additional or
-preferred sources; every one of them is opt-in.
+Chester's chat replies come from free-tier LLM hosts, tried **fastest first**:
 
-**Turn it on** with an ordered list in `.env`:
+1. [Groq](https://groq.com), key `GROQ_API_KEY` (about 0.4 s a reply when measured from the server)
+2. [Cerebras](https://cerebras.ai), key `CEREBRAS_API_KEY`
+3. [OpenRouter](https://openrouter.ai), key `OPENROUTER_API_KEY` (free models; 5-20 s when they answer, and they are rate-limited)
 
-    LLM_PROVIDERS=groq,cerebras,openrouter
-    GROQ_API_KEY=...
-    CEREBRAS_API_KEY=...
-    OPENROUTER_API_KEY=...
+**Setting it up is just adding keys to `.env`.** A provider with no key is skipped and never contacted,
+so a deployment that only has `OPENROUTER_API_KEY` behaves exactly as Chester always did, and you can
+add the others one at a time. If a provider fails, rate-limits or times out, Chester moves to the next.
 
-- **Unset means OpenRouter only**, exactly as before.
-- A key sitting in `.env` does **not** enable a provider; it has to be listed in `LLM_PROVIDERS`.
-- A listed provider **with no key is skipped** (logged once) and never contacted, so you can add keys one at a time.
-- The first listed provider is tried first. If it fails, rate-limits or times out, Chester moves to the next.
-  OpenRouter contributes its ranked free models plus a hard fallback (`openrouter/free`); the other
-  providers use one model each: `GROQ_MODEL` / `CEREBRAS_MODEL` (a single slug or a comma-separated
-  list), defaulting to the slugs in `providers.js`.
+**To change the order, or to switch hosts off**, set `LLM_PROVIDERS` to an ordered list:
+
+    LLM_PROVIDERS=cerebras,groq,openrouter   # different order
+    LLM_PROVIDERS=openrouter                 # OpenRouter alone: the way back to the old behaviour
+
+A provider named there that has no key is reported once in the log (probably a mistake); one that is
+only in the default order is skipped silently.
+
+- OpenRouter contributes its ranked free models (re-ranked every midnight UTC) plus a hard fallback
+  (`openrouter/free`); the other providers use one model each: `GROQ_MODEL` / `CEREBRAS_MODEL` (a single
+  slug or a comma-separated list), defaulting to the slugs in `providers.js`.
 - Adding another OpenAI-compatible host is one entry in `providers.js`.
 
 **Check your setup** (spends no tokens; it only asks each host for its model list):
 
     npm run check:providers
 
-It confirms each key is accepted, the account has usable quota, and the model Chester would ask for is
-still served. Run it after adding a key and whenever a provider stops answering: vendors retire model
-slugs without notice, and a retired slug fails every call while the fallback chain quietly hides it.
+It confirms each key is accepted and the model Chester would ask for is still served. Run it after adding
+a key and whenever a provider stops answering: vendors retire model slugs without notice, and a retired
+slug fails every call while the fallback chain quietly hides it.
+
+The catalogue is not enough to prove a provider works: a Cerebras free account reads its model list fine
+and still answers every real request with 402 until billing is added. Add `--probe` to send one tiny real
+request per provider (a few tokens; on OpenRouter it uses one of the day's free requests):
+
+    npm run check:providers -- --probe
 
 **What a failure means** (the log line says which):
 
@@ -91,6 +99,8 @@ free models are reasoning models whose hidden thinking uses up the token budget.
 A reply is logged as `[LLM] "groq:openai/gpt-oss-120b" replied in 1.2s.` (OpenRouter models appear
 bare, other hosts as `provider:model`). All variables are listed in `.env.example`.
 
-Free-tier limits change. Heart of Virtue's notes (Aug 2026) record that Groq meters tokens per minute,
-that a bare Cerebras free account may return 402 until billing is set up, and that OpenRouter caps free
-models at about 50 requests a day unless the account holds credit. Verify before relying on any of it.
+Free-tier limits change, so verify before relying on any of this. As observed on 2026-12-19: Groq answered
+every request; Cerebras answered `402 Payment required` until billing is added; and OpenRouter's free
+models are capped per day (`free-models-per-day`, resets 00:00 UTC) unless the account holds credit
+(its error message says about 10 credits unlocks 1000 requests a day). Heart of Virtue's notes add that Groq
+meters tokens per minute. Chester's providers share these limits with any other app that uses the same keys.

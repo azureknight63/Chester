@@ -43,6 +43,9 @@ beforeEach(() => {
     cron = require('node-cron');
     modelManager = require('../modelManager');
     process.env.OPENROUTER_API_KEY = 'test-key';
+    // The default chain uses every provider that has a key, so a developer's own
+    // shell must not leak other providers' keys into the OpenRouter-only tests.
+    for (const k of ['LLM_PROVIDERS', 'GROQ_API_KEY', 'CEREBRAS_API_KEY', 'GROQ_MODEL', 'CEREBRAS_MODEL']) delete process.env[k];
     process.env.OPENROUTER_FALLBACK_MODEL = FALLBACK_MODEL;
     process.env.LLM_HEALTH_FILE = 'off';   // keep the failure memory in-process unless a test opts in
     modelManager.getFreeModels.mockResolvedValue([...FREE_MODELS]);
@@ -488,12 +491,62 @@ describe('multiple providers', () => {
         jest.spyOn(console, 'log').mockImplementation(() => { });
     });
 
-    describe('the flag', () => {
-        test('without LLM_PROVIDERS only OpenRouter is used, even when other keys are present', async () => {
-            const post = byProvider({ openrouter: ok('or'), groq: ok('groq'), cerebras: ok('cerebras') });
+    describe('the default order and the LLM_PROVIDERS override', () => {
+        test('without LLM_PROVIDERS every provider that has a key is used, fastest first', async () => {
+            const post = byProvider({ openrouter: ok('or'), groq: ok('from groq'), cerebras: ok('c') });
+            const result = await ask(load().chat);
+            expect(result).toEqual({ text: 'from groq', model: GROQ_ID, provider: 'groq' });
+            expect(hostsTried(post)).toEqual(['groq']);
+        });
+
+        test('the default order is groq, then cerebras, then openrouter', async () => {
+            const post = byProvider({ groq: fail('down', 503), cerebras: fail('down', 503), openrouter: ok('or') });
+            const result = await ask(load().chat);
+            expect(result.provider).toBe('openrouter');
+            expect(hostsTried(post)).toEqual(['groq', 'cerebras', 'openrouter']);
+        });
+
+        test('a deployment with only an OpenRouter key behaves exactly as it did before other hosts existed', async () => {
+            delete process.env.GROQ_API_KEY;
+            delete process.env.CEREBRAS_API_KEY;
+            const post = byProvider({ openrouter: ok('or'), groq: ok('never'), cerebras: ok('never') });
             const result = await ask(load().chat);
             expect(result).toEqual({ text: 'or', model: FREE_MODELS[0], provider: 'openrouter' });
             expect(hostsTried(post)).toEqual(['openrouter']);
+        });
+
+        test('LLM_PROVIDERS=openrouter switches the other hosts off even though their keys are present', async () => {
+            process.env.LLM_PROVIDERS = 'openrouter';
+            const post = byProvider({ openrouter: ok('or'), groq: ok('groq'), cerebras: ok('cerebras') });
+            const result = await ask(load().chat);
+            expect(result.provider).toBe('openrouter');
+            expect(hostsTried(post)).toEqual(['openrouter']);
+        });
+
+        test('LLM_PROVIDERS reorders the chain', async () => {
+            process.env.LLM_PROVIDERS = 'cerebras,groq,openrouter';
+            const post = byProvider({ openrouter: ok('or'), groq: ok('g'), cerebras: ok('from cerebras') });
+            const result = await ask(load().chat);
+            expect(result).toEqual({ text: 'from cerebras', model: CEREBRAS_ID, provider: 'cerebras' });
+            expect(hostsTried(post)).toEqual(['cerebras']);
+        });
+
+        test('the providers in use are announced once', async () => {
+            byProvider({ groq: ok(), openrouter: ok(), cerebras: ok() });
+            const { chat } = load();
+            await ask(chat);
+            await ask(chat);
+            const lines = console.log.mock.calls.map((c) => c.join(' ')).filter((m) => m.includes('Providers in use'));
+            expect(lines).toEqual(['[LLM] Providers in use, in order: groq, cerebras, openrouter.']);
+        });
+
+        test('a provider that is only missing from the default order is skipped without any warning', async () => {
+            delete process.env.GROQ_API_KEY;
+            delete process.env.CEREBRAS_API_KEY;
+            byProvider({ openrouter: ok() });
+            await ask(load().chat);
+            const warned = console.warn.mock.calls.map((c) => c.join(' ')).filter((m) => /GROQ_API_KEY|CEREBRAS_API_KEY/.test(m));
+            expect(warned).toEqual([]);
         });
 
         test('LLM_PROVIDERS sets the order: the first listed provider answers first', async () => {
@@ -551,7 +604,7 @@ describe('multiple providers', () => {
             expect(hostsTried(post)).toEqual(['openrouter']);
         });
 
-        test('the skip is announced once, naming the variable to set', async () => {
+        test('a provider named in LLM_PROVIDERS but missing its key is announced once, naming the variable to set', async () => {
             process.env.LLM_PROVIDERS = 'groq,openrouter';
             delete process.env.GROQ_API_KEY;
             byProvider({ openrouter: ok() });
@@ -560,13 +613,6 @@ describe('multiple providers', () => {
             await ask(chat);
             const notes = console.warn.mock.calls.map((c) => c.join(' ')).filter((m) => m.includes('GROQ_API_KEY'));
             expect(notes).toHaveLength(1);
-        });
-
-        test('a key whose provider is not listed is not consent to use it', async () => {
-            process.env.LLM_PROVIDERS = 'openrouter';
-            const post = byProvider({ openrouter: ok(), groq: ok(), cerebras: ok() });
-            await ask(load().chat);
-            expect(hostsTried(post)).toEqual(['openrouter']);
         });
 
         test('each provider is sent only its own key, and only OpenRouter gets its attribution headers', async () => {

@@ -4,9 +4,9 @@
  * LLM inference helper for Chester.
  *
  * Provider and model selection:
- *   1. Providers come from LLM_PROVIDERS (see providers.js): an ordered, opt-in
- *      list. Unset means OpenRouter only. A listed provider with no API key is
- *      skipped, never contacted.
+ *   1. Providers are tried fastest first (groq, cerebras, openrouter), or in the
+ *      order of LLM_PROVIDERS when set (see providers.js). A provider with no API
+ *      key is skipped, never contacted.
  *   2. OpenRouter contributes the cached free-model ranking (refreshed daily by
  *      modelManager) plus a hard fallback; every other provider contributes its
  *      configured model(s).
@@ -199,7 +199,7 @@ const envMs = (name, fallback) => {
  * when unset) that also have an API key. Others are skipped and said so once.
  */
 function activeProviders() {
-  const { names, unknown } = requestedProviders();
+  const { names, unknown, explicit } = requestedProviders();
   for (const name of unknown) {
     noteOnce(`unknown:${name}`, () => console.warn(
       `[LLM] LLM_PROVIDERS names unknown provider "${name}"; ignoring it. Known: ${Object.keys(PROVIDERS).join(', ')}.`));
@@ -208,10 +208,15 @@ function activeProviders() {
   for (const name of names) {
     if (credential(name)) {
       active.push(name);
-    } else {
+    } else if (explicit) {
+      // Named on purpose but unusable: probably a mistake. A provider that is only
+      // in the default order and has no key is just not set up yet, so stay quiet.
       noteOnce(`nokey:${name}`, () => console.warn(
-        `[LLM] Provider "${name}" is enabled but ${PROVIDERS[name].keyEnv} is not set; skipping it.`));
+        `[LLM] Provider "${name}" is in LLM_PROVIDERS but ${PROVIDERS[name].keyEnv} is not set; skipping it.`));
     }
+  }
+  if (active.length) {
+    noteOnce(`active:${active.join()}`, () => console.log(`[LLM] Providers in use, in order: ${active.join(', ')}.`));
   }
   return { active, names };
 }

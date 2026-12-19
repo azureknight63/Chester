@@ -11,16 +11,29 @@ const {
   reasoningParams,
 } = require('../providers');
 
-describe('requestedProviders (the LLM_PROVIDERS flag)', () => {
-  test('unset means OpenRouter only, which is how Chester behaved before providers existed', () => {
-    expect(requestedProviders({})).toEqual({ names: ['openrouter'], unknown: [] });
-    expect(DEFAULT_PROVIDERS).toEqual(['openrouter']);
+describe('requestedProviders (the LLM_PROVIDERS override)', () => {
+  test('unset means fastest first: groq, cerebras, then OpenRouter', () => {
+    expect(requestedProviders({})).toEqual({ names: ['groq', 'cerebras', 'openrouter'], unknown: [], explicit: false });
+    expect(DEFAULT_PROVIDERS).toEqual(['groq', 'cerebras', 'openrouter']);
   });
 
-  test.each(['', '   ', ' , ,'])('blank value %p behaves like unset', (v) => {
+  test('the default order is a copy: callers cannot corrupt it', () => {
+    requestedProviders({}).names.push('x');
+    expect(requestedProviders({}).names).toEqual(['groq', 'cerebras', 'openrouter']);
+  });
+
+  test('LLM_PROVIDERS=openrouter is the way back to OpenRouter alone', () => {
+    expect(requestedProviders({ LLM_PROVIDERS: 'openrouter' }).names).toEqual(['openrouter']);
+  });
+
+  test.each(['', '   '])('blank value %p behaves like unset', (v) => {
     const out = requestedProviders({ LLM_PROVIDERS: v });
-    // A value of only commas names nothing valid; blank/whitespace falls back to the default.
-    expect(out.names).toEqual(v.includes(',') ? [] : ['openrouter']);
+    expect(out.names).toEqual(DEFAULT_PROVIDERS);
+    expect(out.explicit).toBe(false);
+  });
+
+  test('a value of only commas names nothing valid, and is explicit', () => {
+    expect(requestedProviders({ LLM_PROVIDERS: ' , ,' })).toEqual({ names: [], unknown: [], explicit: true });
   });
 
   test('is ordered, trimmed and case-insensitive', () => {
@@ -34,7 +47,7 @@ describe('requestedProviders (the LLM_PROVIDERS flag)', () => {
 
   test('reports unknown names instead of guessing what a typo meant', () => {
     expect(requestedProviders({ LLM_PROVIDERS: 'groq,grok,grok' }))
-      .toEqual({ names: ['groq'], unknown: ['grok'] });
+      .toEqual({ names: ['groq'], unknown: ['grok'], explicit: true });
   });
 });
 
