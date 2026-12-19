@@ -64,6 +64,7 @@ function updateTimers() {
 // Chatbot setup
 
 const { getRandomPrompt } = require('./promptSelector');
+const chatContext = require('./chatContext');
 
 /**
  * Sends the conversation prompt to the LLM via automatic waterfall model fallback.
@@ -71,9 +72,11 @@ const { getRandomPrompt } = require('./promptSelector');
  * Falls back to a user-friendly message if every model is exhausted.
  *
  * @param {string[]} promptLines  Array of user message strings.
+ * @param {object} [ctx]  Names seen in the prompt (see chatContext.humanizeIds), used to
+ *                        turn any raw Discord id the model writes back into a name.
  * @returns {Promise<string>}
  */
-async function sendPromptToAI(promptLines) {
+async function sendPromptToAI(promptLines, ctx = {}) {
 	const systemPrompt = getRandomPrompt();
 
 	const messages = [
@@ -89,7 +92,7 @@ async function sendPromptToAI(promptLines) {
 			temperature: 1,
 		});
 		analytics.recordLlmCall(true, model).catch(() => { });
-		return cleanMessageContent(text);
+		return cleanMessageContent(chatContext.humanizeIds(text, ctx));
 	} catch (err) {
 		console.error('[Chester] All LLM models exhausted:', err.message);
 		analytics.recordLlmCall(false).catch(() => { });
@@ -219,20 +222,20 @@ discordClient.on('messageCreate', async (message) => {
 			console.log('--- Message sent to AI... ---');
 			analytics.recordChat(message.guildId).catch(() => { });
 
-			// Fetch the most recent 10 messages from the channel and sort them in chronological order.
-			const fetchedMessages = await message.channel.messages.fetch({ limit: 10 });
-			const sortedMessages = fetchedMessages.sort((a, b) => a.createdTimestamp - b.createdTimestamp);
-			const context = sortedMessages.map(m => `${m.author.username}: ${m.content}`);
-
-			// Combine the context with the current message and reinforcement text.
-			const contextArray = context.map(item => "Context: " + item);
-			const fullPrompt = [message.content, ...contextArray];
-
-			// Validate prompt before sending
-			if (!fullPrompt || fullPrompt.length === 0 || !message.content.trim()) {
+			// Validate before doing any work.
+			if (!message.content.trim()) {
 				await message.reply("I'm not sure what you meant to say. Could you please try again?");
 				return;
 			}
+
+			// Fetch the most recent 10 messages from the channel and sort them in chronological order.
+			const fetchedMessages = await message.channel.messages.fetch({ limit: 10 });
+			const sortedMessages = fetchedMessages.sort((a, b) => a.createdTimestamp - b.createdTimestamp);
+
+			// Combine the current message and the context. Everything is written with the names people
+			// see in this server (nicknames), never raw `<@id>` mentions, which the model used to echo back.
+			const { promptLines: fullPrompt, callerName, names } =
+				await chatContext.buildChatPrompt(message, sortedMessages, discordClient.user);
 
 			// Send placeholder message
 			let placeholderMessage;
@@ -245,7 +248,7 @@ discordClient.on('messageCreate', async (message) => {
 
 			let response = "";
 			try {
-				response = await sendPromptToAI(fullPrompt);
+				response = await sendPromptToAI(fullPrompt, { names, botId: discordClient.user.id, callerName });
 			} catch (error) {
 				console.error('Error conversing with LLM: ' + error);
 				try {
