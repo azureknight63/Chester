@@ -49,7 +49,10 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-    for (const k of ['LLM_REASONING_EFFORT', 'LLM_TIMEOUT_MS', 'LLM_TOTAL_TIMEOUT_MS', 'LLM_HEALTH_FILE']) delete process.env[k];
+    for (const k of [
+        'LLM_REASONING_EFFORT', 'LLM_TIMEOUT_MS', 'LLM_TOTAL_TIMEOUT_MS', 'LLM_HEALTH_FILE',
+        'LLM_PROVIDERS', 'GROQ_API_KEY', 'CEREBRAS_API_KEY', 'GROQ_MODEL', 'CEREBRAS_MODEL',
+    ]) delete process.env[k];
     jest.restoreAllMocks();
 });
 
@@ -237,7 +240,7 @@ describe('chat() — hard time limits', () => {
         mockClient(post);
         const started = Date.now();
         const result = await load().chat([{ role: 'user', content: 'hi' }]);
-        expect(result).toEqual({ text: 'Second model to the rescue.', model: FREE_MODELS[1] });
+        expect(result).toEqual({ text: 'Second model to the rescue.', model: FREE_MODELS[1], provider: 'openrouter' });
         expect(Date.now() - started).toBeLessThan(2000);
     });
 
@@ -450,5 +453,406 @@ describe('ask()', () => {
         const body = post.mock.calls[0][1];
         expect(body.max_tokens).toBe(512);
         expect(body.temperature).toBe(0.2);
+    });
+});
+
+// ---------------------------------------------------------------------------
+// Multiple providers (LLM_PROVIDERS)
+// ---------------------------------------------------------------------------
+
+describe('multiple providers', () => {
+    const { PROVIDERS } = require('../providers');
+    const GROQ_ID = 'groq:openai/gpt-oss-120b';
+    const CEREBRAS_ID = 'cerebras:gpt-oss-120b';
+    const hostOf = (call) => Object.keys(PROVIDERS).find((n) => PROVIDERS[n].url === call[0]);
+    const hostsTried = (post) => post.mock.calls.map(hostOf);
+    const modelsTried = (post) => post.mock.calls.map((c) => c[1].model);
+
+    /** A post() that answers by provider: `answers[provider]` is a function (body) => response or throws. */
+    function byProvider(answers) {
+        const post = jest.fn(async (url, body) => {
+            const provider = Object.keys(PROVIDERS).find((n) => PROVIDERS[n].url === url);
+            return answers[provider](body);
+        });
+        mockClient(post);
+        return post;
+    }
+    const ok = (text = 'ok') => () => chatOk(text);
+    const fail = (message, status) => () => { throw apiErr(message, status); };
+    const ask = (chat) => chat([{ role: 'user', content: 'hi' }]);
+
+    beforeEach(() => {
+        process.env.GROQ_API_KEY = 'groq-key';
+        process.env.CEREBRAS_API_KEY = 'cerebras-key';
+        jest.spyOn(console, 'warn').mockImplementation(() => { });
+        jest.spyOn(console, 'log').mockImplementation(() => { });
+    });
+
+    describe('the flag', () => {
+        test('without LLM_PROVIDERS only OpenRouter is used, even when other keys are present', async () => {
+            const post = byProvider({ openrouter: ok('or'), groq: ok('groq'), cerebras: ok('cerebras') });
+            const result = await ask(load().chat);
+            expect(result).toEqual({ text: 'or', model: FREE_MODELS[0], provider: 'openrouter' });
+            expect(hostsTried(post)).toEqual(['openrouter']);
+        });
+
+        test('LLM_PROVIDERS sets the order: the first listed provider answers first', async () => {
+            process.env.LLM_PROVIDERS = 'groq,cerebras,openrouter';
+            const post = byProvider({ openrouter: ok('or'), groq: ok('from groq'), cerebras: ok('c') });
+            const result = await ask(load().chat);
+            expect(result).toEqual({ text: 'from groq', model: GROQ_ID, provider: 'groq' });
+            expect(hostsTried(post)).toEqual(['groq']);
+        });
+
+        test('falls down the chain in order: groq, then cerebras, then openrouter', async () => {
+            process.env.LLM_PROVIDERS = 'groq,cerebras,openrouter';
+            const post = byProvider({ groq: fail('down', 503), cerebras: fail('down', 503), openrouter: ok('or') });
+            const result = await ask(load().chat);
+            expect(result.provider).toBe('openrouter');
+            expect(hostsTried(post)).toEqual(['groq', 'cerebras', 'openrouter']);
+        });
+
+        test('OpenRouter keeps its ranked list and hard fallback when it is not first', async () => {
+            process.env.LLM_PROVIDERS = 'groq,openrouter';
+            const post = byProvider({
+                groq: fail('down', 503),
+                openrouter: (b) => { if (b.model !== FALLBACK_MODEL) throw apiErr('no', 503); return chatOk('last resort'); },
+            });
+            await ask(load().chat);
+            expect(modelsTried(post)).toEqual(['openai/gpt-oss-120b', ...FREE_MODELS, FALLBACK_MODEL]);
+        });
+
+        test('an unknown name is ignored with a warning, once', async () => {
+            process.env.LLM_PROVIDERS = 'grok,openrouter';
+            byProvider({ openrouter: ok() });
+            const { chat } = load();
+            await ask(chat);
+            await ask(chat);
+            const warnings = console.warn.mock.calls.map((c) => c.join(' ')).filter((m) => /unknown provider "grok"/.test(m));
+            expect(warnings).toHaveLength(1);
+        });
+
+        test('naming only unknown providers is an error that says so, not a silent fallback to OpenRouter', async () => {
+            process.env.LLM_PROVIDERS = 'grok';
+            const post = byProvider({ openrouter: ok() });
+            await expect(ask(load().chat)).rejects.toThrow(/names no known provider/);
+            expect(post).not.toHaveBeenCalled();
+        });
+    });
+
+    describe('keys', () => {
+        test('a listed provider with no key is skipped and never contacted', async () => {
+            process.env.LLM_PROVIDERS = 'groq,cerebras,openrouter';
+            delete process.env.GROQ_API_KEY;
+            delete process.env.CEREBRAS_API_KEY;
+            const post = byProvider({ openrouter: ok('or') });
+            const result = await ask(load().chat);
+            expect(result.provider).toBe('openrouter');
+            expect(hostsTried(post)).toEqual(['openrouter']);
+        });
+
+        test('the skip is announced once, naming the variable to set', async () => {
+            process.env.LLM_PROVIDERS = 'groq,openrouter';
+            delete process.env.GROQ_API_KEY;
+            byProvider({ openrouter: ok() });
+            const { chat } = load();
+            await ask(chat);
+            await ask(chat);
+            const notes = console.warn.mock.calls.map((c) => c.join(' ')).filter((m) => m.includes('GROQ_API_KEY'));
+            expect(notes).toHaveLength(1);
+        });
+
+        test('a key whose provider is not listed is not consent to use it', async () => {
+            process.env.LLM_PROVIDERS = 'openrouter';
+            const post = byProvider({ openrouter: ok(), groq: ok(), cerebras: ok() });
+            await ask(load().chat);
+            expect(hostsTried(post)).toEqual(['openrouter']);
+        });
+
+        test('each provider is sent only its own key, and only OpenRouter gets its attribution headers', async () => {
+            process.env.LLM_PROVIDERS = 'groq,openrouter';
+            byProvider({ groq: fail('down', 503), openrouter: ok() });
+            await ask(load().chat);
+            const headersFor = (i) => axios.create.mock.calls[i][0].headers;
+            const groqHeaders = headersFor(0);
+            const orHeaders = headersFor(axios.create.mock.calls.length - 1);
+            expect(groqHeaders.Authorization).toBe('Bearer groq-key');
+            expect(groqHeaders['HTTP-Referer']).toBeUndefined();
+            expect(orHeaders.Authorization).toBe('Bearer test-key');
+            expect(orHeaders['X-Title']).toBe('Chester');
+        });
+
+        test('with no usable key anywhere, fails fast and says which variables to set', async () => {
+            process.env.LLM_PROVIDERS = 'groq,cerebras';
+            delete process.env.GROQ_API_KEY;
+            delete process.env.CEREBRAS_API_KEY;
+            const post = byProvider({});
+            await expect(ask(load().chat)).rejects.toThrow(/No LLM provider is configured.*GROQ_API_KEY.*CEREBRAS_API_KEY/);
+            expect(post).not.toHaveBeenCalled();
+        });
+
+        test('OpenRouter model discovery is not even attempted when OpenRouter is not in use', async () => {
+            process.env.LLM_PROVIDERS = 'groq';
+            byProvider({ groq: ok() });
+            await ask(load().chat);
+            expect(modelManager.getFreeModels).not.toHaveBeenCalled();
+        });
+    });
+
+    describe('models', () => {
+        test('uses the registry default model for a fixed-model provider', async () => {
+            process.env.LLM_PROVIDERS = 'cerebras';
+            const post = byProvider({ cerebras: ok() });
+            const result = await ask(load().chat);
+            expect(modelsTried(post)).toEqual(['gpt-oss-120b']);
+            expect(result.model).toBe(CEREBRAS_ID);
+        });
+
+        test('<PROVIDER>_MODEL overrides it, and a comma list is tried in order', async () => {
+            process.env.LLM_PROVIDERS = 'groq';
+            process.env.GROQ_MODEL = 'vendor/first, vendor/second';
+            const post = byProvider({ groq: (b) => { if (b.model === 'vendor/first') throw apiErr('retired', 404); return chatOk('ok'); } });
+            const result = await ask(load().chat);
+            expect(modelsTried(post)).toEqual(['vendor/first', 'vendor/second']);
+            expect(result.model).toBe('groq:vendor/second');
+        });
+    });
+
+    describe('request shape', () => {
+        test.each([
+            ['openrouter', { reasoning: { effort: 'low' } }],
+            ['groq', { reasoning_effort: 'low', reasoning_format: 'hidden' }],
+            ['cerebras', { reasoning_effort: 'low' }],
+        ])('%s asks for low reasoning in its own dialect', async (provider, expected) => {
+            process.env.LLM_PROVIDERS = provider;
+            const post = byProvider({ [provider]: ok() });
+            await ask(load().chat);
+            const body = post.mock.calls[0][1];
+            for (const [k, v] of Object.entries(expected)) expect(body[k]).toEqual(v);
+            // ...and nothing from another provider's dialect.
+            const others = ['reasoning', 'reasoning_effort', 'reasoning_format'].filter((k) => !(k in expected));
+            for (const k of others) expect(body[k]).toBeUndefined();
+        });
+
+        test('LLM_REASONING_EFFORT=off sends no reasoning field to any provider', async () => {
+            process.env.LLM_REASONING_EFFORT = 'off';
+            process.env.LLM_PROVIDERS = 'groq,cerebras,openrouter';
+            const post = byProvider({ groq: fail('x', 503), cerebras: fail('x', 503), openrouter: ok() });
+            await ask(load().chat);
+            for (const call of post.mock.calls) {
+                expect(call[1]).not.toHaveProperty('reasoning');
+                expect(call[1]).not.toHaveProperty('reasoning_effort');
+                expect(call[1]).not.toHaveProperty('reasoning_format');
+            }
+        });
+
+        test('a 400 that blames the reasoning block is retried once without it, on the same model', async () => {
+            process.env.LLM_PROVIDERS = 'openrouter';
+            const post = byProvider({
+                openrouter: (b) => {
+                    if (b.reasoning) throw apiErr('Reasoning is mandatory for this endpoint and cannot be disabled', 400);
+                    return chatOk('answered without the hint');
+                },
+            });
+            const result = await ask(load().chat);
+            expect(result).toMatchObject({ text: 'answered without the hint', model: FREE_MODELS[0] });
+            expect(post).toHaveBeenCalledTimes(2);
+            expect(post.mock.calls[1][1].model).toBe(FREE_MODELS[0]);
+            expect(post.mock.calls[1][1]).not.toHaveProperty('reasoning');
+        });
+
+        test('the retry strips Groq-style fields too', async () => {
+            process.env.LLM_PROVIDERS = 'groq';
+            const post = byProvider({
+                groq: (b) => {
+                    if (b.reasoning_effort) throw apiErr('unsupported value for reasoning_effort', 400);
+                    return chatOk('ok');
+                },
+            });
+            await ask(load().chat);
+            expect(post.mock.calls[1][1]).not.toHaveProperty('reasoning_effort');
+            expect(post.mock.calls[1][1]).not.toHaveProperty('reasoning_format');
+        });
+
+        test('a 400 that is about something else is not retried', async () => {
+            process.env.LLM_PROVIDERS = 'groq';
+            const post = byProvider({ groq: fail('invalid model id', 400) });
+            await expect(ask(load().chat)).rejects.toThrow('All models exhausted');
+            expect(post).toHaveBeenCalledTimes(1);
+        });
+    });
+
+    describe('what a failure means', () => {
+        const reasonFor = async (status, message = 'nope') => {
+            process.env.LLM_PROVIDERS = 'groq';
+            byProvider({ groq: fail(message, status) });
+            try { await ask(load().chat); } catch (e) { return e.message; }
+            return '';
+        };
+
+        test('401 says the key was rejected and names the variable', async () => {
+            expect(await reasonFor(401)).toMatch(/Groq rejected the API key \(check GROQ_API_KEY\)/);
+        });
+
+        test('402 says there is no usable quota, which is a billing problem and not a bug', async () => {
+            expect(await reasonFor(402)).toMatch(/no usable quota.*billing or credit/);
+        });
+
+        test('404 says the slug may be retired and points at the check tool', async () => {
+            expect(await reasonFor(404)).toMatch(/slug may have been retired.*npm run check:providers/);
+        });
+
+        test('other failures keep the provider message unchanged', async () => {
+            expect(await reasonFor(500, 'upstream exploded')).toMatch(/groq:openai\/gpt-oss-120b: upstream exploded/);
+        });
+
+        test('a rejected key rests the whole provider, so the next chat goes elsewhere first', async () => {
+            process.env.LLM_PROVIDERS = 'groq,openrouter';
+            const post = byProvider({ groq: fail('bad key', 401), openrouter: ok() });
+            const { chat } = load();
+            await ask(chat);                       // groq 401, openrouter answers
+            post.mockClear();
+            await ask(chat);
+            expect(hostsTried(post)[0]).toBe('openrouter');
+        });
+
+        test("one provider's failures do not bench another host's model with the same slug", async () => {
+            // OpenRouter really serves openai/gpt-oss-120b; Groq calls it the same thing.
+            process.env.LLM_PROVIDERS = 'groq,openrouter';
+            modelManager.getFreeModels.mockResolvedValue(['openai/gpt-oss-120b', 'vendor/other']);
+            const post = byProvider({ groq: fail('retired', 404), openrouter: ok() });
+            const { chat } = load();
+            await ask(chat);
+            post.mockClear();
+            const second = await ask(chat);
+            expect(second.model).toBe('openai/gpt-oss-120b');   // OpenRouter's, first and still healthy
+            expect(modelsTried(post)[0]).toBe('openai/gpt-oss-120b');
+            expect(hostsTried(post)).toEqual(['openrouter']);
+        });
+    });
+
+    describe('rate limits', () => {
+        const tooMany = (retryAfter, message = 'slow down') => () => {
+            const e = apiErr(message, 429);
+            e.response.headers = retryAfter === undefined ? {} : { 'retry-after': String(retryAfter) };
+            throw e;
+        };
+
+        test('Retry-After decides how long a rate-limited model rests', async () => {
+            let now = 1_000_000_000_000;
+            jest.spyOn(Date, 'now').mockImplementation(() => now);
+            process.env.LLM_PROVIDERS = 'groq,openrouter';
+            const post = byProvider({ groq: tooMany(120), openrouter: ok() });
+            const { chat } = load();
+            await ask(chat);
+            now += 100_000;                         // 100s: still inside the 120s the provider asked for
+            post.mockClear();
+            await ask(chat);
+            expect(hostsTried(post)[0]).toBe('openrouter');
+            now += 30_000;                          // 130s: it may be tried first again
+            post.mockClear();
+            byProvider({ groq: ok('back'), openrouter: ok() });
+            const third = await ask(chat);
+            expect(third.provider).toBe('groq');
+        });
+
+        test('a tiny Retry-After is raised to a sane minimum rather than hammering the host', async () => {
+            let now = 1_000_000_000_000;
+            jest.spyOn(Date, 'now').mockImplementation(() => now);
+            process.env.LLM_PROVIDERS = 'groq,openrouter';
+            const post = byProvider({ groq: tooMany(1), openrouter: ok() });
+            const { chat } = load();
+            await ask(chat);
+            now += 10_000;                          // well past 1s, but inside the 30s floor
+            post.mockClear();
+            await ask(chat);
+            expect(hostsTried(post)[0]).toBe('openrouter');
+        });
+
+        test("OpenRouter's daily free-model cap rests the whole provider, not model by model", async () => {
+            process.env.LLM_PROVIDERS = 'openrouter,groq';
+            const post = byProvider({
+                openrouter: fail('Rate limit exceeded: free-models-per-day', 429),
+                groq: ok('groq saves the day'),
+            });
+            const { chat } = load();
+            const first = await ask(chat);
+            // One doomed OpenRouter call, not one per ranked model, then straight to Groq.
+            expect(hostsTried(post)).toEqual(['openrouter', 'groq']);
+            expect(first.provider).toBe('groq');
+
+            post.mockClear();
+            await ask(chat);
+            expect(hostsTried(post)).toEqual(['groq']);   // OpenRouter is tried last now, and not needed
+        });
+
+        test('the daily-cap rest ends at the next 00:00 UTC', async () => {
+            let now = Date.UTC(2026, 11, 19, 22, 0, 0);   // 22:00 UTC
+            jest.spyOn(Date, 'now').mockImplementation(() => now);
+            process.env.LLM_PROVIDERS = 'openrouter,groq';
+            const post = byProvider({ openrouter: fail('free-models-per-day', 429), groq: ok() });
+            const { chat } = load();
+            await ask(chat);
+            now = Date.UTC(2026, 11, 19, 23, 30, 0);
+            post.mockClear();
+            await ask(chat);
+            expect(hostsTried(post)[0]).toBe('groq');
+            now = Date.UTC(2026, 11, 20, 0, 5, 0);        // just past midnight UTC
+            post.mockClear();
+            byProvider({ openrouter: ok('or is back'), groq: ok() });
+            // Model-level rests (2 models here) have also expired by then; provider rest is the point.
+            const result = await ask(chat);
+            expect(result.provider).toBe('openrouter');
+        });
+
+        test('with every provider resting, they are still tried rather than giving up', async () => {
+            process.env.LLM_PROVIDERS = 'groq,cerebras';
+            const post = byProvider({ groq: fail('bad key', 401), cerebras: fail('no credit', 402) });
+            const { chat } = load();
+            await expect(ask(chat)).rejects.toThrow('All models exhausted');
+            post.mockClear();
+            byProvider({ groq: ok('works now'), cerebras: ok() });
+            const result = await ask(chat);                // keys fixed; both were resting
+            expect(result.text).toBe('works now');
+        });
+    });
+
+    describe('housekeeping', () => {
+        test('the daily OpenRouter refresh is skipped when OpenRouter is not in use', async () => {
+            process.env.LLM_PROVIDERS = 'groq';
+            load();
+            const job = cron.schedule.mock.calls[0][1];
+            await job();
+            expect(modelManager.refreshModels).not.toHaveBeenCalled();
+        });
+
+        test('the daily OpenRouter refresh still runs by default', async () => {
+            load();
+            await cron.schedule.mock.calls[0][1]();
+            expect(modelManager.refreshModels).toHaveBeenCalledTimes(1);
+        });
+
+        test('health is remembered per served id across a restart', async () => {
+            const fs = require('fs');
+            const os = require('os');
+            const dir = fs.mkdtempSync(require('path').join(os.tmpdir(), 'chester-multi-'));
+            const file = require('path').join(dir, 'h.json');
+            process.env.LLM_HEALTH_FILE = file;
+            process.env.LLM_PROVIDERS = 'groq,cerebras';
+            try {
+                byProvider({ groq: fail('retired', 404), cerebras: ok() });
+                await ask(load().chat);
+                expect(Object.keys(JSON.parse(fs.readFileSync(file, 'utf8')))).toEqual([GROQ_ID]);
+
+                jest.resetModules();
+                axios = require('axios');
+                modelManager = require('../modelManager');
+                const post = byProvider({ groq: ok(), cerebras: ok() });
+                await ask(load().chat);
+                expect(hostsTried(post)).toEqual(['cerebras']);   // groq still resting after "restart"
+            } finally {
+                fs.rmSync(dir, { recursive: true, force: true });
+            }
+        });
     });
 });

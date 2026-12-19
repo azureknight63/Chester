@@ -7,7 +7,8 @@
     "start": "node chester.js",
     "test": "jest",
     "test:coverage": "jest --coverage",
-    "build:library": "node tools/library/build.js"
+    "build:library": "node tools/library/build.js",
+    "check:providers": "node tools/check-providers.js"
   },
   "dependencies": {
     "@huggingface/inference": "^4.4.0",

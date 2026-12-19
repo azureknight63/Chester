@@ -4,6 +4,9 @@ module.exports = {
   collectCoverageFrom: [
     'utils.js',
     'llm.js',
+    'providers.js',
+    'chatContext.js',
+    'tools/check-providers.js',
     'modelManager.js',
     'analytics.js',
     'analyticsReport.js',
