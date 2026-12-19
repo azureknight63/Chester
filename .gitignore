@@ -23,3 +23,5 @@ coverage/
 .coverage
 *.lcov
 .nyc_output/
+# Library build cache (downloaded Gutenberg sources, covers)
+tools/library/.cache/

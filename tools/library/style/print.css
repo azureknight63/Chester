@@ -1,0 +1,79 @@
+/*
+ * Chester's Library - print / PDF stylesheet (5.5in x 8.5in trade page).
+ * The running-head placeholder below is replaced with the book's short title at build time.
+ */
+@page { size: 5.5in 8.5in; margin: 0.8in 0.72in 0.9in; }
+@page cover { margin: 0; }
+@page front { margin: 0.8in 0.72in 0.9in; }
+@page body {
+  margin: 0.8in 0.72in 0.9in;
+  @top-center { content: "__RUNHEAD__"; font: 8pt "Goudy Old Style", Garamond, "Palatino Linotype", Georgia, serif; font-variant: small-caps; letter-spacing: 0.18em; color: #6b5d4f; vertical-align: bottom; padding-bottom: 0.25in; }
+  @bottom-center { content: counter(page); font: 9pt "Goudy Old Style", Garamond, "Palatino Linotype", Georgia, serif; color: #6b5d4f; vertical-align: top; padding-top: 0.25in; }
+}
+@page body:first { @top-center { content: none; } }
+
+html { font-family: "Goudy Old Style", Garamond, "Palatino Linotype", "Book Antiqua", Georgia, serif; font-size: 11pt; line-height: 1.42; color: #1d1a16; hyphens: auto; -webkit-hyphens: auto; }
+body { margin: 0; text-rendering: optimizeLegibility; font-kerning: normal; font-variant-ligatures: common-ligatures; }
+
+p { margin: 0; text-indent: 1.3em; text-align: justify; orphans: 2; widows: 2; }
+p.first, p.qfirst, p.center, p.right, p.block, p.noindent { text-indent: 0; }
+p.center { text-align: center; } p.right { text-align: right; }
+p.block { margin: 0.9em 6%; font-size: 0.95em; }
+p.first::first-letter { float: left; font-size: 3.4em; line-height: 0.8; padding: 0.05em 0.09em 0 0; color: #7a2a1f; }
+.sc { font-variant: small-caps; letter-spacing: 0.04em; }
+
+section.front { page: body; }
+section.chapter, section.part { page: body; break-before: page; }
+section.chapter > header.chead, section.part > header.phead { text-align: center; margin: 1.3in 0 0.35in; break-after: avoid; }
+section.part > header.phead { margin-top: 2.2in; }
+/* short pieces (poems, brief essays) flow on instead of each taking a page */
+section.chapter.short { break-before: auto; margin-top: 2.1em; }
+section.chapter.short > header.chead { margin: 0 0 0.22in; }
+section.chapter.short h2.ctitle { font-size: 15pt; }
+section.chapter.short p.num { margin-bottom: 0.3em; }
+/* a verse and its drawing share one page */
+section.chapter.plate > header.chead { margin: 0.45in 0 0.2in; }
+section.chapter.plate figure { margin: 0.7em 0 0; }
+section.chapter.plate figure img { max-height: 3.7in; }
+p.num { text-indent: 0; text-align: center; font-variant: small-caps; letter-spacing: 0.24em; font-size: 9.5pt; margin: 0 0 0.6em; color: #7a2a1f; }
+h2.ctitle, h1.ptitle { text-align: center; font-weight: normal; font-size: 19pt; line-height: 1.2; margin: 0; font-variant: small-caps; letter-spacing: 0.05em; break-after: avoid; }
+h1.ptitle { font-size: 23pt; }
+p.orn { text-align: center; text-indent: 0; letter-spacing: 0.6em; color: #7a2a1f; margin: 1em 0; }
+header p.orn { margin: 0.7em 0 0; }
+h3.sub, h4.sub, h5.sub, h6.sub { text-align: center; font-weight: normal; font-variant: small-caps; letter-spacing: 0.1em; font-size: 12pt; margin: 1.7em 0 0.9em; break-after: avoid; }
+h4.sub, h5.sub, h6.sub { font-size: 11pt; font-style: italic; font-variant: normal; letter-spacing: 0; }
+
+blockquote { margin: 0.9em 6%; font-size: 10.5pt; }
+blockquote p { text-indent: 0; margin: 0 0 0.5em; }
+.verse { margin: 1.1em 0 1.1em 3%; text-align: left; }
+.stanza { margin: 0 0 1em; break-inside: avoid; }
+p.l { margin: 0; text-indent: -1.3em; padding-left: 1.3em; text-align: left; hyphens: none; -webkit-hyphens: none; }
+p.l.i1 { padding-left: 2.3em; } p.l.i2 { padding-left: 3.3em; } p.l.i3 { padding-left: 4.3em; }
+p.l.i4 { padding-left: 5.3em; } p.l.i5 { padding-left: 6.3em; }
+figure { margin: 1.3em 0; text-align: center; break-inside: avoid; }
+figure img { max-width: 100%; max-height: 5.8in; height: auto; }
+figcaption { font-size: 9.5pt; font-style: italic; margin-top: 0.4em; text-align: center; text-indent: 0; }
+table { border-collapse: collapse; margin: 1em auto; font-size: 10pt; }
+td, th { padding: 0.15em 0.5em; vertical-align: top; }
+ul, ol { margin: 0.9em 0 0.9em 1.5em; padding: 0; }
+
+/* cover, title page, colophon, contents */
+section.cover { page: cover; break-after: page; margin: 0; padding: 0; width: 5.5in; height: 8.5in; }
+section.cover img { display: block; width: 5.5in; height: 8.5in; }
+section.halftitle, section.titlepage, section.colophon, section.contents { page: front; break-before: page; }
+section.halftitle { text-align: center; padding-top: 2.6in; }
+section.halftitle p { text-indent: 0; text-align: center; font-variant: small-caps; letter-spacing: 0.1em; font-size: 15pt; }
+section.titlepage { text-align: center; padding-top: 1.2in; }
+section.titlepage p { text-indent: 0; text-align: center; }
+.tp-author { font-variant: small-caps; letter-spacing: 0.3em; font-size: 11pt; margin-bottom: 0.9in; color: #4a4036; }
+.tp-title { font-size: 28pt; line-height: 1.12; font-variant: small-caps; letter-spacing: 0.05em; margin: 0 0 0.12in; font-weight: normal; }
+.tp-sub { font-style: italic; font-size: 13pt; margin: 0.1in 0 0; }
+.tp-imprint { margin-top: 1.5in; font-size: 9pt; font-variant: small-caps; letter-spacing: 0.22em; color: #4a4036; }
+section.colophon { padding-top: 2.6in; font-size: 8.8pt; line-height: 1.45; }
+section.colophon p { text-indent: 0; text-align: center; margin: 0 0 0.7em; }
+section.colophon a, section.contents a { color: inherit; text-decoration: none; }
+section.contents h1 { text-align: center; font-weight: normal; font-size: 17pt; font-variant: small-caps; letter-spacing: 0.1em; margin: 0.5in 0 0.3in; }
+section.contents ol { list-style: none; margin: 0; padding: 0; }
+section.contents li { margin: 0; padding: 0.16em 0; line-height: 1.25; font-size: 10.5pt; break-inside: avoid; }
+section.contents li.part { margin-top: 0.7em; font-variant: small-caps; letter-spacing: 0.08em; }
+section.contents li .n { color: #7a2a1f; display: inline-block; min-width: 3.4em; font-size: 9pt; font-variant: small-caps; letter-spacing: 0.1em; }

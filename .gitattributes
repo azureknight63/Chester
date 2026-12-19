@@ -1,0 +1,4 @@
+# Library books are served as-is: never rewrite line endings or treat as diffable text.
+library/**/*.txt -text
+library/**/*.pdf binary
+library/**/*.epub binary
