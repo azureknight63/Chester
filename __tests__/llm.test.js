@@ -44,11 +44,13 @@ beforeEach(() => {
     modelManager = require('../modelManager');
     process.env.OPENROUTER_API_KEY = 'test-key';
     process.env.OPENROUTER_FALLBACK_MODEL = FALLBACK_MODEL;
+    process.env.LLM_HEALTH_FILE = 'off';   // keep the failure memory in-process unless a test opts in
     modelManager.getFreeModels.mockResolvedValue([...FREE_MODELS]);
 });
 
 afterEach(() => {
-    for (const k of ['LLM_REASONING_EFFORT', 'LLM_TIMEOUT_MS', 'LLM_TOTAL_TIMEOUT_MS']) delete process.env[k];
+    for (const k of ['LLM_REASONING_EFFORT', 'LLM_TIMEOUT_MS', 'LLM_TOTAL_TIMEOUT_MS', 'LLM_HEALTH_FILE']) delete process.env[k];
+    jest.restoreAllMocks();
 });
 
 describe('daily refresh cron', () => {
@@ -303,6 +305,96 @@ describe('chat() — remembering recent failures', () => {
         });
         mockClient(post);
         await expect(load().chat([{ role: 'user', content: 'hi' }])).rejects.toThrow(/ran out of tokens/);
+    });
+});
+
+describe('chat() — rest periods grow while a model keeps failing', () => {
+    const MIN = 60_000;
+    const triedModels = (post) => post.mock.calls.map((c) => c[1].model);
+    const timeout = () => Object.assign(new Error('no reply within 30s'), { code: 'LLM_TIMEOUT' });
+
+    // FREE_MODELS[0] always fails; the other models answer. Returns the models tried by one call.
+    async function oneCall(chat, post) {
+        post.mockClear();
+        post.mockImplementation(async (_u, body) => {
+            if (body.model === FREE_MODELS[0]) throw timeout();
+            return chatOk('ok');
+        });
+        await chat([{ role: 'user', content: 'hi' }]);
+        return triedModels(post);
+    }
+
+    test('first failure rests 30 min, the second 1 h, the third 2 h', async () => {
+        let now = 1_000_000_000_000;
+        jest.spyOn(Date, 'now').mockImplementation(() => now);
+        const post = jest.fn();
+        mockClient(post);
+        const { chat } = load();
+
+        expect(await oneCall(chat, post)).toEqual([FREE_MODELS[0], FREE_MODELS[1]]);   // fails -> rests 30 min
+        now += 29 * MIN;
+        expect(await oneCall(chat, post)).toEqual([FREE_MODELS[1]]);                   // still resting
+        now += 2 * MIN;                                                                // 31 min in: rested
+        expect(await oneCall(chat, post)).toEqual([FREE_MODELS[0], FREE_MODELS[1]]);   // fails again -> rests 1 h
+        now += 59 * MIN;
+        expect(await oneCall(chat, post)).toEqual([FREE_MODELS[1]]);
+        now += 2 * MIN;
+        expect(await oneCall(chat, post)).toEqual([FREE_MODELS[0], FREE_MODELS[1]]);   // third failure -> rests 2 h
+        now += 119 * MIN;
+        expect(await oneCall(chat, post)).toEqual([FREE_MODELS[1]]);
+    });
+
+    test('rate limits (429) rest for only a minute', async () => {
+        let now = 1_000_000_000_000;
+        jest.spyOn(Date, 'now').mockImplementation(() => now);
+        const post = jest.fn().mockRejectedValueOnce(apiErr('slow down', 429)).mockResolvedValue(chatOk('ok'));
+        mockClient(post);
+        const { chat } = load();
+        await chat([{ role: 'user', content: 'one' }]);
+        post.mockClear();
+        now += 61_000;
+        await chat([{ role: 'user', content: 'two' }]);
+        expect(triedModels(post)[0]).toBe(FREE_MODELS[0]);                             // back in its place
+    });
+
+    test('failures are remembered across a restart when a health file is configured', async () => {
+        const fs = require('fs');
+        const os = require('os');
+        const file = require('path').join(fs.mkdtempSync(require('path').join(os.tmpdir(), 'chester-health-')), 'h.json');
+        process.env.LLM_HEALTH_FILE = file;
+        try {
+            const post1 = jest.fn();
+            mockClient(post1);
+            expect(await oneCall(load().chat, post1)).toEqual([FREE_MODELS[0], FREE_MODELS[1]]);
+            expect(JSON.parse(fs.readFileSync(file, 'utf8'))[FREE_MODELS[0]].failures).toBe(1);
+
+            // "Restart": fresh module instance, same file.
+            jest.resetModules();
+            axios = require('axios');
+            modelManager = require('../modelManager');
+            modelManager.getFreeModels.mockResolvedValue([...FREE_MODELS]);
+            const post2 = jest.fn();
+            mockClient(post2);
+            expect(await oneCall(load().chat, post2)).toEqual([FREE_MODELS[1]]);       // goes straight to the good model
+        } finally {
+            fs.rmSync(require('path').dirname(file), { recursive: true, force: true });
+        }
+    });
+
+    test('a corrupt health file is ignored', async () => {
+        const fs = require('fs');
+        const os = require('os');
+        const dir = fs.mkdtempSync(require('path').join(os.tmpdir(), 'chester-health-'));
+        const file = require('path').join(dir, 'h.json');
+        fs.writeFileSync(file, '{ not json');
+        process.env.LLM_HEALTH_FILE = file;
+        try {
+            const post = jest.fn().mockResolvedValue(chatOk('fine'));
+            mockClient(post);
+            expect((await load().chat([{ role: 'user', content: 'hi' }])).model).toBe(FREE_MODELS[0]);
+        } finally {
+            fs.rmSync(dir, { recursive: true, force: true });
+        }
     });
 });
 
