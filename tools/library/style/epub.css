@@ -1,0 +1,62 @@
+@charset "utf-8";
+/*
+ * Chester's Library - e-reader stylesheet.
+ * Deliberately leaves the body typeface to the reader (so the user's chosen font and size win);
+ * everything else - chapter heads, drop caps, verse, ornaments - follows an Edwardian trade-book style.
+ */
+html { -epub-hyphens: auto; -webkit-hyphens: auto; hyphens: auto; }
+body { margin: 0; padding: 0; line-height: 1.5; }
+
+p { margin: 0; text-indent: 1.35em; text-align: justify; orphans: 2; widows: 2; }
+p.first, p.qfirst, p.center, p.right, p.block, p.noindent { text-indent: 0; }
+p.center { text-align: center; }
+p.right { text-align: right; }
+p.block { margin: 1em 8%; font-size: 0.95em; }
+p.first::first-letter {
+  float: left; font-size: 3.3em; line-height: 0.82; padding: 0.06em 0.09em 0 0;
+  color: #7a2a1f; font-weight: normal; font-style: normal;
+}
+.sc { font-variant: small-caps; letter-spacing: 0.04em; }
+em { font-style: italic; }
+
+/* chapter / part heads */
+header.chead, header.phead { text-align: center; margin: 14% 0 2.2em; page-break-after: avoid; break-after: avoid; }
+header.phead { margin-top: 30%; }
+p.num { text-indent: 0; text-align: center; font-variant: small-caps; letter-spacing: 0.22em; font-size: 0.86em; margin: 0 0 0.7em; color: #7a2a1f; }
+h2.ctitle, h1.ptitle { text-align: center; font-weight: normal; font-size: 1.6em; line-height: 1.2; margin: 0; font-variant: small-caps; letter-spacing: 0.05em; page-break-after: avoid; break-after: avoid; }
+h1.ptitle { font-size: 1.9em; }
+p.orn { text-align: center; text-indent: 0; letter-spacing: 0.55em; color: #7a2a1f; margin: 1.1em 0; font-weight: normal; }
+header p.orn { margin: 0.9em 0 0; }
+h3.sub, h4.sub, h5.sub, h6.sub { text-align: center; font-weight: normal; font-variant: small-caps; letter-spacing: 0.08em; font-size: 1.1em; margin: 1.9em 0 1em; page-break-after: avoid; break-after: avoid; }
+h4.sub, h5.sub, h6.sub { font-size: 1em; font-style: italic; font-variant: normal; letter-spacing: 0; }
+
+blockquote { margin: 1em 7%; font-size: 0.95em; }
+blockquote p { text-indent: 0; margin: 0 0 0.6em; }
+
+/* verse: left-aligned, hanging indent for over-long lines, stanzas kept together */
+.verse { margin: 1.2em 0 1.2em 4%; text-align: left; }
+.stanza { margin: 0 0 1.05em; page-break-inside: avoid; break-inside: avoid; }
+p.l { margin: 0; text-indent: -1.4em; padding-left: 1.4em; text-align: left; hyphens: none; -webkit-hyphens: none; }
+p.l.i1 { padding-left: 2.4em; } p.l.i2 { padding-left: 3.4em; } p.l.i3 { padding-left: 4.4em; }
+p.l.i4 { padding-left: 5.4em; } p.l.i5 { padding-left: 6.4em; }
+
+figure { margin: 1.5em 0; text-align: center; page-break-inside: avoid; break-inside: avoid; }
+figure img { max-width: 100%; max-height: 92vh; height: auto; }
+figcaption { font-size: 0.85em; font-style: italic; text-indent: 0; margin-top: 0.5em; text-align: center; }
+table { border-collapse: collapse; margin: 1em auto; font-size: 0.92em; }
+td, th { padding: 0.2em 0.6em; vertical-align: top; }
+ul, ol { margin: 1em 0 1em 1.6em; padding: 0; }
+li { margin: 0.2em 0; }
+
+/* title page & colophon */
+section.titlepage { text-align: center; margin-top: 16%; }
+section.titlepage p { text-indent: 0; text-align: center; }
+.tp-author { font-variant: small-caps; letter-spacing: 0.3em; font-size: 0.95em; margin-bottom: 3.2em; color: #4a4036; }
+.tp-title { font-size: 2.1em; line-height: 1.15; font-variant: small-caps; letter-spacing: 0.06em; margin: 0 0 0.3em; font-weight: normal; }
+.tp-sub { font-style: italic; font-size: 1.05em; margin: 0.4em 0 0; }
+.tp-imprint { margin-top: 5em; font-size: 0.8em; font-variant: small-caps; letter-spacing: 0.2em; color: #4a4036; }
+section.colophon { font-size: 0.82em; margin-top: 12%; }
+section.colophon p { text-indent: 0; text-align: center; margin: 0 0 0.9em; }
+section.colophon a { color: inherit; }
+section.cover { text-align: center; margin: 0; padding: 0; }
+section.cover img { max-width: 100%; max-height: 98vh; height: auto; }
