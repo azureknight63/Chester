@@ -221,31 +221,43 @@ function activeProviders() {
   return { active, names };
 }
 
-/** Ordered { provider, model, id } attempts across the active providers. */
-async function buildCandidates(active) {
-  const candidates = [];
+/** The { provider, model, id } attempts one provider offers, best first. */
+async function candidatesFor(provider) {
+  const make = (model) => ({ provider, model, id: servedId(provider, model) });
+  if (!PROVIDERS[provider].ranked) return configuredModels(provider).map(make);
+
+  // Read lazily: OPENROUTER_FALLBACK_MODEL may be set in .env.
+  const fallbackModel = openrouterFallback();
+  let freeModels;
+  try {
+    freeModels = await getFreeModels();
+  } catch (err) {
+    console.warn('[LLM] Could not load model list, going straight to fallback:', err.message);
+    freeModels = [];
+  }
+  // A Set drops the fallback if it is already in the ranked list.
+  return [...new Set([...freeModels, fallbackModel])].map(make);
+}
+
+/**
+ * The attempts in order: every candidate that has not failed recently, provider by
+ * provider, then the ones that have as a last resort. It is a generator so that a
+ * provider's candidates (for OpenRouter, a network-backed model list) are only
+ * looked up once the chain actually reaches that provider; when the first host
+ * answers, the rest cost nothing.
+ *
+ * `healthy` marks candidates that were not resting when they were queued, which
+ * chat() uses to skip the rest of a provider that was condemned mid-call.
+ */
+async function* waterfall(active) {
+  const resting = [];
   for (const provider of active) {
-    if (PROVIDERS[provider].ranked) {
-      // Read lazily: OPENROUTER_FALLBACK_MODEL may be set in .env.
-      const fallbackModel = openrouterFallback();
-      let freeModels;
-      try {
-        freeModels = await getFreeModels();
-      } catch (err) {
-        console.warn('[LLM] Could not load model list, going straight to fallback:', err.message);
-        freeModels = [];
-      }
-      // A Set drops the fallback if it is already in the ranked list.
-      for (const model of new Set([...freeModels, fallbackModel])) {
-        candidates.push({ provider, model, id: servedId(provider, model) });
-      }
-    } else {
-      for (const model of configuredModels(provider)) {
-        candidates.push({ provider, model, id: servedId(provider, model) });
-      }
+    for (const candidate of await candidatesFor(provider)) {
+      if (isCoolingDown(candidate)) resting.push(candidate);
+      else yield { ...candidate, healthy: true };
     }
   }
-  return candidates;
+  for (const candidate of resting) yield { ...candidate, healthy: false };
 }
 
 // ---------------------------------------------------------------------------
@@ -411,18 +423,14 @@ async function chat(messages, opts = {}) {
   }
 
   loadHealth();
-  const candidates = await buildCandidates(active);
-  // Anything that failed recently goes last (but is still tried as a last resort).
-  const healthy = candidates.filter((c) => !isCoolingDown(c));
-  const waterfall = [...healthy, ...candidates.filter(isCoolingDown)];
-  const wasHealthy = new Set(healthy.map((c) => c.id));
   const errors = [];
+  let attempts = 0;
 
   const totalMs = envMs('LLM_TOTAL_TIMEOUT_MS', DEFAULT_TOTAL_TIMEOUT_MS);
   const perModelMs = opts.timeoutMs ?? envMs('LLM_TIMEOUT_MS', DEFAULT_MODEL_TIMEOUT_MS);
   const startedAt = Date.now();
 
-  for (const candidate of waterfall) {
+  for await (const candidate of waterfall(active)) {
     const remaining = totalMs - (Date.now() - startedAt);
     if (remaining < MIN_ATTEMPT_MS) {
       errors.push(`  (gave up: ${Math.round(totalMs / 1000)}s overall limit reached)`);
@@ -432,19 +440,20 @@ async function chat(messages, opts = {}) {
 
     // A provider condemned by an earlier attempt in this very call (key rejected,
     // daily quota spent) can't serve its other models either; don't pay for each.
-    if (wasHealthy.has(candidate.id) && providerResting(candidate.provider)) {
+    if (candidate.healthy && providerResting(candidate.provider)) {
       errors.push(`  ${candidate.id}: skipped, ${PROVIDERS[candidate.provider].label} is resting`);
       continue;
     }
 
     const attemptStart = Date.now();
+    attempts += 1;
     try {
       const text = await callModel(candidate.provider, candidate.model, messages,
         { ...opts, timeoutMs: Math.min(perModelMs, remaining) });
       recordSuccess(candidate);
 
       const secs = ((Date.now() - attemptStart) / 1000).toFixed(1);
-      if (candidate.id !== candidates[0].id) {
+      if (attempts > 1) {
         console.warn(`[LLM] Fell back to model: "${candidate.id}" (replied in ${secs}s).`);
       } else {
         console.log(`[LLM] "${candidate.id}" replied in ${secs}s.`);

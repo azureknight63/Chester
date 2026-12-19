@@ -664,6 +664,48 @@ describe('multiple providers', () => {
         });
     });
 
+    describe('OpenRouter model list is only looked up when the chain reaches OpenRouter', () => {
+        test('not at all while an earlier provider answers', async () => {
+            byProvider({ groq: ok('fast'), cerebras: ok(), openrouter: ok() });
+            await ask(load().chat);
+            expect(modelManager.getFreeModels).not.toHaveBeenCalled();
+        });
+
+        test('a broken model list cannot slow down or break a reply from an earlier provider', async () => {
+            modelManager.getFreeModels.mockRejectedValue(new Error('openrouter models endpoint is down'));
+            byProvider({ groq: ok('fast'), cerebras: ok(), openrouter: ok() });
+            const result = await ask(load().chat);
+            expect(result.provider).toBe('groq');
+        });
+
+        test('looked up once the chain falls through to OpenRouter', async () => {
+            const post = byProvider({ groq: fail('down', 503), cerebras: fail('down', 503), openrouter: ok('or') });
+            const result = await ask(load().chat);
+            expect(modelManager.getFreeModels).toHaveBeenCalledTimes(1);
+            expect(result).toMatchObject({ provider: 'openrouter', model: FREE_MODELS[0] });
+            expect(hostsTried(post)).toEqual(['groq', 'cerebras', 'openrouter']);
+        });
+
+        test('a broken model list still leaves OpenRouter its hard fallback model', async () => {
+            modelManager.getFreeModels.mockRejectedValue(new Error('down'));
+            const post = byProvider({ groq: fail('down', 503), cerebras: fail('down', 503), openrouter: ok('or') });
+            const result = await ask(load().chat);
+            expect(result.model).toBe(FALLBACK_MODEL);
+            expect(modelsTried(post).slice(-1)).toEqual([FALLBACK_MODEL]);
+        });
+
+        test('a provider that is resting is still tried last, and its models are only expanded then', async () => {
+            // Groq answers a 401: it rests. Next chat, healthy providers go first and Groq only as a last resort.
+            const post = byProvider({ groq: fail('bad key', 401), cerebras: ok('c'), openrouter: ok('or') });
+            const { chat } = load();
+            await ask(chat);
+            post.mockClear();
+            byProvider({ groq: ok('g'), cerebras: fail('down', 503), openrouter: fail('down', 503) });
+            const result = await ask(chat);
+            expect(result.provider).toBe('groq');            // everyone else failed, so the resting one is the last resort
+        });
+    });
+
     describe('request shape', () => {
         test.each([
             ['openrouter', { reasoning: { effort: 'low' } }],
