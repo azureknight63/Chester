@@ -1,8 +1,8 @@
 /**
  * modelManager.js
  *
- * Retrieves up to 5 free, text-output models from OpenRouter daily and
- * caches them to disk. Models are sorted by:
+ * Retrieves up to 8 free, text-output, chat-capable models from OpenRouter
+ * daily and caches them to disk. Models are sorted by:
  *   1. Roleplay / character suitability (tagged category)
  *   2. Popularity proxy   (recency — newer = more actively maintained/used)
  *   3. Speed proxy        (smaller context window = lighter model = faster)
@@ -26,10 +26,16 @@ const axios = require('axios');
 // ---------------------------------------------------------------------------
 
 const CACHE_FILE = path.join(__dirname, '.model_cache.json');
-const MAX_MODELS = 5;
+// A longer list is cheap: models that are rate-limited or unusable fail in
+// milliseconds, and llm.js remembers recent failures. It only needs enough
+// runway that a bad day for a few free models doesn't exhaust the waterfall.
+const MAX_MODELS = 8;
 const CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 const FETCH_TIMEOUT_MS = 10_000;
 const ROLEPLAY_CATEGORY = 'roleplay';
+// Bump whenever the filtering/ranking rules change so a cache written by older
+// rules (which may hold models that can't chat) is refetched instead of trusted.
+const CACHE_VERSION = 2;
 
 // ---------------------------------------------------------------------------
 // OpenRouter request config
@@ -72,6 +78,20 @@ function isFreeModel(model) {
     return parseFloat(prompt) === 0 && parseFloat(completion) === 0;
 }
 
+/**
+ * Returns false for models that cannot hold an ordinary chat. OpenRouter lists
+ * some "constrained decoding" tool-call models whose only supported parameters
+ * are `tools` and `tool_choice`: they reject a plain chat request outright
+ * (HTTP 400) and are listed as text-output models, so they used to rank first.
+ * A chat model must accept a token limit. Models with no parameter list at all
+ * are given the benefit of the doubt.
+ */
+function isChatCapable(model) {
+    const params = model.supported_parameters;
+    if (!Array.isArray(params)) return true;
+    return params.includes('max_tokens') || params.includes('max_completion_tokens');
+}
+
 /** Returns true if the model emits only plain text (no images, audio, etc.). */
 function isTextOnly(model) {
     const out = model.architecture?.output_modalities ?? [];
@@ -102,8 +122,8 @@ async function fetchModels(category = null) {
 // ---------------------------------------------------------------------------
 
 /**
- * Filters to free text-only models, deduplicates, ranks, and returns the
- * top MAX_MODELS IDs.
+ * Filters to free, text-only, chat-capable models, deduplicates, ranks, and
+ * returns the top MAX_MODELS IDs.
  *
  * Sorting priority:
  *   1. Roleplay-tagged first       (rpIds membership)
@@ -123,6 +143,7 @@ function rankModels(models, rpIds) {
             if (!m?.id) return false;
             if (!isFreeModel(m)) return false;
             if (!isTextOnly(m)) return false;
+            if (!isChatCapable(m)) return false;
             if (seen.has(m.id)) return false;
             seen.add(m.id);
             return true;
@@ -166,7 +187,7 @@ function readCache() {
  * This prevents a corrupt cache if the process is killed mid-write.
  */
 function writeCache(models) {
-    const payload = JSON.stringify({ fetchedAt: Date.now(), models }, null, 2);
+    const payload = JSON.stringify({ version: CACHE_VERSION, fetchedAt: Date.now(), models }, null, 2);
     const tmp = `${CACHE_FILE}.tmp`;
     try {
         fs.writeFileSync(tmp, payload, 'utf8');
@@ -184,6 +205,7 @@ function writeCache(models) {
  */
 function isCacheValid(cache) {
     if (!cache) return false;
+    if (cache.version !== CACHE_VERSION) return false;
     if (typeof cache.fetchedAt !== 'number') return false;
     if (!Array.isArray(cache.models) || cache.models.length === 0) return false;
     if (!cache.models.every(m => typeof m === 'string' && m.length > 0)) return false;
