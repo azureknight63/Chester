@@ -111,8 +111,8 @@ Chester normally speaks only when he is mentioned. This feature lets him also jo
 react to messages with an emoji, reply when he has something worth adding, open a conversation in a
 channel that has gone quiet, and greet new members. **It is off by default, at two levels.**
 
-> **Status: being built in stages.** This version reacts to messages with an emoji and replies in
-> conversations (levels `quiet` and `friendly`). Conversation-starters (`lively`) and greetings are
+> **Status: being built in stages.** This version reacts to messages with an emoji, replies in
+> conversations and, at `lively`, opens a conversation in a channel that has gone quiet. Greetings are
 > still to come, and `/engage` says so when you pick something that has not shipped.
 
 **1. The bot-level switch (the operator).** Nothing happens unless `.env` has `ENGAGEMENT=on`. Without it
@@ -170,6 +170,22 @@ still allowed:
   he may be able to react where he cannot reply.
 - When a channel is deleted he also takes it off that server's list.
 
+**Opening a conversation (`lively`).** A channel on the list that has had no message for six hours, outside
+quiet hours and within the caps (one a day per channel, three a day per server), may get a
+conversation-starter. He reads its last twelve messages (only those from the last week count as "what they
+were talking about") and shows the model the channel's name and topic, what was said, and twelve sayings
+drawn at random from `quote_library.json`. It may pick one only if the saying clearly connects to the
+channel's purpose or to what was being talked about. **The usual answer is no**, and a channel with neither
+a topic nor any talk in the last week is not even asked. If it picks one, he posts that saying word for word,
+set off as a quotation, followed by a question the model wrote (one question of at most 240 characters,
+held to the same rules as a reply: no link, no web address, no mention), with no ping and no link preview.
+The model never writes the saying itself. A channel he has asked about is not asked about again for six
+hours, whatever the answer, and he asks again at once only if the look failed for a passing reason (then
+after ten minutes). Only ordinary text channels are used (not threads, forums or announcement channels).
+These looks come after any waiting messages, use the same providers and limits, and if the channel wakes up
+while the model is thinking, nothing is posted. Anyone who replies to his post, or mentions him, is
+answered the normal way.
+
 **Mentions come first.** Unprompted work uses only the fast providers (Groq, Cerebras), never OpenRouter and
 never a model that is resting. He counts a mention from the moment he notices it until its reply is sent,
 and does not start unprompted work in that time; he also checks once more just before calling the model.
@@ -218,6 +234,6 @@ after a recent failure, so unprompted chatter cannot take capacity away from rep
 him. These calls share the free-tier limits with every reply to a mention. `llm.chat` supports this with
 `{ providers: ['groq', 'cerebras'], skipResting: true }`, and `llm.isAvailable()` checks first.
 
-**What goes in the log.** Channel ids, counts and reasons ("1 reaction", "Discord refused an action in
-channel ... (code 50013)"). Never a message, a name or what the model said. When Discord refuses an action
+**What goes in the log.** Channel ids, counts and reasons ("1 reaction", "a conversation-starter", "Discord
+refused an action in channel ... (code 50013)"). Never a message, a name or what the model said. When Discord refuses an action
 for lack of permission he leaves that channel alone for an hour, and says so once.

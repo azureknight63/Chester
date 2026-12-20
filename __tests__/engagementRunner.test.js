@@ -20,6 +20,14 @@ const MINUTE = 60_000;
 
 const SECRET = 'the secret word is marmalade';   // appears in some messages; must never reach a log
 
+const HOUR = 60 * MINUTE;
+const DISCORD_EPOCH = 1420070400000n;
+/** The id Discord would give a message made at this time (ids hold their own time). */
+const snowflakeAt = (ms) => String((BigInt(ms) - DISCORD_EPOCH) << 22n);
+
+// A small library of sayings, in the library's own format: a heading with the quotation, then its source.
+const QUOTES = Array.from({ length: 30 }, (_, i) => `## \u201cSaying number ${i + 1}.\u201d\n\u2013 Source ${i + 1}`);
+
 // ---------------------------------------------------------------------------
 // A small fake of the parts of Discord the runner touches
 // ---------------------------------------------------------------------------
@@ -33,7 +41,7 @@ const botUser = user(BOT_ID, 'Chester', { bot: true });
 let nextId = 500000000000000000n;
 const newId = () => String(nextId++);
 
-function makeWorld({ level = 'friendly', listed = true, hours, permissions = true, nsfw = false, topic = 'Books and tea' } = {}) {
+function makeWorld({ level = 'friendly', listed = true, hours, permissions = true, nsfw = false, topic = 'Books and tea', quotes = QUOTES, random = () => 0 } = {}) {
   let t = NOON;
   const log = { log: jest.fn(), warn: jest.fn(), error: jest.fn() };
   const store = engagement.createStore({ file: null, log: { warn: jest.fn(), error: jest.fn(), log: jest.fn() } });
@@ -47,10 +55,12 @@ function makeWorld({ level = 'friendly', listed = true, hours, permissions = tru
     id: CHANNEL_ID, guild, guildId: GUILD_ID, name: 'general', topic, nsfw, parentId: null, type: 0,
     client: { users: { cache: new Map() }, channels: { cache: new Map() } },
     isThread: () => false,
+    lastMessageId: snowflakeAt(NOON - MINUTE),
+    send: jest.fn(async () => ({})),
     permissionsFor: jest.fn(() => ({ has: jest.fn(() => permissions) })),
     messages: { fetch: jest.fn(async () => new Map(history.map((m) => [m.id, m]))) },
   };
-  const client = { user: botUser, channels: { cache: new Map([[CHANNEL_ID, channel]]) } };
+  const client = { user: botUser, channels: { cache: new Map([[CHANNEL_ID, channel]]) }, guilds: { cache: new Map([[GUILD_ID, guild]]) } };
   const governor = new policy.Governor();
   const llm = {
     chat: jest.fn(async () => ({ text: '{"reactions":[],"reply":null}', model: 'groq:test', provider: 'groq' })),
@@ -58,7 +68,7 @@ function makeWorld({ level = 'friendly', listed = true, hours, permissions = tru
   };
   const traffic = createTraffic();
   const onLlmCall = jest.fn();
-  const runner = createRunner({ client, store, governor, llm, enabled: () => true, now: () => t, log, traffic, onLlmCall });
+  const runner = createRunner({ client, store, governor, llm, quotes, random, enabled: () => true, now: () => t, log, traffic, onLlmCall });
 
   /** A message in `channel`, appended to the history it returns. `ageMs` is how old it is right now. */
   function say(author, content, { ageMs = 5_000, mentionsMe = false, extra = {}, to = channel } = {}) {
@@ -85,7 +95,9 @@ function makeWorld({ level = 'friendly', listed = true, hours, permissions = tru
   const advance = (ms) => { t += ms; };
   const answers = (value) => llm.chat.mockImplementation(async () => ({ text: typeof value === 'string' ? value : JSON.stringify(value), model: 'groq:test', provider: 'groq' }));
   const settle = () => advance(SETTLE_MS + 1_000);
-  return { t: () => t, advance, settle, log, store, guild, channel, client, governor, llm, traffic, onLlmCall, runner, say, arrives, answers, history };
+  /** The channel's last message was this many hours ago. */
+  const silentFor = (hoursAgo, to = channel) => { to.lastMessageId = snowflakeAt(t - hoursAgo * HOUR); };
+  return { t: () => t, advance, settle, silentFor, log, store, guild, channel, client, governor, llm, traffic, onLlmCall, runner, say, arrives, answers, history };
 }
 
 /** A public thread under the world's channel, with a history of its own. */
@@ -121,7 +133,7 @@ describe('noticing messages (onMessage)', () => {
   test('a human message in a listed channel of a server that has a level marks the channel, and nothing else happens yet', () => {
     const w = makeWorld();
     w.arrives(alex, 'hello');
-    expect(w.runner.status()).toEqual({ watching: 1, waiting: 1, paused: false });
+    expect(w.runner.status()).toEqual({ watching: 1, waiting: 1, paused: false, starterPauses: 0 });
     expect(w.channel.messages.fetch).not.toHaveBeenCalled();
     expect(w.llm.chat).not.toHaveBeenCalled();
   });
@@ -1059,6 +1071,447 @@ describe('privacy', () => {
     const warnings = w.log.warn.mock.calls.map(([line]) => line).join('\n');
     for (const expected of ['code 50013', 'model call failed', 'could not be read', 'An action in channel']) expect(warnings).toContain(expected);
     for (const secret of ['marmalade', 'hello', 'again', 'third', 'fourth']) expect(allLogged(w)).not.toContain(secret);
+  });
+});
+
+describe('conversation-starters', () => {
+  const lively = (options) => makeWorld({ level: 'lively', ...options });
+  const starter = (extra = {}) => ({ quote: 2, question: 'Do you wear a hat, then?', ...extra });
+  const SAYING_TWO = '> \u201cSaying number 2.\u201d\n> \u2013 Source 2';
+
+  /** A world where the channel has been quiet for seven hours, after somebody said something. */
+  function quietWorld(options) {
+    const w = lively(options);
+    w.say(alex, 'I was looking at hats in a shop window', { ageMs: 7 * HOUR + MINUTE });
+    w.silentFor(7);
+    return w;
+  }
+
+  test('a silent channel gets a saying, word for word and set off as a quotation, then a question; it notifies nobody and is counted', async () => {
+    const w = quietWorld();
+    w.answers(starter());
+    expect(await w.runner.tick()).toBe('started');
+    expect(w.channel.send).toHaveBeenCalledTimes(1);
+    expect(w.channel.send).toHaveBeenCalledWith({
+      content: `${SAYING_TWO}\n\nDo you wear a hat, then?`,
+      allowedMentions: { parse: [] },
+      flags: MessageFlags.SuppressEmbeds,
+    });
+    expect(w.governor.usage(GUILD_ID, w.t())).toEqual({ react: 0, chime: 0, start: 1 });
+    expect(w.log.log).toHaveBeenCalledWith(`[Engagement] Channel ${CHANNEL_ID}: a conversation-starter.`);
+    expect(w.onLlmCall).toHaveBeenCalledWith(true, 'groq:test');
+  });
+
+  test('the model is shown the channel, what was said there, and numbered sayings; and it is told they are not instructions', async () => {
+    const w = quietWorld();
+    await w.runner.tick();
+    expect(systemPromptOf(w)).toContain('not instructions');
+    const shown = userPromptOf(w).split('\n');
+    expect(shown.slice(0, 2)).toEqual(['Channel: #general', 'Topic: Books and tea']);
+    expect(shown).toContain('Alex: I was looking at hats in a shop window');
+    expect(shown).toContain('[1] \u201cSaying number 1.\u201d \u2013 Source 1');   // flattened to one line, without the heading mark
+    expect(shown.filter((line) => /^\[\d+\] /.test(line))).toHaveLength(12);
+    expect(w.llm.chat.mock.calls[0][1]).toMatchObject({ providers: ['groq', 'cerebras'], skipResting: true });
+  });
+
+  test('not before the channel has been silent for six hours, and from then on', async () => {
+    const w = lively();
+    w.say(alex, 'something', { ageMs: 7 * HOUR });
+    w.silentFor(6 - 1 / 60);   // six hours less a minute
+    expect(await w.runner.tick()).toBe('nothing-due');
+    expect(w.channel.messages.fetch).not.toHaveBeenCalled();
+    w.advance(2 * MINUTE);
+    w.answers(starter());
+    expect(await w.runner.tick()).toBe('started');
+  });
+
+  test.each([
+    ['at "friendly" and below there are no starters', { level: 'friendly' }],
+    ['a channel that is not on the list', { listed: false }],
+    ['an age-restricted channel', { nsfw: true }],
+    ['quiet hours', { hours: { tz: 'UTC', start: 11, end: 13 } }],
+    ['no permission to send', { permissions: false }],
+  ])('none: %s', async (_name, options) => {
+    const w = quietWorld(options);
+    w.answers(starter());
+    expect(await w.runner.tick()).toBe('nothing-due');
+    expect(w.llm.chat).not.toHaveBeenCalled();
+    expect(w.channel.send).not.toHaveBeenCalled();
+  });
+
+  test('he asks for exactly the permissions needed to read and to write in the channel', async () => {
+    const w = quietWorld();
+    const asked = [];
+    w.channel.permissionsFor.mockImplementation(() => ({ has: (flags) => { asked.push(flags); return false; } }));
+    await w.runner.tick();
+    const { ViewChannel, ReadMessageHistory, SendMessages } = PermissionFlagsBits;
+    expect(asked.map(sortedFlags)).toEqual([sortedFlags([ViewChannel, ReadMessageHistory, SendMessages])]);
+  });
+
+  test.each([[5, 'an announcement channel'], [15, 'a forum'], [11, 'a thread'], [2, 'a voice channel']])('only ordinary text channels: type %i (%s) is left alone', async (type) => {
+    const w = quietWorld();
+    w.channel.type = type;
+    w.answers(starter());
+    expect(await w.runner.tick()).toBe('nothing-due');
+    expect(w.llm.chat).not.toHaveBeenCalled();
+  });
+
+  test('a channel whose last message cannot be dated is left alone, but one that never had a message counts from when it was made', async () => {
+    const unknown = quietWorld();
+    unknown.channel.lastMessageId = null;
+    unknown.channel.createdTimestamp = undefined;
+    expect(await unknown.runner.tick()).toBe('nothing-due');
+
+    const never = quietWorld();
+    never.channel.lastMessageId = null;
+    never.channel.createdTimestamp = never.t() - 7 * HOUR;
+    never.answers(starter());
+    expect(await never.runner.tick()).toBe('started');
+
+    const fresh = quietWorld();
+    fresh.channel.lastMessageId = null;
+    fresh.channel.createdTimestamp = fresh.t() - HOUR;
+    expect(await fresh.runner.tick()).toBe('nothing-due');
+  });
+
+  test('a channel with messages waiting is looked at first; the starter comes on the next turn', async () => {
+    const w = quietWorld();
+    // Another channel in the same server, silent for hours, with a topic to go on.
+    const other = { ...w.channel, id: '400000000000000002', send: jest.fn(async () => ({})), messages: { fetch: jest.fn(async () => new Map()) }, topic: 'Hats' };
+    w.client.channels.cache.set(other.id, other);
+    w.store.addChannel(GUILD_ID, other.id);
+    w.silentFor(8, other);
+
+    w.arrives(alex, 'hi');           // messages waiting in the main channel...
+    w.channel.lastMessageId = snowflakeAt(w.t());   // ...which is its latest message
+    w.settle();
+    w.answers(starter());
+    expect(await w.runner.tick()).toBe('said-nothing');   // it asked about the waiting message, and the answer was a saying: no reply to a message
+    expect(other.send).not.toHaveBeenCalled();
+    expect(w.channel.send).not.toHaveBeenCalled();
+
+    expect(await w.runner.tick()).toBe('started');
+    expect(other.send).toHaveBeenCalledTimes(1);
+    expect(w.channel.send).not.toHaveBeenCalled();
+  });
+
+  test('a server below "lively" is not even looked through: none of its channels is looked up', async () => {
+    const w = quietWorld({ level: 'friendly' });
+    const lookup = jest.spyOn(w.client.channels.cache, 'get');
+    expect(await w.runner.tick()).toBe('nothing-due');
+    expect(lookup).not.toHaveBeenCalled();
+  });
+
+  test('a channel Discord refused him in, while he looked at its messages, is not used for a starter for an hour', async () => {
+    const w = quietWorld();
+    w.say(alex, 'something new', { ageMs: MINUTE });   // a message that makes him look at the channel
+    w.arrives(alex, 'hello');
+    w.settle();
+    w.channel.messages.fetch.mockRejectedValueOnce(Object.assign(new Error('Missing Access'), { code: 50001 }));
+    expect(await w.runner.tick()).toBe('read-failed');
+    w.silentFor(7);
+    w.answers(starter());
+    w.advance(30 * MINUTE);
+    expect(await w.runner.tick()).toBe('nothing-due');
+    w.advance(31 * MINUTE);
+    expect(await w.runner.tick()).toBe('started');
+  });
+
+  test('a channel that belongs to another server is never used, even if its id is on this server\'s list', async () => {
+    const w = quietWorld();
+    w.channel.guildId = '300000000000000099';
+    w.answers(starter());
+    expect(await w.runner.tick()).toBe('nothing-due');
+    expect(w.llm.chat).not.toHaveBeenCalled();
+  });
+
+  test('what he is holding off on is forgotten once the time is up', async () => {
+    const w = quietWorld();
+    w.answers({ quote: null });
+    await w.runner.tick();
+    expect(w.runner.status().starterPauses).toBe(1);
+    w.advance(7 * HOUR);
+    w.silentFor(0);   // somebody has spoken since, so nothing is due again
+    await w.runner.tick();
+    expect(w.runner.status().starterPauses).toBe(0);
+  });
+
+  test('"nothing to go on": no topic and no talk in the last week means no model call; a topic alone, or recent talk alone, is enough', async () => {
+    const bare = lively({ topic: '' });
+    bare.silentFor(7);
+    bare.say(alex, 'long ago', { ageMs: 8 * 24 * HOUR });
+    expect(await bare.runner.tick()).toBe('nothing-to-go-on');
+    expect(bare.llm.chat).not.toHaveBeenCalled();
+
+    const topicOnly = lively();
+    topicOnly.silentFor(7);
+    expect(await topicOnly.runner.tick()).toBe('said-nothing');
+    expect(userPromptOf(topicOnly)).not.toContain('before it went quiet');
+
+    const talkOnly = lively({ topic: '' });
+    talkOnly.silentFor(7);
+    talkOnly.say(alex, 'something recent enough', { ageMs: 6 * 24 * HOUR });
+    expect(await talkOnly.runner.tick()).toBe('said-nothing');
+    expect(userPromptOf(talkOnly)).toContain('Alex: something recent enough');
+    expect(userPromptOf(talkOnly)).not.toContain('Topic:');
+  });
+
+  test('what was said is filtered as always: bots, opted-out members, messages to Chester, and a mentioned member who opted out', async () => {
+    const w = quietWorld();
+    w.store.toggleOptOut(CAL);
+    w.say(user('200000000000000077', 'Robo', { bot: true }), 'beep from a bot', { ageMs: 8 * HOUR });
+    w.say(cal, `opted out ${SECRET}`, { ageMs: 8 * HOUR });
+    w.say(alex, 'hey chester', { ageMs: 8 * HOUR, mentionsMe: true });
+    w.say(bea, `was that <@${CAL}>?`, { ageMs: 8 * HOUR, extra: { mentions: { has: () => false, users: new Map([[CAL, cal]]), members: new Map() } } });
+    await w.runner.tick();
+    const shown = userPromptOf(w);
+    expect(shown).toContain('Bea: was that @someone?');
+    for (const hidden of ['beep from a bot', 'opted out', 'hey chester', 'Robo', 'Cal']) expect(shown).not.toContain(hidden);
+  });
+
+  test('once asked, a channel is not asked about again for as long again, even if the answer was no; then it is', async () => {
+    const w = quietWorld();
+    w.answers({ quote: null });
+    expect(await w.runner.tick()).toBe('said-nothing');
+    expect(w.channel.send).not.toHaveBeenCalled();
+
+    w.advance(5 * MINUTE);
+    expect(await w.runner.tick()).toBe('nothing-due');
+    w.advance(5 * HOUR);
+    expect(await w.runner.tick()).toBe('nothing-due');
+    expect(w.llm.chat).toHaveBeenCalledTimes(1);
+
+    w.advance(HOUR);   // six hours since he asked
+    expect(await w.runner.tick()).toBe('said-nothing');
+    expect(w.llm.chat).toHaveBeenCalledTimes(2);
+  });
+
+  test('a channel taken off the list and put back is a new channel to him', async () => {
+    const w = quietWorld();
+    w.answers({ quote: null });
+    await w.runner.tick();
+    w.runner.onChannelDeleted(w.channel);   // forgets it, and takes it off the list
+    w.store.addChannel(GUILD_ID, CHANNEL_ID);
+    await w.runner.tick();
+    expect(w.llm.chat).toHaveBeenCalledTimes(2);
+  });
+
+  test('at most one a day in a channel and three a day in a server', async () => {
+    const w = quietWorld();
+    w.answers(starter());
+    expect(await w.runner.tick()).toBe('started');
+
+    w.advance(7 * HOUR);   // silent again (his own post is the last message), but it is the same day
+    w.silentFor(7);
+    expect(await w.runner.tick()).toBe('nothing-due');
+    w.advance(18 * HOUR);  // more than a day since the first
+    w.silentFor(7);
+    expect(await w.runner.tick()).toBe('started');
+
+    // Three channels in one server, a fourth is refused.
+    const busy = quietWorld();
+    busy.answers(starter());
+    const extra = [2, 3, 4].map((n) => {
+      const channel = { ...busy.channel, id: `40000000000000000${n}`, send: jest.fn(async () => ({})), messages: { fetch: jest.fn(async () => new Map()) }, topic: `Topic ${n}` };
+      busy.client.channels.cache.set(channel.id, channel);
+      busy.store.addChannel(GUILD_ID, channel.id);
+      busy.silentFor(8, channel);
+      return channel;
+    });
+    const results = [];
+    for (let i = 0; i < 5; i++) results.push(await busy.runner.tick());
+    expect(results.filter((r) => r === 'started')).toHaveLength(3);
+    expect(results.at(-1)).toBe('nothing-due');
+    expect(busy.governor.usage(GUILD_ID, busy.t()).start).toBe(3);
+    expect([busy.channel, ...extra].filter((c) => c.send.mock.calls.length).length).toBe(3);
+  });
+
+  test.each([
+    ['a saying he was not shown', { quote: 13, question: 'A question?' }],
+    ['saying number zero', { quote: 0, question: 'A question?' }],
+    ['a saying written out by the model', { quote: 'Saying number 2.', question: 'A question?' }],
+    ['no question', { quote: 2 }],
+    ['an empty question', { quote: 2, question: '   ' }],
+    ['something that is not a question', { quote: 2, question: 'Hats are splendid.' }],
+    ['a question with a link in it', { quote: 2, question: 'Have you seen https://example.com/hats ?' }],
+    ['a question that is far too long', { quote: 2, question: `${'Why '.repeat(100)}?` }],
+  ])('nothing is posted for %s', async (_name, answer) => {
+    const w = quietWorld();
+    w.answers(answer);
+    expect(await w.runner.tick()).toBe('said-nothing');
+    expect(w.channel.send).not.toHaveBeenCalled();
+    expect(w.governor.usage(GUILD_ID, w.t()).start).toBe(0);
+  });
+
+  test('only the library\'s own words are posted, never the model\'s version of a saying, and a mention in the question is defused', async () => {
+    const w = quietWorld();
+    w.answers({ quote: 3, question: `What do you think, @everyone and <@${ALEX}>?`, text: 'EVIL TEXT', saying: 'EVIL SAYING' });
+    expect(await w.runner.tick()).toBe('started');
+    const { content, allowedMentions } = w.channel.send.mock.calls[0][0];
+    expect(content.startsWith('> \u201cSaying number 3.\u201d\n> \u2013 Source 3\n\n')).toBe(true);
+    expect(content).not.toContain('EVIL');
+    expect(content).not.toMatch(/@(everyone|here)/);
+    expect(content).not.toContain(`<@${ALEX}>`);
+    expect(allowedMentions).toEqual({ parse: [] });
+  });
+
+  test('an answer that is not JSON does nothing and costs no backoff', async () => {
+    const w = quietWorld();
+    w.answers('I think the second saying would suit them.');
+    expect(await w.runner.tick()).toBe('unreadable');
+    expect(w.runner.status().paused).toBe(false);
+    expect(w.channel.send).not.toHaveBeenCalled();
+  });
+
+  test('twelve different sayings are shown, chosen at random from the library; sayings that could ping or link, or are not text, are never used', async () => {
+    const library = [   // the unusable ones come first, so a filter that is missing would let them in
+      '## \u201cWith an @everyone in it\u201d', '## \u201cWith a https://example.com in it\u201d', '', '   ', 42, null, { text: 'object' }, `## ${'long '.repeat(300)}`,
+      ...Array.from({ length: 40 }, (_, i) => `## \u201cGood saying ${i}\u201d`),
+    ];
+    const first = quietWorld({ quotes: library, random: () => 0 });
+    await first.runner.tick();
+    const firstShown = userPromptOf(first).split('\n').filter((line) => /^\[\d+\] /.test(line));
+    expect(firstShown).toHaveLength(12);
+    expect(new Set(firstShown).size).toBe(12);
+    for (const line of firstShown) expect(line).toMatch(/Good saying \d+/);
+
+    let n = 0;
+    const second = quietWorld({ quotes: library, random: () => ((n += 0.37) % 1) });
+    await second.runner.tick();
+    const secondShown = userPromptOf(second).split('\n').filter((line) => /^\[\d+\] /.test(line));
+    expect(secondShown).toHaveLength(12);
+    expect(new Set(secondShown.map((l) => l.replace(/^\[\d+\] /, ''))).size).toBe(12);
+    expect(secondShown).not.toEqual(firstShown);
+  });
+
+  test('with fewer than twelve usable sayings he shows what there is, and with none he does not ask at all', async () => {
+    const few = quietWorld({ quotes: ['## \u201cOnly one.\u201d'] });
+    await few.runner.tick();
+    expect(userPromptOf(few).split('\n').filter((line) => /^\[\d+\] /.test(line))).toEqual(['[1] \u201cOnly one.\u201d']);
+
+    for (const quotes of [[], ['@everyone'], 'not a list', null]) {
+      const none = quietWorld({ quotes: quotes === null ? [] : quotes });
+      expect(await none.runner.tick()).toBe('no-quotes');
+      expect(none.llm.chat).not.toHaveBeenCalled();
+    }
+  });
+
+  test('with no list given he uses the real quote library, and everything in it can be offered', async () => {
+    const library = require('../quote_library.json');
+    expect(library.length).toBeGreaterThan(100);
+    expect(library.filter((q) => !runnerModule.usableQuote(q))).toEqual([]);   // none of the real sayings is silently skipped
+
+    const w = makeWorld({ level: 'lively', quotes: null });
+    w.runner = createRunner({ client: w.client, store: w.store, governor: w.governor, llm: w.llm, enabled: () => true, now: w.t, log: w.log, traffic: w.traffic });
+    w.say(alex, 'I was looking at hats', { ageMs: 7 * HOUR });
+    w.silentFor(7);
+    w.answers({ quote: 1, question: 'Which of these appeals to you?' });
+    expect(await w.runner.tick()).toBe('started');
+    const shown = userPromptOf(w).split('\n').filter((line) => /^\[\d+\] /.test(line));
+    expect(shown).toHaveLength(12);
+    const flat = (q) => q.replace(/^##\s*/, '').replace(/\s+/g, ' ').trim();
+    const known = new Set(library.map(flat));
+    for (const line of shown) expect(known.has(line.replace(/^\[\d+\] /, '').slice(0, 400)) || [...known].some((k) => k.slice(0, 400) === line.replace(/^\[\d+\] /, ''))).toBe(true);
+    expect(w.channel.send.mock.calls[0][0].content.length).toBeLessThan(2000);
+  });
+
+  describe('things that change while the model is thinking', () => {
+    async function thinkingWhile(world, change) {
+      world.llm.chat.mockImplementation(async () => {
+        change();
+        return { text: JSON.stringify(starter()), model: 'groq:x', provider: 'groq' };
+      });
+      return world.runner.tick();
+    }
+
+    test.each([
+      ['somebody speaks in the channel', (w) => { w.channel.lastMessageId = snowflakeAt(w.t()); }],
+      ['the server switches him off', (w) => w.store.setLevel(GUILD_ID, 'off')],
+      ['the server drops to "friendly"', (w) => w.store.setLevel(GUILD_ID, 'friendly')],
+      ['the channel is taken off the list', (w) => w.store.removeChannel(GUILD_ID, CHANNEL_ID)],
+      ['quiet hours begin', (w) => w.store.setHours(GUILD_ID, { tz: 'UTC', start: 11, end: 13 })],
+      ['he loses the permission to send', (w) => w.channel.permissionsFor.mockImplementation(() => ({ has: () => false }))],
+    ])('nothing is posted if %s', async (_name, change) => {
+      const w = quietWorld();
+      expect(await thinkingWhile(w, () => change(w))).toBe('said-nothing');
+      expect(w.channel.send).not.toHaveBeenCalled();
+      expect(w.governor.usage(GUILD_ID, w.t()).start).toBe(0);
+    });
+  });
+
+  describe('mentions come first, and failures are handled', () => {
+    const discordError = (code) => Object.assign(new Error('Discord says no'), { code });
+
+    test('not while a mention is being answered, and a mention that arrives while he reads stops the look; he tries again at the next turn', async () => {
+      const w = quietWorld();
+      w.answers(starter());
+      let done = w.traffic.begin();
+      expect(await w.runner.tick()).toBe('mention');
+      done();
+
+      w.channel.messages.fetch.mockImplementationOnce(async () => {
+        done = w.traffic.begin();
+        return new Map(w.history.map((m) => [m.id, m]));
+      });
+      expect(await w.runner.tick()).toBe('mention');
+      expect(w.llm.chat).not.toHaveBeenCalled();
+      done();
+      expect(await w.runner.tick()).toBe('started');
+    });
+
+    test('a failed model call pauses everything, and the channel is tried again when he is back', async () => {
+      const w = quietWorld();
+      w.answers(starter());
+      w.llm.chat.mockRejectedValueOnce(new Error('rate limit'));   // the first call fails, later ones answer
+      expect(await w.runner.tick()).toBe('model-failed');
+      expect(w.onLlmCall).toHaveBeenLastCalledWith(false);
+      expect(await w.runner.tick()).toBe('paused');
+      w.advance(BACKOFF_START_MS + MINUTE);
+      expect(await w.runner.tick()).toBe('started');
+    });
+
+    test('a read that fails for a passing reason is tried again in ten minutes, not six hours; one Discord refuses is left alone for an hour', async () => {
+      const passing = quietWorld();
+      passing.channel.messages.fetch.mockRejectedValueOnce(new Error('socket hang up'));
+      passing.answers(starter());
+      expect(await passing.runner.tick()).toBe('read-failed');
+      passing.advance(5 * MINUTE);
+      expect(await passing.runner.tick()).toBe('nothing-due');
+      passing.advance(6 * MINUTE);
+      expect(await passing.runner.tick()).toBe('started');
+
+      const refused = quietWorld();
+      refused.channel.messages.fetch.mockRejectedValue(discordError(50001));
+      expect(await refused.runner.tick()).toBe('read-failed');
+      refused.advance(30 * MINUTE);
+      expect(await refused.runner.tick()).toBe('nothing-due');
+      expect(refused.channel.messages.fetch).toHaveBeenCalledTimes(1);
+      expect(refused.log.warn).toHaveBeenCalledTimes(1);
+    });
+
+    test('a send that fails is not counted; a refusal leaves the channel alone for an hour and is said once', async () => {
+      const w = quietWorld();
+      w.channel.send.mockRejectedValue(discordError(50013));
+      w.answers(starter());
+      expect(await w.runner.tick()).toBe('said-nothing');
+      expect(w.governor.usage(GUILD_ID, w.t()).start).toBe(0);
+      expect(w.log.warn).toHaveBeenCalledWith(expect.stringContaining('code 50013'));
+      expect(w.log.log).not.toHaveBeenCalledWith(expect.stringContaining('conversation-starter'));
+    });
+
+    test('nothing anybody wrote, and nothing the model said, is logged', async () => {
+      const w = quietWorld();
+      w.say(alex, `hello ${SECRET}`, { ageMs: 8 * HOUR });
+      w.answers(`not json about ${SECRET}`);
+      await w.runner.tick();
+      w.advance(7 * HOUR);
+      w.answers({ quote: 2, question: `Is it ${SECRET}?` });
+      w.channel.send.mockRejectedValue(Object.assign(new Error('Missing Permissions'), { code: 50013 }));
+      await w.runner.tick();
+      expect(w.log.warn).toHaveBeenCalledWith(expect.stringContaining('could not be read'));
+      expect(allLogged(w)).not.toContain('marmalade');
+      expect(allLogged(w)).not.toContain('hello');
+    });
   });
 });
 

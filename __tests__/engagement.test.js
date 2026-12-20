@@ -98,8 +98,8 @@ describe('gatewayIntents', () => {
   });
 
   // What this stage ships. Each later stage changes this on purpose, together with the code that makes it true.
-  test('this build reacts and replies, and does not yet start conversations or greet', () => {
-    expect(AVAILABLE).toEqual({ react: true, chime: true, start: false, greet: false });
+  test('this build reacts, replies and starts conversations, and does not yet greet', () => {
+    expect(AVAILABLE).toEqual({ react: true, chime: true, start: true, greet: false });
   });
 
   test('so, with the gate on, it asks for Message Content and not for Server Members; with the gate off, for neither', () => {
