@@ -3,7 +3,7 @@
 const policy = require('../engagementPolicy');
 
 const {
-  BEHAVIOURS, RULES, LEVEL_BLURB, rulesFor, levelAllows, plural, localHour, hasQuietHours, inQuietHours,
+  BEHAVIOURS, RULES, LEVEL_BLURB, rulesFor, levelAllows, retentionMs, plural, describeDays, localHour, hasQuietHours, inQuietHours,
   describeQuietHours, channelInfo, isChannelInfo, governedChannelId, channelVerdict, Governor, getGovernor,
   _resetGovernor, decide,
 } = policy;
@@ -77,18 +77,44 @@ describe('what each level allows', () => {
     expect(RULES.quiet.reactionsPerHour).toBeLessThan(RULES.friendly.reactionsPerHour);
     expect(RULES.friendly.reactionsPerHour).toBeLessThan(RULES.lively.reactionsPerHour);
     expect(RULES.friendly.chimeCooldownMs).toBeGreaterThan(RULES.lively.chimeCooldownMs);
-    expect(RULES.friendly.chimesPerDay).toBeLessThan(RULES.lively.chimesPerDay);
+    expect(RULES.friendly.chimesPerDay).toBeLessThanOrEqual(RULES.lively.chimesPerDay);
+  });
+
+  test('the default caps are the ones Alex chose: at most 3 replies a day, and one conversation-starter every 3 days', () => {
+    const repliers = LEVELS.filter((l) => levelAllows(l, 'chime'));
+    expect(repliers).toEqual(['friendly', 'lively']);   // so the loop below checked something
+    for (const level of repliers) expect([level, RULES[level].chimesPerDay]).toEqual([level, 3]);
+    const starters = LEVELS.filter((l) => levelAllows(l, 'start'));
+    expect(starters).toEqual(['lively']);
+    for (const level of starters) expect([level, RULES[level].starterEveryMs]).toEqual([level, 3 * DAY]);
+  });
+
+  test('describeDays: a window in whole days, rounded up so it is never understated, and never "1 days"', () => {
+    expect(describeDays(DAY)).toBe('day');
+    expect(describeDays(3 * DAY)).toBe('3 days');
+    expect(describeDays(2 * DAY)).toBe('2 days');
+    expect(describeDays(DAY + 1)).toBe('2 days');
+    expect(describeDays(HOUR)).toBe('day');
   });
 
   test('what lets him open conversations is fully specified, and he may ask the model at least as often as he may post', () => {
     for (const level of LEVELS.filter((l) => levelAllows(l, 'start'))) {
       const rules = rulesFor(level);
-      for (const key of ['starterSilenceMs', 'startersPerChannelPerDay', 'startersPerDay', 'starterLooksPerDay']) {
+      for (const key of ['starterSilenceMs', 'starterEveryMs', 'starterLooksPerDay']) {
         expect(Number.isInteger(rules[key]) && rules[key] > 0).toBe(true);
       }
-      expect(rules.starterLooksPerDay).toBeGreaterThanOrEqual(rules.startersPerDay);
+      const mostPostsInADay = Math.ceil(DAY / rules.starterEveryMs);
+      expect(rules.starterLooksPerDay).toBeGreaterThanOrEqual(mostPostsInADay);
     }
     expect(LEVELS.filter((l) => levelAllows(l, 'start'))).toEqual(['lively']);   // so the loop above checked something
+  });
+
+  test('the Governor remembers a conversation-starter for as long as any level looks back on it, and everything else for a day', () => {
+    const windows = LEVELS.filter((l) => levelAllows(l, 'start')).map((l) => RULES[l].starterEveryMs);
+    expect(windows.length).toBeGreaterThan(0);
+    expect(retentionMs('start')).toBe(Math.max(DAY, ...windows));
+    expect(retentionMs('start')).toBeGreaterThan(DAY);   // the point: a starter's window is longer than a day, so a day's memory would not do
+    for (const kind of BEHAVIOURS.filter((b) => b !== 'start')) expect([kind, retentionMs(kind)]).toEqual([kind, DAY]);
   });
 
   test('RULES and LEVEL_BLURB describe exactly the levels the store accepts, in order', () => {
@@ -126,9 +152,9 @@ describe('what each level allows', () => {
         for (let i = 0; i < 40; i++) g.record('chime', { guildId: G, channelId: C1 }, T0 + i * gap);
         return { now: T0 + 39 * gap + gap, scope: { guildId: G, channelId: C1, level }, expect: /replies a day/ };
       },
-      start: (g, level) => {                                  // starters a day, per server across channels
-        for (let i = 0; i < 20; i++) g.record('start', { guildId: G, channelId: `${C2}${i}` }, T0 + i);
-        return { now: T0 + HOUR, scope: { guildId: G, channelId: C1, level }, expect: /conversation-starters a day in this server/ };
+      start: (g, level) => {                                  // one starter per window, per server across channels
+        g.record('start', { guildId: G, channelId: C2 }, T0);
+        return { now: T0 + HOUR, scope: { guildId: G, channelId: C1, level }, expect: /one conversation-starter every 3 days in this server/ };
       },
     };
     expect(Object.keys(scenarios)).toEqual([...BEHAVIOURS]);   // a new behaviour needs a scenario here
@@ -148,11 +174,8 @@ describe('what each level allows', () => {
     expect(checked).toBeGreaterThan(0);
   });
 
-  test('the per-channel caps bite too: a second starter in one channel, and the reply cooldown', () => {
+  test('the reply cooldown is per channel', () => {
     const g = new Governor();
-    g.record('start', { guildId: G, channelId: C1 }, T0);
-    expect(g.allow('start', { guildId: G, channelId: C1, level: 'lively' }, T0 + HOUR).why).toMatch(/a day in this channel/);
-    expect(g.allow('start', { guildId: G, channelId: C2, level: 'lively' }, T0 + HOUR)).toEqual({ ok: true });
     g.record('chime', { guildId: G, channelId: C1 }, T0);
     expect(g.allow('chime', { guildId: G, channelId: C1, level: 'friendly' }, T0 + MIN).why).toMatch(/one reply per 30 minutes/);
   });
@@ -405,17 +428,27 @@ describe('the Governor: caps', () => {
     expect(g.allow('chime', { guildId: '888888888888888888', channelId: '999999999999999999', level: 'friendly' }, T0 + HOUR).ok).toBe(true);
   });
 
-  test('starters: one a day per channel and three a day per server at lively', () => {
+  test('starters: one every 3 days per server, whichever channel, and free again exactly 3 days on', () => {
+    const g = new Governor();
+    const refused = { ok: false, why: 'one conversation-starter every 3 days in this server' };
+    g.record('start', ctx('lively', C1), T0);
+    for (const [channel, later] of [[C1, HOUR], [C2, HOUR], [C2, DAY + HOUR], [C2, 2 * DAY + 23 * HOUR]]) {
+      expect([channel, later, g.allow('start', ctx('lively', channel), T0 + later)]).toEqual([channel, later, refused]);
+    }
+    expect(g.allow('start', ctx('lively', C2), T0 + 3 * DAY - 1)).toEqual(refused);
+    expect(g.allow('start', ctx('lively', C2), T0 + 3 * DAY)).toEqual({ ok: true });
+    expect(g.allow('start', { guildId: '888888888888888888', channelId: C1, level: 'lively' }, T0 + HOUR)).toEqual({ ok: true });   // another server has its own
+  });
+
+  test('a conversation-starter is still counted after everything else has been forgotten (a day on, and two days on)', () => {
     const g = new Governor();
     g.record('start', ctx('lively', C1), T0);
-    expect(g.allow('start', ctx('lively', C1), T0 + HOUR).ok).toBe(false);
-    expect(g.allow('start', ctx('lively', C2), T0 + HOUR).ok).toBe(true);
-    g.record('start', ctx('lively', C2), T0 + MIN);
-    g.record('start', ctx('lively', '999999999999999999'), T0 + 2 * MIN);
-    const blocked = g.allow('start', ctx('lively', '121212121212121212'), T0 + HOUR);
-    expect(blocked.ok).toBe(false);
-    expect(blocked.why).toMatch(/3 conversation-starters a day/);
-    expect(g.allow('start', ctx('lively', C1), T0 + DAY + HOUR).ok).toBe(true);
+    g.record('react', ctx('lively', C2), T0 + 2 * DAY);   // any write prunes: this one would drop a starter that was kept only for a day
+    expect(g.usage(G, T0 + 2 * DAY).start).toBe(0);        // "the last 24 hours" no longer shows it...
+    expect(g.allow('start', ctx('lively', C2), T0 + 2 * DAY).ok).toBe(false);   // ...but the cap still does
+    g.record('react', ctx('lively', C2), T0 + 3 * DAY + HOUR);
+    expect(g.allow('start', ctx('lively', C2), T0 + 3 * DAY + HOUR).ok).toBe(true);
+    expect(g.events.filter((e) => e.kind === 'start')).toHaveLength(0);   // and once the window has passed it is forgotten, so memory stays bounded
   });
 
   test('a level that does not allow the behaviour refuses it, caps or no caps', () => {

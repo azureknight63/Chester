@@ -37,14 +37,18 @@ const BEHAVIOURS = Object.freeze(['react', 'chime', 'start']);
  *   evalEveryMs              how often an active channel may be looked at (one LLM call)
  *   reactionsPerHour         per channel
  *   chimeCooldownMs          minimum gap between replies in one channel
- *   chimesPerDay             per server, rolling 24 hours
+ *   chimesPerDay             per server, rolling 24 hours (a reply to someone who mentions him is
+ *                            not a chime and is not counted)
  *   starterSilenceMs         how long a channel must have been silent before he opens a topic
  *                            (enforced by whoever starts conversations: decide() does not know
  *                            when a channel last had a message)
- *   startersPerChannelPerDay, startersPerDay
+ *   starterEveryMs           the least time between two conversation-starters in one server,
+ *                            whichever channel they are in (a rolling window, so it is also the
+ *                            longest the Governor has to remember a starter: see retentionMs)
  *   starterLooksPerDay       how many times a day, per server, he may ask the model whether to
  *                            open a conversation (the usual answer is no, so this is a budget for
- *                            model calls and is higher than startersPerDay; enforced by the runner)
+ *                            model calls and is higher than the number he may post; enforced by
+ *                            the runner)
  */
 const RULES = Object.freeze({
   off: Object.freeze({ react: false, chime: false, start: false }),
@@ -54,14 +58,23 @@ const RULES = Object.freeze({
   }),
   friendly: Object.freeze({
     react: true, chime: true, start: false,
-    evalEveryMs: 10 * MINUTE, reactionsPerHour: 8, chimeCooldownMs: 30 * MINUTE, chimesPerDay: 8,
+    evalEveryMs: 10 * MINUTE, reactionsPerHour: 8, chimeCooldownMs: 30 * MINUTE, chimesPerDay: 3,
   }),
   lively: Object.freeze({
     react: true, chime: true, start: true,
-    evalEveryMs: 5 * MINUTE, reactionsPerHour: 12, chimeCooldownMs: 15 * MINUTE, chimesPerDay: 20,
-    starterSilenceMs: 6 * HOUR, startersPerChannelPerDay: 1, startersPerDay: 3, starterLooksPerDay: 12,
+    evalEveryMs: 5 * MINUTE, reactionsPerHour: 12, chimeCooldownMs: 15 * MINUTE, chimesPerDay: 3,
+    starterSilenceMs: 6 * HOUR, starterEveryMs: 3 * DAY, starterLooksPerDay: 12,
   }),
 });
+
+/**
+ * How long the Governor must remember something he did. A day, except for conversation-starters,
+ * whose cap looks back as far as the longest starterEveryMs of any level. Derived from RULES, so a
+ * longer window cannot be set without the Governor remembering that long (it would otherwise
+ * forget a starter after a day and allow the next one early).
+ */
+const STARTER_MEMORY_MS = Math.max(DAY, ...Object.values(RULES).map((rules) => rules.starterEveryMs ?? 0));
+const retentionMs = (kind) => (kind === 'start' ? STARTER_MEMORY_MS : DAY);
 
 /** One line per level, for /engage and the docs. */
 const LEVEL_BLURB = Object.freeze({
@@ -84,6 +97,12 @@ function capOf(rules, field) {
 
 /** "1 reaction", "2 reactions", "1 reply", "2 replies". */
 const plural = (n, noun, pluralNoun = `${noun}s`) => `${n} ${n === 1 ? noun : pluralNoun}`;
+
+/** "day", "3 days": a window in whole days (never "1 days"). A window that is not a whole number of days is rounded up, so it is never understated. */
+const describeDays = (ms) => {
+  const days = Math.ceil(ms / DAY);
+  return days === 1 ? 'day' : `${days} days`;
+};
 
 /** An id as a string, or null if there is none (so that `undefined` never becomes a server called "undefined"). */
 const idOf = (value) => (value === undefined || value === null || value === '' ? null : String(value));
@@ -210,9 +229,9 @@ class Governor {
     this.evaluated = new Map();   // channelId -> time of its last evaluation
   }
 
-  /** Forgets what is older than the longest window, so memory stays bounded. Runs on every write. */
+  /** Forgets what is older than the longest window that looks at it, so memory stays bounded. Runs on every write. */
   prune(now) {
-    this.events = this.events.filter((e) => now - e.t < DAY);
+    this.events = this.events.filter((e) => now - e.t < retentionMs(e.kind));
     for (const [channelId, t] of this.evaluated) {
       if (now - t >= DAY) this.evaluated.delete(channelId);
     }
@@ -280,13 +299,9 @@ class Governor {
         return { ok: true };
       }
       case 'start': {
-        const perChannel = capOf(rules, 'startersPerChannelPerDay');
-        const perServer = capOf(rules, 'startersPerDay');
-        if (this.count('start', now, DAY, inChannel) >= perChannel) {
-          return { ok: false, why: `${plural(perChannel, 'conversation-starter')} a day in this channel` };
-        }
-        if (this.count('start', now, DAY, inGuild) >= perServer) {
-          return { ok: false, why: `${plural(perServer, 'conversation-starter')} a day in this server` };
+        const every = capOf(rules, 'starterEveryMs');
+        if (this.count('start', now, every, inGuild) > 0) {
+          return { ok: false, why: `one conversation-starter every ${describeDays(every)} in this server` };
         }
         return { ok: true };
       }
@@ -374,7 +389,9 @@ module.exports = {
   LEVEL_BLURB,
   rulesFor,
   levelAllows,
+  retentionMs,
   plural,
+  describeDays,
   localHour,
   hasQuietHours,
   inQuietHours,

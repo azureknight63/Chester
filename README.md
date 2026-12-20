@@ -172,8 +172,8 @@ still allowed:
 - When a channel is deleted he also takes it off that server's list.
 
 **Opening a conversation (`lively`).** A channel on the list that has had no message for six hours (a message
-in one of its threads counts), outside quiet hours and within the caps (one a day per channel, three a day per
-server), may get a conversation-starter. He reads its last twelve messages (only those from the last week
+in one of its threads counts), outside quiet hours and within the cap (one every three days per server, in
+whichever channel), may get a conversation-starter. He reads its last twelve messages (only those from the last week
 count as "what they were talking about") and shows the model the channel's name and topic, what was said, and
 twelve sayings drawn at random from `quote_library.json`, each shown whole. It may pick one only if the
 saying clearly connects to the channel's purpose or to what was being talked about. **The usual answer is
@@ -238,10 +238,13 @@ after the first success. A restart forgets the counters and which messages he ha
 after one he may do slightly more than the caps would otherwise allow, but never to a message more than 45
 minutes old, nor to one he has already reacted to or replied to (he reads both back from the channel).
 
-Each level is also rate-limited (for example, at `friendly`: at most one reply per channel per 30 minutes
-and 8 a day per server). The numbers are in `engagementPolicy.js`; they are first-release proposals, so
-adjust them there. The counters live in memory, so a restart starts them again from zero. During quiet
-hours he does nothing, except that greetings still happen.
+Each level is also rate-limited. He makes at most **3 replies a day per server** (at `friendly` and `lively`,
+and never more than one per channel per 30 or 15 minutes), and at `lively` at most **one conversation-starter
+every 3 days per server**, whichever channel it is in. Answering someone who mentions him is not counted: only
+what he says unprompted. The numbers are in `engagementPolicy.js`; adjust them there. The counters live in
+memory, so a restart starts them again from zero, which for the three-day starter limit means he may open a
+conversation sooner than that after a restart. During quiet hours he does nothing, except that greetings
+still happen.
 
 **Members can opt out.** Anyone can run `/quiet`: from then on, in every server, Chester will not react
 to, reply to or greet them on his own, and their messages are dropped before anything is sent to an AI

@@ -1341,28 +1341,31 @@ describe('conversation-starters', () => {
     expect(w.llm.chat).toHaveBeenCalledTimes(2);
   });
 
-  test('at most one a day in a channel and three a day in a server', async () => {
+  test('at most one a server every three days, whichever channel it is in, and no look at the model while that holds', async () => {
+    const DAY = 24 * HOUR;
     const w = quietWorld();
+    const other = addChannel(w, { id: '400000000000000003', topic: 'Another topic' });
+    const posts = () => w.channel.send.mock.calls.length + other.send.mock.calls.length;
+    const quietAgain = () => { w.silentFor(7); w.silentFor(7, other); };
     w.answers(starter());
     expect(await w.runner.tick()).toBe('started');
+    expect(posts()).toBe(1);
+    const first = w.t();
 
-    w.advance(7 * HOUR);   // silent again (his own post is the last message), but it is the same day
-    w.silentFor(7);
-    expect(await w.runner.tick()).toBe('nothing-due');
-    w.advance(18 * HOUR);  // more than a day since the first
-    w.silentFor(7);
+    // Both channels go quiet again at moments the old caps (a day per channel) would have allowed.
+    for (const at of [7 * HOUR, 25 * HOUR, 2 * DAY + 23 * HOUR, 3 * DAY - 1]) {
+      w.advance(first + at - w.t());
+      quietAgain();
+      expect([at, await w.runner.tick()]).toEqual([at, 'nothing-due']);
+    }
+    expect(posts()).toBe(1);
+    expect(w.llm.chat).toHaveBeenCalledTimes(1);   // refused before the model is asked, so no look is spent
+
+    w.advance(1);   // three days exactly
+    quietAgain();
     expect(await w.runner.tick()).toBe('started');
-
-    // Three channels in one server, a fourth is refused.
-    const busy = quietWorld();
-    busy.answers(starter());
-    const extra = [2, 3, 4].map((n) => addChannel(busy, { id: `40000000000000000${n}`, topic: `Topic ${n}` }));
-    const results = [];
-    for (let i = 0; i < 5; i++) results.push(await busy.runner.tick());
-    expect(results.filter((r) => r === 'started')).toHaveLength(3);
-    expect(results.at(-1)).toBe('nothing-due');
-    expect(busy.governor.usage(GUILD_ID, busy.t()).start).toBe(3);
-    expect([busy.channel, ...extra].filter((c) => c.send.mock.calls.length).length).toBe(3);
+    expect(posts()).toBe(2);
+    expect(w.llm.chat).toHaveBeenCalledTimes(2);
   });
 
   test.each([
