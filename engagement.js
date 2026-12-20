@@ -229,7 +229,7 @@ function salvageOptOut(text) {
   return [...new Set([...list[1].matchAll(/"(\d{5,25})"/g)].map((match) => match[1]))];
 }
 
-const withoutBom = (text) => text.replace(/^﻿/, '');   // Windows editors add one
+const withoutBom = (text) => text.replace(/^\uFEFF/, '');   // Windows editors add one
 
 function removeQuietly(file) {
   try { fs.rmSync(file, { force: true }); } catch { /* nothing more to do */ }

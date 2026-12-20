@@ -72,8 +72,20 @@ describe('parseJudgement', () => {
   });
 
   test('message numbers may be written as digits in a string, and nothing looser than that', () => {
-    const out = parseJudgement(answer({ reactions: [{ message: '2', emoji: '👍' }, { message: '2.0', emoji: '👍' }, { message: '1; DROP', emoji: '👍' }, { message: [1], emoji: '👍' }] }), fresh3);
+    // Each looser spelling points at a different message, so that one being accepted could not hide behind another.
+    const out = parseJudgement(answer({
+      reactions: [
+        { message: '2', emoji: '👍' },
+        { message: '3.0', emoji: '👍' }, { message: '0x4', emoji: '👍' }, { message: '1e1', emoji: '👍' }, { message: '+5', emoji: '👍' },
+        { message: '-6', emoji: '👍' }, { message: '1; DROP', emoji: '👍' }, { message: [7], emoji: '👍' }, { message: true, emoji: '👍' },
+      ],
+    }), { count: 10 });
     expect(out.reactions).toEqual([{ index: 2, emoji: '👍' }]);
+  });
+
+  test('a second reaction to the same message is dropped, whichever emoji it is', () => {
+    const out = parseJudgement(answer({ reactions: [{ message: 1, emoji: '👍' }, { message: 1, emoji: '😂' }, { message: 2, emoji: '🎉' }] }), fresh3);
+    expect(out.reactions).toEqual([{ index: 1, emoji: '👍' }, { index: 2, emoji: '🎉' }]);
   });
 
   test('one reaction per message, and no more than MAX_REACTIONS in all', () => {
@@ -119,7 +131,7 @@ describe('cleanReply', () => {
     for (const text of ['@everyone look', 'hey @here', '@EVERYONE', 'x@everyone']) {
       const out = cleanReply(text, ctx);
       expect(out).not.toMatch(/@(everyone|here)/i);
-      expect(out.replace(/​/g, '').toLowerCase()).toMatch(/@(everyone|here)/);   // the words stay, the mention goes
+      expect(out.replace(/\u200b/g, '').toLowerCase()).toMatch(/@(everyone|here)/);   // the words stay, the mention goes
     }
   });
 

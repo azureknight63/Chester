@@ -21,6 +21,7 @@ const MAX_REPLY_CHARS = 600;
 const MAX_LINE_CHARS = 400;       // of one message, as shown to the model
 const MAX_NAME_CHARS = 32;
 const MAX_CHANNEL_NAME_CHARS = 60;
+const ZERO_WIDTH_SPACE = '\u200b';   // written as an escape: it cannot be seen
 const MAX_TOPIC_CHARS = 200;
 
 /**
@@ -188,7 +189,7 @@ const LINK_LIKE = /(?:https?:|www\.|discord\.gg|discord(?:app)?\.com|\b[a-z0-9-]
 function cleanReply(text, ctx = {}) {
   if (typeof text !== 'string') return null;
   const cleaned = cleanMessageContent(chatContext.humanizeIds(text, ctx))
-    .replace(/@(everyone|here)/gi, '@​$1')
+    .replace(/@(everyone|here)/gi, `@${ZERO_WIDTH_SPACE}$1`)
     .replace(/\s+/g, ' ')
     .trim()
     .replace(/^(?:(?:Chester|G\.?\s?K\.?\s?Chesterton)\s*:\s*|\[\d{1,3}\]\s*|#+\s*)+/i, '');

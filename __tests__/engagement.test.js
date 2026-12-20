@@ -430,7 +430,7 @@ describe('the store: a file that was edited by hand or damaged', () => {
   });
 
   test('a byte-order mark (Windows editors add one) does not make a good file look damaged', () => {
-    fs.writeFileSync(file, `﻿${JSON.stringify({ guilds: { [G1]: { level: 'quiet' } }, optOut: [U1] })}`);
+    fs.writeFileSync(file, `\uFEFF${JSON.stringify({ guilds: { [G1]: { level: 'quiet' } }, optOut: [U1] })}`);
     const s = store();
     expect(s.getGuild(G1).level).toBe('quiet');
     expect(s.isOptedOut(U1)).toBe(true);

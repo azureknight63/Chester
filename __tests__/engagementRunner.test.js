@@ -502,7 +502,7 @@ describe('what he does with the answer', () => {
     w.settle();
     await w.runner.tick();
     const { content } = m.reply.mock.calls[0][0];
-    expect(content).toBe('Quite so, @Alex, and @​everyone too.');
+    expect(content).toBe('Quite so, @Alex, and @\u200beveryone too.');
   });
 
   test.each([
@@ -668,6 +668,29 @@ describe('when Discord says no', () => {
     w.arrives(bea, 'much later');
     w.settle();
     expect(await w.runner.tick()).not.toBe('nothing-due');
+  });
+
+  test('a failure that is not a refusal is logged once an hour, not once per look, and does not block the channel', async () => {
+    const w = makeWorld({ level: 'lively' });   // looks every five minutes
+    const lookAt = async (text) => {
+      const m = w.arrives(alex, text);
+      m.react.mockRejectedValue(new Error('socket hang up'));
+      w.answers({ reactions: [{ message: 1, emoji: '👍' }], reply: null });
+      w.settle();
+      await w.runner.tick();
+      w.advance(policy.rulesFor('lively').evalEveryMs);
+    };
+    const complaints = () => w.log.warn.mock.calls.filter(([line]) => /An action in channel/.test(line)).length;
+
+    await lookAt('one');
+    await lookAt('two');
+    await lookAt('three');
+    expect(w.llm.chat).toHaveBeenCalledTimes(3);   // not blocked: every look went ahead
+    expect(complaints()).toBe(1);
+
+    w.advance(61 * MINUTE);
+    await lookAt('an hour later');
+    expect(complaints()).toBe(2);
   });
 
   test('a message that was deleted meanwhile is not a problem with the channel', async () => {
