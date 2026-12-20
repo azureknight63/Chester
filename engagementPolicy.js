@@ -42,6 +42,9 @@ const BEHAVIOURS = Object.freeze(['react', 'chime', 'start']);
  *                            (enforced by whoever starts conversations: decide() does not know
  *                            when a channel last had a message)
  *   startersPerChannelPerDay, startersPerDay
+ *   starterLooksPerDay       how many times a day, per server, he may ask the model whether to
+ *                            open a conversation (the usual answer is no, so this is a budget for
+ *                            model calls and is higher than startersPerDay; enforced by the runner)
  */
 const RULES = Object.freeze({
   off: Object.freeze({ react: false, chime: false, start: false }),
@@ -56,7 +59,7 @@ const RULES = Object.freeze({
   lively: Object.freeze({
     react: true, chime: true, start: true,
     evalEveryMs: 5 * MINUTE, reactionsPerHour: 12, chimeCooldownMs: 15 * MINUTE, chimesPerDay: 20,
-    starterSilenceMs: 6 * HOUR, startersPerChannelPerDay: 1, startersPerDay: 3,
+    starterSilenceMs: 6 * HOUR, startersPerChannelPerDay: 1, startersPerDay: 3, starterLooksPerDay: 12,
   }),
 });
 

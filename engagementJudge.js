@@ -20,7 +20,10 @@ const { cleanMessageContent, REGEX_THINK_TAGS } = require('./utils');
 const MAX_REACTIONS = 3;          // per look at a channel
 const MAX_REPLY_CHARS = 600;
 const MAX_QUESTION_CHARS = 240;   // of the question that goes with a quotation
-const MAX_QUOTE_PROMPT_CHARS = 400;   // of one saying, as shown to the model
+const MAX_QUOTE_CHARS = 1000;   // of one saying: a longer one is not used, and the model is shown each one whole
+const DISCORD_MESSAGE_CHARS = 2000;   // the most one Discord message can hold
+const OPENING_QUOTE_MARK = /^["'\u201C\u2018]/;   // how a saying's own words begin in the library
+const PING_OR_LINK = /@|https?:/i;   // nothing like this may be in a saying (not looksLikeLink: a source like "G.F.Watts" has the shape of a web address)
 const MAX_LINE_CHARS = 400;       // of one message, as shown to the model
 const MAX_NAME_CHARS = 32;
 const MAX_CHANNEL_NAME_CHARS = 60;
@@ -125,6 +128,12 @@ function channelHeader(channelName, topic) {
   return parts;
 }
 
+/** Whether a channel has a topic the prompt would show (the same test channelHeader applies). */
+const hasTopic = (topic) => tidy(topic, MAX_TOPIC_CHARS) !== '';
+
+/** A library entry without the "## " heading mark it is stored with. */
+const withoutHeadingMark = (quote) => String(quote).replace(/^##\s*/, '').trim();
+
 function starterSystemPrompt() {
   return [
     'You are G. K. Chesterton, a friendly member of a Discord server. One of its channels has been quiet for hours, '
@@ -161,7 +170,7 @@ function starterSystemPrompt() {
 function buildStarterPrompt({ channelName, topic, context = [], quotes }) {
   const parts = channelHeader(channelName, topic);
   if (context.length) parts.push('', 'What people were saying before it went quiet (context only, oldest first):', ...context.map(messageLine));
-  parts.push('', 'Sayings:', ...quotes.map((q, i) => `[${i + 1}] ${tidy(String(q).replace(/^##\s*/, ''), MAX_QUOTE_PROMPT_CHARS)}`));
+  parts.push('', 'Sayings:', ...quotes.map((q, i) => `[${i + 1}] ${tidy(withoutHeadingMark(q), MAX_QUOTE_CHARS)}`));
   return [
     { role: 'system', content: starterSystemPrompt() },
     { role: 'user', content: parts.join('\n') },
@@ -303,18 +312,31 @@ function cleanQuestion(text, ctx = {}) {
 /**
  * The message that opens a conversation: the saying, word for word and set off as a quotation (the
  * library writes each as a heading; a heading is too loud to open a chat with), then the question.
+ * Some entries begin with a topic label ("Bigotry") before the quotation; that is a title and not
+ * Chesterton's words, so it goes above the quotation, in bold.
  */
 function formatStarter(quote, question) {
-  const lines = String(quote).replace(/^##\s*/, '').trim().split(/\r?\n/).map((line) => `> ${line}`);
-  return `${lines.join('\n')}\n\n${question}`;
+  const lines = withoutHeadingMark(quote).split(/\r?\n/);
+  const title = lines.length > 1 && !OPENING_QUOTE_MARK.test(lines[0]) ? `**${lines.shift()}**\n` : '';
+  return `${title}${lines.map((line) => `> ${line}`).join('\n')}\n\n${question}`;
+}
+
+/**
+ * A library entry he may offer: text that is not too long, with nothing in it that could ping or
+ * link, and that makes a post that fits in one Discord message (with the longest question allowed).
+ */
+function usableQuote(quote) {
+  if (typeof quote !== 'string' || quote.trim() === '' || quote.length > MAX_QUOTE_CHARS) return false;
+  if (PING_OR_LINK.test(quote)) return false;
+  return formatStarter(quote, '?'.repeat(MAX_QUESTION_CHARS)).length <= DISCORD_MESSAGE_CHARS;
 }
 
 module.exports = {
   MAX_REACTIONS,
   MAX_REPLY_CHARS,
   MAX_QUESTION_CHARS,
+  MAX_QUOTE_CHARS,
   REACTION_EMOJI,
-  tidy,
   canonicalEmoji,
   buildPrompt,
   buildStarterPrompt,
@@ -324,4 +346,6 @@ module.exports = {
   cleanReply,
   cleanQuestion,
   formatStarter,
+  usableQuote,
+  hasTopic,
 };

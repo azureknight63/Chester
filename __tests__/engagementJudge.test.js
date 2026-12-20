@@ -2,7 +2,7 @@
 
 const judge = require('../engagementJudge');
 
-const { buildPrompt, buildStarterPrompt, parseJudgement, parseStarter, cleanReply, cleanQuestion, formatStarter, canonicalEmoji, extractJson, REACTION_EMOJI, MAX_REACTIONS, MAX_REPLY_CHARS, MAX_QUESTION_CHARS } = judge;
+const { buildPrompt, buildStarterPrompt, parseJudgement, parseStarter, cleanReply, cleanQuestion, formatStarter, usableQuote, hasTopic, canonicalEmoji, extractJson, REACTION_EMOJI, MAX_REACTIONS, MAX_REPLY_CHARS, MAX_QUESTION_CHARS, MAX_QUOTE_CHARS } = judge;
 
 const BOT_ID = '1085593590882893886';
 const BEA_ID = '200000000000000002';
@@ -318,7 +318,53 @@ describe('buildStarterPrompt', () => {
     expect(numbered[0]).toMatch(/^\[1\] /);
     expect(numbered[1]).toMatch(/^\[2\] /);
     expect(content).not.toMatch(/[\u202E\u0085]/);
-    expect(Math.max(...lines.map((l) => l.length))).toBeLessThanOrEqual('[2] '.length + 400);
+    expect(Math.max(...lines.map((l) => l.length))).toBeLessThanOrEqual('[2] '.length + MAX_QUOTE_CHARS);
+  });
+
+  test('each saying is shown whole, up to the length that may be posted, so that the model never picks on the strength of half of it', () => {
+    const long = `\u201c${'a '.repeat(440)}end.\u201d`;   // 890 characters
+    expect(long.length).toBeGreaterThan(400);
+    const [, user] = buildStarterPrompt({ channelName: 'general', quotes: [`## ${long}`] });
+    expect(user.content).toContain(`[1] ${long}`);
+    const [, tooLong] = buildStarterPrompt({ channelName: 'general', quotes: ['x'.repeat(MAX_QUOTE_CHARS + 50)] });
+    expect(tooLong.content).toContain(`[1] ${'x'.repeat(MAX_QUOTE_CHARS)}`);
+    expect(tooLong.content).not.toContain('x'.repeat(MAX_QUOTE_CHARS + 1));
+  });
+});
+
+describe('hasTopic', () => {
+  test.each([[undefined], [null], [''], ['   '], ['\u200b\u200b']])('%p is no topic', (topic) => {
+    expect(hasTopic(topic)).toBe(false);
+  });
+
+  test('a topic is one', () => {
+    expect(hasTopic('Books and tea')).toBe(true);
+  });
+});
+
+describe('usableQuote', () => {
+  const many = (lines) => Array.from({ length: lines }, () => 'a').join('\n');
+
+  test('accepts every saying in the real library (a source like "G.F.Watts" is not a web address here)', () => {
+    const library = require('../quote_library.json');
+    expect(library.length).toBeGreaterThan(100);
+    expect(library.filter((q) => !usableQuote(q))).toEqual([]);
+    expect(library.some((q) => q.includes('G.F.Watts'))).toBe(true);   // so this test would notice if that saying left
+  });
+
+  test.each([
+    ['not text', 42], ['nothing', null], ['empty', ''], ['blank', '   \n '],
+    ['a mention', '## \u201cHello @everyone\u201d'], ['a link', '## \u201csee https://example.com\u201d'], ['a link with a capital', '## \u201csee HTTP://example.com\u201d'],
+    ['too long', 'x'.repeat(MAX_QUOTE_CHARS + 1)],
+    ['a post that would not fit in one message once every line is quoted', many(499)],
+  ])('refuses %s', (_name, quote) => {
+    expect(usableQuote(quote)).toBe(false);
+  });
+
+  test('accepts the longest allowed saying, and a plain one', () => {
+    expect(usableQuote('x'.repeat(MAX_QUOTE_CHARS))).toBe(true);
+    expect(usableQuote('## \u201cA plain one.\u201d\n\u2013 A Source')).toBe(true);
+    expect(usableQuote(many(100))).toBe(true);
   });
 });
 
@@ -374,8 +420,16 @@ describe('cleanQuestion', () => {
 describe('formatStarter', () => {
   test('sets the saying off as a quotation, line by line, without the library\'s heading mark, and puts the question after a blank line', () => {
     expect(formatStarter('## \u201cMisers get up early.\u201d\n\u2013 Tremendous Trifles', 'Do you?')).toBe('> \u201cMisers get up early.\u201d\n> \u2013 Tremendous Trifles\n\nDo you?');
-    expect(formatStarter('## The Education System\n\u201cA quote.\u201d', 'Why?')).toBe('> The Education System\n> \u201cA quote.\u201d\n\nWhy?');
     expect(formatStarter('No heading at all', 'Why?')).toBe('> No heading at all\n\nWhy?');
+  });
+
+  test('a topic label before the quotation is a bold title above it, not part of the quotation', () => {
+    expect(formatStarter('## The Education System\n\u201cA quote.\u201d', 'Why?')).toBe('**The Education System**\n> \u201cA quote.\u201d\n\nWhy?');
+    expect(formatStarter('## Z.Z. Top\n\u201cYou cannot grow a beard.\u201d\n\u2013 A Source', 'Why?')).toBe('**Z.Z. Top**\n> \u201cYou cannot grow a beard.\u201d\n> \u2013 A Source\n\nWhy?');
+  });
+
+  test.each([['a curly double quote', '\u201cQuoted.\u201d'], ['a straight double quote', '"Quoted."'], ['a curly single quote', '\u2018Quoted.\u2019'], ['a straight single quote', "'Quoted.'"]])('a saying that opens with %s has no title', (_name, first) => {
+    expect(formatStarter(`## ${first}\n\u2013 A Source`, 'Why?')).toBe(`> ${first}\n> \u2013 A Source\n\nWhy?`);
   });
 
   test('every saying in the real library makes a message that fits in Discord with the longest question allowed, and that nothing in it can ping', () => {
@@ -386,7 +440,13 @@ describe('formatStarter', () => {
       const text = formatStarter(quote, longest);
       expect(text.length).toBeLessThanOrEqual(2000);
       expect(text).not.toMatch(/@|https?:/i);
-      expect(text.split('\n').filter((l) => l !== '').slice(0, -1).every((l) => l.startsWith('> '))).toBe(true);
+      const [saying, asked] = text.split('\n\n');
+      expect(asked).toBe(longest);
+      const lines = saying.split('\n');
+      const quoted = lines[0].startsWith('**') ? lines.slice(1) : lines;   // an entry may have a bold title above its quotation
+      expect(quoted.length).toBeGreaterThan(0);
+      expect(quoted.every((l) => l.startsWith('> '))).toBe(true);
     }
+    expect(library.filter((quote) => formatStarter(quote, '?').startsWith('**')).length).toBeGreaterThan(0);   // the library does have titled entries
   });
 });

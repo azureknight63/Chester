@@ -1,13 +1,16 @@
 /**
  * engagementRunner.js
  *
- * Chester joining in on his own: reacting to messages with an emoji and replying when he has
- * something to add. The rules (what a level allows, which channels, quiet hours, the caps) are in
+ * Chester joining in on his own: reacting to messages with an emoji, replying when he has
+ * something to add, and opening a conversation in a channel that has gone quiet. The rules (what
+ * a level allows, which channels, quiet hours, the caps) are in
  * engagementPolicy.js; what he asks the model, and how its answer is read, is in
  * engagementJudge.js. This is the part that touches Discord and keeps time.
  *
  * Words used below: a "look" is one pass over one channel (read it, ask the model once, act on
- * the answer). A "reply" in the prose is what the policy calls the "chime" behaviour.
+ * the answer). A "reply" in the prose is what the policy calls the "chime" behaviour. A "saying" is
+ * one entry of quote_library.json, and a "starter" is what the policy calls the "start" behaviour:
+ * a saying with a question after it.
  *
  * How it works, and what it deliberately does not do:
  *
@@ -36,12 +39,16 @@
  *     off as a quotation, with a short question after it. The model is shown a dozen sayings at
  *     random with the channel's name and topic and what was said there before it went quiet, and
  *     may pick one only if it clearly connects to them (the usual answer is no). Such a look comes
- *     after any waiting messages, and has the same limits, caps, quiet hours and priority.
+ *     after any waiting messages, and has the same limits, caps, quiet hours and priority. A
+ *     channel counts as active when anything was said in it or in one of its threads, he never
+ *     speaks twice in a row (a channel whose last message is his own is left alone), the channels
+ *     of a server take turns, and a server gets only a few such looks a day.
  *
  * A restart forgets which messages he has already looked at, and the caps (see engagementPolicy.js).
  * He will not react twice to the same message, nor reply twice to one he has already replied to
  * (both are read back from Discord), and a message older than MAX_TARGET_AGE_MS is never answered,
- * so the damage a restart can do is bounded.
+ * so the damage a restart can do is bounded. A starter he posted is the channel's last message, so
+ * a restart does not make him post another.
  */
 
 'use strict';
@@ -72,9 +79,10 @@ const MAX_COMPLAINTS_KEPT = 500;
 
 const STARTER_SHORTLIST = 12;                          // sayings shown to the model per look
 const STARTER_CONTEXT_MAX_AGE_MS = 7 * 24 * 60 * 60_000;   // only talk from the last week counts as "what they were talking about"
-const STARTER_RETRY_MS = 10 * 60_000;                  // after a read that failed for a passing reason
-const MAX_QUOTE_CHARS = 1000;                          // a library entry longer than this is not used
+const STARTER_RETRY_MS = 10 * 60_000;                  // after a starter look that failed for a passing reason, before that channel is tried again
+const DAY_MS = 24 * 60 * 60_000;
 const DISCORD_EPOCH = 1420070400000n;                  // a snowflake id holds the time it was made, counted from here
+const SNOWFLAKE_SHAPE = /^\d{5,25}$/;                  // an id that BigInt can read (a malformed one must not throw)
 
 // Discord's refusals that mean "not here, not now": the channel is left alone for BLOCKED_MS.
 const CHANNEL_REFUSED = new Set([
@@ -152,30 +160,31 @@ const isNewer = (id, than) => BigInt(id) > BigInt(than);
 /** When a snowflake id was made (epoch milliseconds). */
 const snowflakeTime = (id) => Number((BigInt(id) >> 22n) + DISCORD_EPOCH);
 
-/** The library's quote file, read the first time it is needed. */
-let libraryCache = null;
-const loadLibrary = () => {
-  libraryCache ??= require('./quote_library.json');
-  return libraryCache;
-};
-
-/** A saying he may offer: some text, not absurdly long, and nothing in it that could ping or link. */
-const usableQuote = (quote) => typeof quote === 'string' && quote.trim() !== '' && quote.length <= MAX_QUOTE_CHARS && !/@|https?:/i.test(quote);
+/** The library's quote file (`require` keeps it after the first read). */
+const loadLibrary = () => require('./quote_library.json');
 
 /** `count` different usable sayings from `library`, chosen at random (`random` returns a number from 0 up to 1). */
 function pickQuotes(library, count, random) {
-  const pool = (Array.isArray(library) ? library : []).filter(usableQuote);
+  const pool = (Array.isArray(library) ? library : []).filter(judge.usableQuote);
   const chosen = Math.min(count, pool.length);
+  // A partial shuffle: each of the first `chosen` places is filled by swapping in a random entry from the rest.
   for (let i = 0; i < chosen; i++) {
     const r = random();
-    const j = Math.min(pool.length - 1, i + Math.floor((Number.isFinite(r) && r >= 0 ? r : 0) * (pool.length - i)));
+    const fraction = r >= 0 ? r : 0;   // not a number, or negative: the first entry
+    const j = Math.min(pool.length - 1, i + Math.floor(fraction * (pool.length - i)));
     [pool[i], pool[j]] = [pool[j], pool[i]];
   }
   return pool.slice(0, chosen);
 }
 
-/** The newest of some messages, by id (ids are snowflakes: later ones are bigger). */
-const newestId = (messages) => messages.reduce((best, m) => (best === null || isNewer(m.id, best) ? m.id : best), null);
+/** The newest of some messages, by id (ids are snowflakes: later ones are bigger); null if there are none. */
+const newestMessage = (messages) => messages.reduce((best, m) => (best === null || isNewer(m.id, best.id) ? m : best), null);
+const newestId = (messages) => newestMessage(messages)?.id ?? null;
+
+/** A text channel of this server that he can read: not a thread, forum or announcement channel, which are no place to strike up a chat. */
+const isStarterChannel = (channel, guildId) => channel?.type === ChannelType.GuildText
+  && String(channel.guildId) === String(guildId)
+  && typeof channel.messages?.fetch === 'function';
 
 /** The first line of an error, cut short: enough to log, and never more of a message than that. */
 const firstLine = (err) => String(err?.message ?? err).split('\n')[0].slice(0, 200);
@@ -247,6 +256,9 @@ function createRunner({
   const channels = new Map();
   const blockedUntil = new Map();   // watched id -> until when Discord has told him to keep away
   const starterNextAt = new Map();  // channel id -> the earliest time he may consider opening a conversation there again
+  // Both of these are bounded by the allowlists: a number for each channel ever listed, and for each server a list that is cut to the last 24 hours whenever it is added to.
+  const starterLookedAt = new Map();   // channel id -> when he last looked at it for a starter: the channels of a server take turns, longest wait first
+  const starterLooks = new Map();   // server id -> when he asked the model about a starter in the last 24 hours (a budget)
   const complaints = new Map();     // what has been complained about, and when
   const backoff = createBackoff();
   let busy = false;
@@ -396,12 +408,25 @@ function createRunner({
     return 'model-failed';
   }
 
+  /** The model answered (whatever the answer says): count it, and end any pause. */
+  function modelAnswered(result) {
+    onLlmCall(true, result.model);
+    backoff.succeeded();
+  }
+
+  /** The model's answer for a channel was not in the shape asked for: say so, once an hour. */
+  function complainUnreadable(watchedId, t) {
+    complain(`unreadable:${watchedId}`, `[Engagement] The model's answer for channel ${watchedId} could not be read; doing nothing.`, t);
+  }
+
   /**
    * The recent messages as the model will see them: people only, nobody opted out, nothing addressed
    * to him. `fresh` marks the ones he may respond to: not seen before, not already reacted to or
-   * replied to by him, and not too old.
+   * replied to by him, and not too old. `seenThrough` is the newest message id already considered
+   * (null: none, as when looking for a starter, which does not use `fresh`). `newestAuthorId` is
+   * who wrote the newest message of all, whether or not it is shown.
    */
-  async function readChannel(channel, entry, t) {
+  async function readChannel(channel, seenThrough, t) {
     const fetched = await channel.messages.fetch({ limit: FETCH_LIMIT });
     const sorted = [...fetched.values()].sort((a, b) => a.createdTimestamp - b.createdTimestamp);
     const book = chatContext.newNameBook({ canFetch: false });   // names already known, and no REST calls for the rest
@@ -417,11 +442,11 @@ function createRunner({
       const text = await chatContext.readableText(message, botId, book, { hide: (id) => store.isOptedOut(id) });
       if (!text) continue;   // attachments, embeds or stickers with no text
       const name = await chatContext.displayNameOf(message.guild, message.author, message.member, book);
-      const unseen = entry.seenThrough === null || isNewer(message.id, entry.seenThrough);
+      const unseen = seenThrough === null || isNewer(message.id, seenThrough);
       const handled = answered.has(String(message.id)) || message.reactions?.cache?.some?.((reaction) => reaction.me) === true;
       rows.push({ message, name, text, fresh: unseen && !handled && t - message.createdTimestamp < MAX_TARGET_AGE_MS });
     }
-    return { rows, book, botId, newestId: newestId(sorted) };
+    return { rows, book, botId, newestId: newestId(sorted), newestAuthorId: newestMessage(sorted)?.author?.id };
   }
 
   /**
@@ -482,7 +507,7 @@ function createRunner({
 
     let reading;
     try {
-      reading = await readChannel(channel, entry, t);
+      reading = await readChannel(channel, entry.seenThrough, t);
     } catch (err) {
       if (!CHANNEL_REFUSED.has(Number(err?.code))) entry.dirty = true;   // trouble that may pass: try these messages again
       actionFailed(watchedId, err, now());
@@ -510,13 +535,12 @@ function createRunner({
       entry.dirty = true;   // judge the same messages when he is back, if they are still fresh enough
       return modelFailed(err);
     }
-    onLlmCall(true, result.model);
-    backoff.succeeded();
+    modelAnswered(result);
     entry.seenThrough = reading.newestId ?? entry.seenThrough;
 
     const judgement = judge.parseJudgement(result.text, { count: fresh.length, canReact: can.react, canReply: can.chime });
     if (!judgement.readable) {
-      complain(`unreadable:${watchedId}`, `[Engagement] The model's answer for channel ${watchedId} could not be read; doing nothing.`, t);
+      complainUnreadable(watchedId, t);
       return 'unreadable';
     }
     const done = await act({ watchedId, channel, entry, fresh, judgement, book: reading.book, botId: reading.botId });
@@ -529,10 +553,28 @@ function createRunner({
 
   // -- 4. opening a conversation ----------------------------------------------
 
-  /** When a channel last had a message, from the id of its last one (or when it was made, if it has none); null if unknown. */
+  /**
+   * When a channel last had anything said in it, from the id of its last message (or when it was
+   * made, if it has none), or later if one of its threads is newer: a message in a thread does not
+   * count as the parent's last message. Null if unknown.
+   */
   function lastActivityAt(channel) {
-    if (/^\d{5,25}$/.test(String(channel.lastMessageId ?? ''))) return snowflakeTime(channel.lastMessageId);
-    return Number.isFinite(channel.createdTimestamp) ? channel.createdTimestamp : null;
+    let latest = null;
+    if (SNOWFLAKE_SHAPE.test(String(channel.lastMessageId ?? ''))) latest = snowflakeTime(channel.lastMessageId);
+    else if (Number.isFinite(channel.createdTimestamp)) latest = channel.createdTimestamp;
+    if (latest === null) return null;
+    for (const thread of channel.threads?.cache?.values?.() ?? []) {
+      if (SNOWFLAKE_SHAPE.test(String(thread.lastMessageId ?? ''))) latest = Math.max(latest, snowflakeTime(thread.lastMessageId));
+    }
+    return latest;
+  }
+
+  /** How many times in the last 24 hours he has asked the model about a starter in this server. */
+  const looksToday = (guildId, t) => (starterLooks.get(String(guildId)) ?? []).filter((at) => t - at < DAY_MS).length;
+
+  function noteStarterLook(guildId, t) {
+    const id = String(guildId);
+    starterLooks.set(id, [...(starterLooks.get(id) ?? []).filter((at) => t - at < DAY_MS), t]);
   }
 
   /** Whether he may open a conversation in this channel now, as far as policy and permissions go. */
@@ -542,40 +584,48 @@ function createRunner({
     return permissions?.has([Permission.ViewChannel, Permission.ReadMessageHistory, Permission.SendMessages]) === true;
   }
 
-  /** A listed channel that has been silent long enough for him to open a conversation in, and where he may; or null. */
+  /**
+   * A listed channel that has been silent long enough for him to open a conversation in, and where
+   * he may; or null. Of the channels that qualify, the one he has looked at least recently, so that
+   * a channel that keeps failing, or the first on a long list, cannot use up every turn.
+   */
   function nextStarter(t) {
+    let best = null;
     for (const guild of client.guilds?.cache?.values?.() ?? []) {
       const settings = store.getGuild(guild.id);
       if (!policy.levelAllows(settings.level, 'start')) continue;   // nothing below is looked up for servers at other levels
-      const { starterSilenceMs } = policy.rulesFor(settings.level);
+      const { starterSilenceMs, starterLooksPerDay } = policy.rulesFor(settings.level);
+      if (looksToday(guild.id, t) >= starterLooksPerDay) continue;
       for (const watchedId of settings.channels) {
         if ((blockedUntil.get(watchedId) ?? 0) > t || (starterNextAt.get(watchedId) ?? 0) > t) continue;
         const channel = client.channels.cache.get(watchedId);
-        // Only ordinary text channels: a thread, a forum or an announcement channel is not a place to strike up a chat.
-        if (channel?.type !== ChannelType.GuildText || String(channel.guildId) !== String(guild.id) || typeof channel.messages?.fetch !== 'function') continue;
+        if (!isStarterChannel(channel, guild.id)) continue;
         const last = lastActivityAt(channel);
         if (last === null || t - last < starterSilenceMs) continue;
         if (!mayStartIn(channel, guild.id, t)) continue;
-        return { guildId: String(guild.id), watchedId, channel, silenceMs: starterSilenceMs };
+        const lookedAt = starterLookedAt.get(watchedId) ?? 0;
+        if (best === null || lookedAt < best.lookedAt) best = { guildId: String(guild.id), watchedId, channel, silenceMs: starterSilenceMs, lookedAt };
       }
     }
-    return null;
+    return best;
   }
 
   /** One look at a silent channel: read what was said before, show the model a few sayings, post one if it fits. */
   async function evaluateStarter({ guildId, watchedId, channel, silenceMs }, t) {
     starterNextAt.set(watchedId, t + silenceMs);   // not considered again for as long again, unless a failure below says otherwise
+    starterLookedAt.set(watchedId, t);
 
     let reading;
     try {
-      reading = await readChannel(channel, { seenThrough: null }, t);
+      reading = await readChannel(channel, null, t);
     } catch (err) {
       if (!CHANNEL_REFUSED.has(Number(err?.code))) starterNextAt.set(watchedId, t + STARTER_RETRY_MS);
       actionFailed(watchedId, err, now());
       return 'read-failed';
     }
+    if (reading.newestAuthorId && reading.newestAuthorId === reading.botId) return 'unanswered';   // he spoke last, and nobody has answered: not twice in a row
     const context = reading.rows.filter((row) => t - row.message.createdTimestamp < STARTER_CONTEXT_MAX_AGE_MS);
-    if (context.length === 0 && !judge.tidy(channel.topic, 1)) return 'nothing-to-go-on';   // no purpose and no recent talk to connect a saying to
+    if (context.length === 0 && !judge.hasTopic(channel.topic)) return 'nothing-to-go-on';   // no purpose and no recent talk to connect a saying to
 
     const sayings = pickQuotes(quotes ?? loadLibrary(), STARTER_SHORTLIST, random);
     if (sayings.length === 0) return 'no-quotes';
@@ -584,40 +634,50 @@ function createRunner({
       return 'mention';
     }
 
+    noteStarterLook(guildId, now());
     let result;
     try {
       result = await llm.chat(judge.buildStarterPrompt({ channelName: channel.name, topic: channel.topic, context, quotes: sayings }), { ...LLM_OPTIONS });
     } catch (err) {
-      starterNextAt.delete(watchedId);   // the pause after a failure holds him back; then he may try this channel again
+      // The pause after a failure holds everything back; this channel then waits behind the others rather than ahead of them.
+      starterNextAt.set(watchedId, now() + STARTER_RETRY_MS);
       return modelFailed(err);
     }
-    onLlmCall(true, result.model);
-    backoff.succeeded();
+    modelAnswered(result);
 
     const verdict = judge.parseStarter(result.text, { count: sayings.length });
     if (!verdict.readable) {
-      complain(`unreadable:${watchedId}`, `[Engagement] The model's answer for channel ${watchedId} could not be read; doing nothing.`, t);
+      complainUnreadable(watchedId, t);
       return 'unreadable';
     }
     if (!verdict.pick) return 'said-nothing';
+    return postStarter({
+      guildId, watchedId, channel, silenceMs,
+      saying: sayings[verdict.pick.index - 1],
+      rawQuestion: verdict.pick.question,
+      book: reading.book,
+      botId: reading.botId,
+    });
+  }
 
-    // Check again: the channel may have woken up, or the settings changed, while the model thought.
+  /** Posts the saying and question the model chose, after checking everything again: the channel may have woken up, or settings changed, while it thought. */
+  async function postStarter({ guildId, watchedId, channel, silenceMs, saying, rawQuestion, book, botId }) {
     const later = now();
     const last = lastActivityAt(channel);
     if (last === null || later - last < silenceMs || !mayStartIn(channel, guildId, later)) return 'said-nothing';
-    const question = judge.cleanQuestion(verdict.pick.question, { names: reading.book.names, botId: reading.botId });
+    const question = judge.cleanQuestion(rawQuestion, { names: book.names, botId });
     if (!question) return 'said-nothing';
     try {
       await channel.send({
-        content: judge.formatStarter(sayings[verdict.pick.index - 1], question),
+        content: judge.formatStarter(saying, question),
         allowedMentions: { parse: [] },
         flags: MessageFlags.SuppressEmbeds,
       });
-      governor.record('start', { guildId, channelId: watchedId }, now());
     } catch (err) {
       actionFailed(watchedId, err, now());
       return 'said-nothing';
     }
+    governor.record('start', { guildId, channelId: watchedId }, now());   // outside the try: the post happened, and a count that fails must not read as a failed post
     log.log(`[Engagement] Channel ${watchedId}: a conversation-starter.`);
     return 'started';
   }
@@ -626,10 +686,10 @@ function createRunner({
 
   /**
    * One turn of the timer: look at the channel that has waited longest, if any is ready and nothing
-   * stands in the way. Never overlaps with itself. Resolves to a short word for what happened (the
-   * timer ignores it; the tests read it).
+   * stands in the way; if none, at a silent channel that may get a starter. Never overlaps with
+   * itself. Resolves to a short word for what happened (the timer ignores it; the tests read it).
    *
-   * @returns {Promise<'disabled'|'busy'|'mention'|'paused'|'no-model'|'nothing-due'|'read-failed'|'nothing-new'|'nothing-to-go-on'|'no-quotes'|'model-failed'|'unreadable'|'acted'|'started'|'said-nothing'>}
+   * @returns {Promise<'disabled'|'busy'|'mention'|'paused'|'no-model'|'nothing-due'|'read-failed'|'nothing-new'|'unanswered'|'nothing-to-go-on'|'no-quotes'|'model-failed'|'unreadable'|'acted'|'started'|'said-nothing'>}
    */
   async function tick() {
     if (!enabled()) return 'disabled';
@@ -696,7 +756,5 @@ module.exports = {
   BLOCKED_MS,
   createTraffic,
   mentionTraffic,
-  usableQuote,
-  pickQuotes,
   createRunner,
 };

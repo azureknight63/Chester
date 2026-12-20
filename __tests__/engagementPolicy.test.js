@@ -80,6 +80,17 @@ describe('what each level allows', () => {
     expect(RULES.friendly.chimesPerDay).toBeLessThan(RULES.lively.chimesPerDay);
   });
 
+  test('what lets him open conversations is fully specified, and he may ask the model at least as often as he may post', () => {
+    for (const level of LEVELS.filter((l) => levelAllows(l, 'start'))) {
+      const rules = rulesFor(level);
+      for (const key of ['starterSilenceMs', 'startersPerChannelPerDay', 'startersPerDay', 'starterLooksPerDay']) {
+        expect(Number.isInteger(rules[key]) && rules[key] > 0).toBe(true);
+      }
+      expect(rules.starterLooksPerDay).toBeGreaterThanOrEqual(rules.startersPerDay);
+    }
+    expect(LEVELS.filter((l) => levelAllows(l, 'start'))).toEqual(['lively']);   // so the loop above checked something
+  });
+
   test('RULES and LEVEL_BLURB describe exactly the levels the store accepts, in order', () => {
     expect(LEVELS.length).toBeGreaterThan(0);
     expect(Object.keys(RULES)).toEqual([...LEVELS]);

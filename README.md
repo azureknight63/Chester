@@ -170,21 +170,26 @@ still allowed:
   he may be able to react where he cannot reply.
 - When a channel is deleted he also takes it off that server's list.
 
-**Opening a conversation (`lively`).** A channel on the list that has had no message for six hours, outside
-quiet hours and within the caps (one a day per channel, three a day per server), may get a
-conversation-starter. He reads its last twelve messages (only those from the last week count as "what they
-were talking about") and shows the model the channel's name and topic, what was said, and twelve sayings
-drawn at random from `quote_library.json`. It may pick one only if the saying clearly connects to the
-channel's purpose or to what was being talked about. **The usual answer is no**, and a channel with neither
-a topic nor any talk in the last week is not even asked. If it picks one, he posts that saying word for word,
-set off as a quotation, followed by a question the model wrote (one question of at most 240 characters,
-held to the same rules as a reply: no link, no web address, no mention), with no ping and no link preview.
-The model never writes the saying itself. A channel he has asked about is not asked about again for six
-hours, whatever the answer, and he asks again at once only if the look failed for a passing reason (then
-after ten minutes). Only ordinary text channels are used (not threads, forums or announcement channels).
-These looks come after any waiting messages, use the same providers and limits, and if the channel wakes up
-while the model is thinking, nothing is posted. Anyone who replies to his post, or mentions him, is
-answered the normal way.
+**Opening a conversation (`lively`).** A channel on the list that has had no message for six hours (a message
+in one of its threads counts), outside quiet hours and within the caps (one a day per channel, three a day per
+server), may get a conversation-starter. He reads its last twelve messages (only those from the last week
+count as "what they were talking about") and shows the model the channel's name and topic, what was said, and
+twelve sayings drawn at random from `quote_library.json`, each shown whole. It may pick one only if the
+saying clearly connects to the channel's purpose or to what was being talked about. **The usual answer is
+no**, and a channel with neither a topic nor any talk in the last week is not even asked. If it picks one, he
+posts that saying word for word, set off as a quotation (a topic label some entries begin with, such as
+"Bigotry", goes above it in bold), followed by a question the model wrote (one question of at most 240
+characters, held to the same rules as a reply: no link, no web address, no mention), with no ping and no
+link preview. The model never writes the saying itself.
+
+He never speaks twice in a row: if the last message in the channel is his own, nobody has answered, and he
+leaves it alone until somebody does. A channel he has asked about is not asked about again for six hours,
+whatever the answer. If the look failed for a passing reason (Discord could not be read, or the model was
+down) that channel is tried again after ten minutes, behind the other quiet channels, which take turns. The
+looks themselves are limited too: a server gets at most twelve a day, however many channels are quiet.
+Only ordinary text channels are used (not threads, forums or announcement channels). These looks come after
+any waiting messages and use the same providers and limits; if the channel wakes up while the model is
+thinking, nothing is posted. Anyone who replies to his post, or mentions him, is answered the normal way.
 
 **Mentions come first.** Unprompted work uses only the fast providers (Groq, Cerebras), never OpenRouter and
 never a model that is resting. He counts a mention from the moment he notices it until its reply is sent,
