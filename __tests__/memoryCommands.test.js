@@ -6,6 +6,7 @@ const path = require('node:path');
 const { MessageFlags, PermissionFlagsBits } = require('discord.js');
 const engagement = require('../engagement');
 const memoryStore = require('../memoryStore');
+const privacyNotice = require('../memoryNotice');
 const view = require('../memoryView');
 const memoryCommand = require('../commands/memory');
 const myMemory = require('../commands/mymemory');
@@ -149,6 +150,33 @@ describe('/memory', () => {
     expect(reply.content).toMatch(/members' own facts are shown only to them, but \/memory clear deletes those too/);
   });
 
+  test('tells the admin that new members are sent a private message, again every 90 days, who it does not reach, and how members opt out', async () => {
+    const text = (await admin('enable', { enabled: true })).content;
+    expect(text).toContain(privacyNotice.ADMIN_NOTE);
+    expect(text).toMatch(/private message \(a direct message\)/);
+    expect(text).toContain(`again every ${memoryStore.REMIND_DAYS} days`);
+    expect(text).toMatch(/Don't remind me again/);
+    expect(text).toMatch(/closed to bots/);
+    expect(text).toMatch(/already in the server, so tell them yourself/);
+    expect(text).toMatch(/Members can opt out at any time/);
+    expect(text.length).toBeLessThanOrEqual(view.MAX_MESSAGE_CHARS);
+  });
+
+  test('what the admin is told about the commands is what the members are told (the same ones, and the same button)', () => {
+    const named = (text) => [...new Set([...text.matchAll(/`(\/[a-z]+)(?: [a-z]+)?`/g)].map((m) => m[1]))].sort();
+    expect(named(privacyNotice.ADMIN_NOTE)).toEqual(['/forgetme', '/mymemory', '/quiet']);
+    expect(named(privacyNotice.noticeText({ serverName: 'x' }))).toEqual(expect.arrayContaining(named(privacyNotice.ADMIN_NOTE)));
+    expect(privacyNotice.ADMIN_NOTE).toContain(`"${privacyNotice.STOP_LABEL}"`);
+    for (const name of ['mymemory', 'forgetme', 'quiet']) expect(require(`../commands/${name}`).data.name).toBe(name);
+  });
+
+  test('turning it off says new members are no longer sent the message, and does not repeat the opt-out text', async () => {
+    await admin('enable', { enabled: true });
+    const reply = await admin('enable', { enabled: false });
+    expect(reply.content).toMatch(/new members are no longer sent the privacy message/);
+    expect(reply.content).not.toContain(privacyNotice.ADMIN_NOTE);
+  });
+
   test('says what this version does not do yet, from what the store says it does not do', async () => {
     const reply = await admin('enable', { enabled: true });
     const behaviours = Object.values(memoryStore.BEHAVIOURS);
@@ -211,6 +239,18 @@ describe('/memory', () => {
     expect(text).toMatch(/1 note, 2 facts and 1 summary/);
     expect(text).toMatch(/expire after 90 days/);
     expect(text).not.toMatch(/Warning|operator/);
+  });
+
+  test('status says that new members are sent the message, only while memory is on', async () => {
+    expect((await admin('status')).content).not.toContain(privacyNotice.ADMIN_STATUS_NOTE);
+    await admin('enable', { enabled: true });
+    expect((await admin('status')).content).toContain(privacyNotice.ADMIN_STATUS_NOTE);
+    expect(privacyNotice.ADMIN_STATUS_NOTE).toContain(`every ${memoryStore.REMIND_DAYS} days`);
+    delete process.env.MEMORY;                                           // the operator's switch: nothing is sent then
+    expect((await admin('status')).content).not.toContain(privacyNotice.ADMIN_STATUS_NOTE);
+    process.env.MEMORY = 'on';
+    await admin('enable', { enabled: false });
+    expect((await admin('status')).content).not.toContain(privacyNotice.ADMIN_STATUS_NOTE);
   });
 
   test('status says when the operator has not switched memory on, and when memory is only in memory', async () => {

@@ -124,7 +124,8 @@ Gateway Intents), then run
 which makes one read-only request and tells you what the portal allows. (Reading messages that do not
 mention him, to react, reply and open conversations, needs *Message Content*; seeing who joins, to greet
 them, needs *Server Members*. He asks for both whenever `ENGAGEMENT=on`, even if no server has turned
-greetings on, because an intent cannot be added without restarting.) Run it **before** turning the
+greetings on, because an intent cannot be added without restarting. `MEMORY=on` asks for *Server Members*
+alone, to send the [privacy notice](#the-privacy-notice-for-new-members).) Run it **before** turning the
 switch on: if this version needs an intent the portal has not enabled, it says so (and exits with status 1)
 even while `ENGAGEMENT` is still off. If `ENGAGEMENT=on` asks for an intent the portal has not enabled,
 Discord refuses the login and the bot stays down (the log says why).
@@ -298,7 +299,10 @@ levels, and this version contains only the foundation.**
 `true` and `yes` work too, as for `ENGAGEMENT`). The operator switch only gates what is *kept and used*:
 deleting never needs it, so the commands that delete, the six-hourly clean-up of expired entries and the
 removal of a server's memory when he is removed from it all work whether it is on or not, and an admin can
-still turn a server's memory *off* while it is off.
+still turn a server's memory *off* while it is off. `MEMORY=on` also asks Discord for the *Server Members*
+intent (to see who joins, for the [privacy notice](#the-privacy-notice-for-new-members) below), so enable it in
+the Developer Portal (Bot > Privileged Gateway Intents) **before** setting `MEMORY=on`: if it is not enabled,
+Discord refuses the login and the bot stays down (the log says why). `npm run check:engagement` checks it.
 
 **2. The server switch (each server's admin).** Every server starts with memory off. People with the
 *Manage Server* permission use `/memory` (replies are private to them):
@@ -323,6 +327,36 @@ still turn a server's memory *off* while it is off.
 `/mymemory` and `/forgetme` work even when memory is switched off, so nobody is ever locked out of removing
 their own data. `/forgetme` (not `/mymemory`) has the five-second pause between uses that `/quiet` has,
 since it goes through every server's file.
+
+#### The privacy notice for new members ####
+Memory is only fair if people know about it. So while it is on for a server, **every new member is sent a
+direct message, which only they can see,** that says what he may keep (notes about the server, facts members
+ask him to remember, and summaries of conversations he takes part in), that it is kept for 90 days at most and
+for that server only, who can see it (admins can read the notes and summaries and can clear everything; a
+member's own facts are for that member only), and which commands they have: `/mymemory list` and `/mymemory
+forget`, `/forgetme` and `/quiet`. It comes again every 90 days, with a **"Don't remind me again"** button
+that stops the reminders in every server (the notice's rules and the commands stay as they are). Admins are
+told all of this when they run `/memory enable`, and `/memory status` repeats it.
+
+- **Why a direct message.** Discord lets a bot send a message that only one person can see as the answer to
+  something that person did (a command, a button), never out of the blue when they join. So the people it
+  does **not** reach are those whose messages are closed to bots (he does not try them again until the next
+  reminder is due) and those who were already in the server when memory was switched on: `/memory enable`
+  tells the admin so, so that they can tell those members themselves.
+- **Who is sent it.** A member who joins (or passes the server's membership screening) while both switches
+  are on; not a bot, and not someone who ran `/quiet`. Someone who rejoins within 90 days is not sent it
+  again. Everything is checked again just before it is sent, since it may wait in a queue.
+- **How fast.** One notice at most every five seconds, in all servers together, from one queue of at most 200
+  (more are dropped, and the log says so), because Discord treats a burst of direct messages from a bot as
+  spam. Reminders are looked for every half hour, twenty at a time, the longest overdue first.
+- **What is kept.** In each server's memory file: the ids of the members he has sent it to, when, and whether
+  they asked to stop (at most 5,000 per server, the oldest go first). `/forgetme` and `/quiet` delete a
+  person's records in every server, the server's records go when he is removed from it, and `/memory clear`
+  leaves them (they are not memories). A person who asked to stop is not reminded by any server, including
+  ones they join later. Nothing about the person is logged: only counts and server ids.
+- **If it fails.** A notice that was tried counts as sent, whether or not it arrived. A member who could not
+  be looked up at all is tried again at the next look. If saving the stop request fails, the person is told
+  so and the button stays.
 
 **What "came from you" means, and what it does not.** Every entry carries the ids of the people whose words
 went into it: the one who said a fact, or everyone who took part in a chat that was summarised. Those are
@@ -350,7 +384,7 @@ in `memoryStore.js`:
 | everything | | 200 per server; at any limit the oldest goes first |
 
 **Where it lives.** One file per server in `memory/` beside the app (git-ignored, readable only by the bot's
-user): `memory/<server id>.json`. `MEMORY_DIR` moves the folder, and `MEMORY_DIR=off` keeps everything in
+user): `memory/<server id>.json` (which also holds the privacy-notice records above). `MEMORY_DIR` moves the folder, and `MEMORY_DIR=off` keeps everything in
 memory, which is for tests (`/memory status` says so, since nothing would outlast a restart). Saving writes a
 temporary file, flushes it, then renames it into place, and a change that cannot be saved is undone. A file
 that cannot be understood is never overwritten: that server counts as off until it is mended, and the log says

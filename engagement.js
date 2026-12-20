@@ -92,14 +92,19 @@ function neededIntents(available = AVAILABLE) {
  * requested only when the gate is on AND a behaviour that needs them exists in this build.
  * `npm run check:engagement` shows what the portal allows.
  *
+ * `members` is for something other than engagement that must see who joins (the memory privacy
+ * notice, when MEMORY=on): it adds the Server Members intent whether or not ENGAGEMENT is on.
+ *
  * @param {object} Bits  discord.js's GatewayIntentBits.
+ * @param {{ env?: object, available?: object, members?: boolean }} [options]
  */
-function gatewayIntents(Bits, { env = process.env, available = AVAILABLE } = {}) {
+function gatewayIntents(Bits, { env = process.env, available = AVAILABLE, members = false } = {}) {
   const intents = [Bits.Guilds, Bits.GuildMessages];
+  if (members) intents.push(Bits.GuildMembers);
   if (!isEnabled(env)) return intents;
   const needs = neededIntents(available);
   if (needs.messageContent) intents.push(Bits.MessageContent);
-  if (needs.guildMembers) intents.push(Bits.GuildMembers);
+  if (needs.guildMembers && !intents.includes(Bits.GuildMembers)) intents.push(Bits.GuildMembers);
   return intents;
 }
 
@@ -109,16 +114,20 @@ function gatewayIntents(Bits, { env = process.env, available = AVAILABLE } = {})
  * disallowed intents") without a code, so the message is matched as well as the code.
  *
  * @param {Error} err
- * @param {{ env?: object }} [options]
+ * @param {{ env?: object, memory?: boolean }} [options]  memory: MEMORY=on, which asks for the Server Members intent too
  * @returns {string[]}
  */
-function explainLoginFailure(err, { env = process.env } = {}) {
+function explainLoginFailure(err, { env = process.env, memory = false } = {}) {
   const lines = [`[FATAL] Discord login failed: ${[err?.code, err?.message].filter(Boolean).join(' ')}`];
   const intentsRefused = err?.code === 'DisallowedIntents' || /disallowed intents/i.test(err?.message ?? '');
   if (intentsRefused && isEnabled(env)) {
     lines.push('[FATAL] ENGAGEMENT=on asks for an intent that is not enabled in the Discord Developer Portal. '
       + 'Enable it there (Bot > Privileged Gateway Intents) or unset ENGAGEMENT, then restart. '
       + '`npm run check:engagement` shows what is enabled.');
+  }
+  if (intentsRefused && memory) {
+    lines.push('[FATAL] MEMORY=on asks for the Server Members intent, which is not enabled in the Discord Developer Portal. '
+      + 'Enable it there (Bot > Privileged Gateway Intents) or unset MEMORY, then restart.');
   }
   return lines;
 }

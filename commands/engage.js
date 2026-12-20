@@ -26,6 +26,8 @@ const BEHAVIOUR_NAMES = {
 };
 
 const NO_CHANNEL = 'I could not tell which channel you mean. Pick one with the channel option.';
+/** Said whenever something is switched on: members are in charge of whether any of it is about them. */
+const OPT_OUT_NOTE = 'Any member can opt out of all of this, in every server, with `/quiet`: he then never reacts to, replies to or welcomes them on his own, and their messages are not shown to a model for that purpose.';
 
 const channelOption = (o, description) => o
 	.setName('channel')
@@ -130,6 +132,7 @@ function notes(store, settings, { levelJustSwitchedOff = false } = {}) {
 	if (settings.level === 'off' && settings.channels.length > 0 && !levelJustSwitchedOff) {
 		out.push('The level is off, so he stays silent in these channels until you raise it with `/engage level`.');
 	}
+	if (settings.level !== 'off' || settings.greet.on) out.push(OPT_OUT_NOTE);
 	const missing = policy.BEHAVIOURS.filter((b) => policy.levelAllows(settings.level, b) && !engagement.AVAILABLE[b]);
 	if (settings.greet.on && !engagement.AVAILABLE.greet) missing.push('greet');
 	if (missing.length) {

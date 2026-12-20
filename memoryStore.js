@@ -27,6 +27,10 @@
  *     that entry is left out, logged, and erased from the file at the next change, so that
  *     deleting a person's entries cannot leave a raw copy of one behind.)
  *   - One process at a time may use a memory folder: each keeps what it has read in memory.
+ *   - Beside its entries a server's file records when each member was last sent the privacy notice
+ *     (see memoryNotice.js): who was told, when, and whether they asked not to be reminded. That
+ *     is bookkeeping, not memory: `/memory clear` leaves it, but it goes with the server (`drop`) and
+ *     with the person (`forgetMember`), and is capped per server.
  */
 
 'use strict';
@@ -41,6 +45,10 @@ const { firstLine, createComplainer } = require('./engagementLog');
 const DAY_MS = 24 * 60 * 60_000;
 const TTL_DAYS = 90;
 const TTL_MS = TTL_DAYS * DAY_MS;            // an entry is forgotten this long after it was written
+const REMIND_DAYS = 90;
+const REMIND_MS = REMIND_DAYS * DAY_MS;      // a member is sent the privacy notice again this long after the last time, unless they asked not to be
+const MAX_NOTICES = 5000;                    // how many members' notice records one server's file keeps (the oldest go first)
+const DUE_NOTICES_LIMIT = 50;                // how many due reminders `dueNotices` hands back unless asked for another number
 const MAX_FUTURE_MS = DAY_MS;                // an entry in a file dated later than this from now is not believed (a clock gone wrong would keep it forever)
 const RETRY_AFTER_TROUBLE_MS = 60_000;       // a file that could not be read is looked at again after this
 const SWEEP_EVERY_MS = 6 * 60 * 60_000;      // how often expired entries are removed from the files of servers nobody writes to
@@ -122,7 +130,9 @@ function defaultDir(env = process.env, base = __dirname) {
   return path.resolve(base, configured || 'memory');
 }
 
-const emptyServer = () => ({ version: STORE_VERSION, on: false, entries: [] });
+const emptyServer = () => ({ version: STORE_VERSION, on: false, entries: [], notices: {} });
+
+const isPlainObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 
 /** The server a file name stands for, or null if the name is not one of a server's files. */
 const serverIdOfFile = (name) => {
@@ -181,6 +191,7 @@ const sameEntry = (e, kind, text, about) => e.kind === kind && e.text === text &
  * @param {Function} [options.isOptedOut]    (userId) => boolean. Defaults to "everybody", so a store given no way to tell stores nothing about anybody.
  * @param {Function} [options.gate]          () => boolean, the operator's switch
  * @param {Function} [options.makeId]        () => an entry id (tests make collisions with it)
+ * @param {number}   [options.maxNotices]    how many privacy-notice records one server keeps (tests use a small number)
  */
 function createMemory({
   dir = defaultDir(),
@@ -189,6 +200,7 @@ function createMemory({
   isOptedOut = () => true,
   gate = isEnabled,
   makeId = () => crypto.randomBytes(ID_BYTES).toString('hex'),
+  maxNotices = MAX_NOTICES,
 } = {}) {
   const servers = new Map();      // server id -> its loaded data (only ever a value that was read or made, never a guess)
   const troubled = new Map();     // server id -> when its file may be looked at again, while it cannot be read
@@ -212,6 +224,13 @@ function createMemory({
     return { id: raw.id, kind: raw.kind, text: raw.text, about: [...raw.about], at: raw.at };
   };
 
+  /** A notice record as read from a file, or null if it is not one this version understands. */
+  const readNotice = (raw) => {
+    if (!isPlainObject(raw) || !Number.isFinite(raw.at) || raw.at < 0 || raw.at > now() + MAX_FUTURE_MS) return null;
+    if (raw.stop !== undefined && typeof raw.stop !== 'boolean') return null;
+    return { at: raw.at, stop: raw.stop === true };
+  };
+
   /** The server's file, understood; null (and the trouble noted) if it cannot be. */
   function readServerFile(guildId) {
     let raw;
@@ -232,13 +251,22 @@ function createMemory({
     if (!parsed || typeof parsed !== 'object' || parsed.version !== STORE_VERSION || typeof parsed.on !== 'boolean' || !Array.isArray(parsed.entries)) {
       return fileProblem(guildId, 'its file is not in a form this version understands');
     }
+    if (parsed.notices !== undefined && !isPlainObject(parsed.notices)) {
+      return fileProblem(guildId, 'its file is not in a form this version understands');
+    }
     const entries = parsed.entries.map(readEntry).filter(Boolean);
-    const left = parsed.entries.length - entries.length;
+    const rawNotices = Object.entries(parsed.notices ?? {});
+    const notices = {};
+    for (const [userId, raw] of rawNotices) {
+      const notice = engagement.isSnowflake(userId) ? readNotice(raw) : null;
+      if (notice) notices[userId] = notice;
+    }
+    const left = parsed.entries.length - entries.length + rawNotices.length - Object.keys(notices).length;
     if (left > 0) {
       dirty.add(guildId);
       complain(`dropped:${guildId}`, `[Memory] Server ${guildId}: ${left} unreadable entries were left out, and will be erased from the file at its next change.`, now());
     }
-    return { version: STORE_VERSION, on: parsed.on, entries };
+    return { version: STORE_VERSION, on: parsed.on, entries, notices };
   }
 
   /**
@@ -327,6 +355,12 @@ function createMemory({
       else if (serverIdOfFile(name) !== null) ids.add(serverIdOfFile(name));
     }
     return { ids, listFailed: false };
+  }
+
+  /** Whether a person has asked, in any server whose file can be read, not to be reminded. */
+  function stoppedAnywhere(who) {
+    for (const guildId of knownServerIds().ids) if (load(guildId)?.notices[who]?.stop === true) return true;
+    return false;
   }
 
   const api = {
@@ -458,11 +492,99 @@ function createMemory({
       let removed = 0;
       let failed = 0;
       for (const guildId of ids) {
-        const result = commit(guildId, (data) => deleteWhere(data, (e) => involves(e, who)));
+        const result = commit(guildId, (data) => {
+          delete data.notices[who];   // the note of when they were last told goes too: nothing about them is kept
+          return deleteWhere(data, (e) => involves(e, who));
+        });
         if (result.ok) removed += result.value;
         else failed += 1;
       }
       return { removed, failed, listFailed };
+    },
+
+    /**
+     * When a member was last sent the privacy notice by this server, and whether they asked not to be reminded.
+     * @returns {{ok: true, notice: {at: number, stop: boolean}|null}|{ok: false, reason: 'unavailable'}}  notice: null if they never were
+     */
+    noticeFor(guildId, userId) {
+      const data = load(String(guildId));
+      if (!data) return UNAVAILABLE;
+      const notice = data.notices[String(userId)];
+      return { ok: true, notice: notice ? { ...notice } : null };
+    },
+
+    /**
+     * Notes that a member has just been sent the privacy notice. If they asked, in any server, not to be
+     * reminded, that is carried over, so a new server does not start reminding them again. The oldest
+     * records go when a server has more than MAX_NOTICES.
+     * @returns {{ok: true}|{ok: false, reason: 'invalid'|'unavailable'}}
+     */
+    noteNotice(guildId, userId) {
+      const id = String(guildId);
+      const who = String(userId);
+      if (!engagement.isSnowflake(id) || !engagement.isSnowflake(who)) return { ok: false, reason: REASONS.INVALID };
+      const stop = stoppedAnywhere(who);
+      const result = commit(id, (data) => {
+        data.notices[who] = { at: now(), stop };
+        const surplus = Object.keys(data.notices).length - maxNotices;
+        if (surplus > 0) {
+          const oldest = Object.entries(data.notices).sort(([, a], [, b]) => a.at - b.at).slice(0, surplus);
+          for (const [userKey] of oldest) delete data.notices[userKey];
+        }
+      });
+      return result.ok ? { ok: true } : result;
+    },
+
+    /** Forgets that a member was sent the notice (they have left the server, say). @returns {{ok: true, removed: boolean}|{ok: false, reason: 'unavailable'}} */
+    removeNotice(guildId, userId) {
+      const who = String(userId);
+      const result = commit(String(guildId), (data) => {
+        const had = Object.hasOwn(data.notices, who);
+        delete data.notices[who];
+        return had;
+      });
+      return result.ok ? { ok: true, removed: result.value } : result;
+    },
+
+    /**
+     * Who is due a reminder: members told at least REMIND_DAYS ago, in servers where memory is on, who have not
+     * asked to stop; the longest ago first, at most `limit`. Empty unless the operator's switch is on.
+     * @returns {{guildId: string, userId: string, at: number}[]}
+     */
+    dueNotices({ limit = DUE_NOTICES_LIMIT } = {}) {
+      if (!gate() || !(limit >= 1)) return [];
+      const due = [];
+      for (const guildId of knownServerIds().ids) {
+        const data = load(guildId);
+        if (!data?.on) continue;
+        for (const [userId, notice] of Object.entries(data.notices)) {
+          if (!notice.stop && now() - notice.at >= REMIND_MS) due.push({ guildId, userId, at: notice.at });
+        }
+      }
+      return due.sort((a, b) => a.at - b.at).slice(0, limit);
+    },
+
+    /**
+     * A member asks never to be reminded again: every record of theirs, in every server, is marked
+     * (and any server that notes them later copies it). Works whatever the switches say.
+     * @returns {{changed: number, failed: number, listFailed: boolean}}  records marked; servers whose file could not be changed; whether the folder could not be listed
+     */
+    stopReminders(userId) {
+      const who = String(userId);
+      const { ids, listFailed } = knownServerIds();
+      let changed = 0;
+      let failed = 0;
+      for (const guildId of ids) {
+        const result = commit(guildId, (data) => {
+          const notice = data.notices[who];
+          if (!notice || notice.stop) return 0;
+          notice.stop = true;
+          return 1;
+        });
+        if (result.ok) changed += result.value;
+        else failed += 1;
+      }
+      return { changed, failed, listFailed };
     },
 
     /**
@@ -568,6 +690,9 @@ module.exports = {
   BEHAVIOURS,
   TTL_DAYS,
   TTL_MS,
+  REMIND_DAYS,
+  REMIND_MS,
+  MAX_NOTICES,
   ENTRY_ID_LENGTH,
   isEnabled,
   defaultDir,

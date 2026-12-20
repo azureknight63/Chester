@@ -11,6 +11,7 @@
 const { SlashCommandBuilder, PermissionFlagsBits, InteractionContextType } = require('discord.js');
 const memoryStore = require('../memoryStore');
 const view = require('../memoryView');
+const privacyNotice = require('../memoryNotice');
 
 const { REASONS } = memoryStore;
 const MAX_ID_INPUT = 32;   // an id is 8 digits; room for stray spaces
@@ -51,12 +52,12 @@ const HANDLERS = new Map([
 		const result = memory.setOn(guildId, enabled);
 		if (!result.ok) return result.reason === REASONS.GATE_OFF ? GATE_OFF : view.CANNOT_CHANGE;
 		if (!enabled) {
-			return 'Done. He will not keep or use memories in this server. What he already holds stays until it expires after '
+			return 'Done. He will not keep or use memories in this server, and new members are no longer sent the privacy message. What he already holds stays until it expires after '
 				+ `${memoryStore.TTL_DAYS} days, or until you run /memory clear.`;
 		}
 		return 'Done. Chester may now keep memories for this server: notes about it, facts members tell him, and summaries of conversations with him. '
 			+ `They expire after ${memoryStore.TTL_DAYS} days. Members can see and delete theirs with /mymemory, and /forgetme or /quiet removes everything that came from a person. `
-			+ `You can see the notes and summaries with /memory view; members' own facts are shown only to them, but /memory clear deletes those too.${notYet()}`;
+			+ `You can see the notes and summaries with /memory view; members' own facts are shown only to them, but /memory clear deletes those too.\n\n${privacyNotice.ADMIN_NOTE}${notYet()}`;
 	}],
 	['status', ({ memory, guildId }) => {
 		const counts = memory.counts(guildId);
@@ -66,6 +67,7 @@ const HANDLERS = new Map([
 			`He holds ${view.countOf(counts.notes, 'note')}, ${view.countOf(counts.facts, 'fact')} and ${view.countOf(counts.summaries, 'summary')}.`,
 			`Entries expire after ${memoryStore.TTL_DAYS} days.`,
 		];
+		if (counts.on) lines.push(privacyNotice.ADMIN_STATUS_NOTE);
 		if (!counts.readable) lines.push('Warning: this server\'s memory file cannot be read right now, so memory is off for it until that is fixed, and the counts above are not real.');
 		if (!health.persistent) lines.push('Note: this bot is not keeping memories on disk right now, so they will be lost when it restarts.');
 		return lines.join('\n');

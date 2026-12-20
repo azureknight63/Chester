@@ -1,0 +1,809 @@
+'use strict';
+
+const fs = require('node:fs');
+const path = require('node:path');
+const { ButtonStyle, MessageFlags } = require('discord.js');
+const memoryStore = require('../memoryStore');
+const notice = require('../memoryNotice');
+
+const { createMemory, TTL_DAYS, REMIND_DAYS, REMIND_MS } = memoryStore;
+const { createNotifier } = notice;
+
+const GUILD = '300000000000000001';
+const OTHER_GUILD = '300000000000000002';
+const ALEX = '200000000000000001';
+const BO = '200000000000000002';
+const CY = '200000000000000003';
+const DAY = 24 * 60 * 60_000;
+const DM_CLOSED = 50007;
+const UNKNOWN_MEMBER = 10007;
+
+// Characters that must never be written into a source file raw (see sourceHygiene.test.js), built by code instead.
+const ZERO_WIDTH = String.fromCharCode(0x200b);
+const RTL_OVERRIDE = String.fromCharCode(0x202e);
+
+let clock;
+let optedOut;
+let gate;
+let log;
+
+beforeEach(() => {
+  clock = Date.UTC(2026, 11, 20, 12, 0, 0);
+  optedOut = new Set();
+  gate = true;
+  log = { warn: jest.fn(), error: jest.fn(), log: jest.fn() };
+});
+
+const apiError = (code, message = 'Discord said no') => Object.assign(new Error(message), { code });
+
+/** A server, with memory on, and a notifier for it. */
+function world({ memoryOn = true } = {}) {
+  const memory = createMemory({ dir: null, now: () => clock, log, isOptedOut: (id) => optedOut.has(id), gate: () => gate });
+  if (memoryOn) memory.setOn(GUILD, true);
+  const lookable = new Map();
+  const guild = {
+    id: GUILD,
+    name: 'The Mill',
+    members: {
+      cache: new Map(),
+      fetch: jest.fn(async (id) => {
+        if (!lookable.has(id)) throw apiError(UNKNOWN_MEMBER, 'Unknown Member');
+        return lookable.get(id);
+      }),
+    },
+  };
+  const client = { guilds: { cache: new Map([[GUILD, guild]]) } };
+  const notifier = createNotifier({ client, memory, isOptedOut: (id) => optedOut.has(id), enabled: () => gate, now: () => clock, log });
+  const person = (id, over = {}) => ({ id, user: { bot: false }, pending: false, guild, send: jest.fn(async () => ({})), ...over });
+  /** Someone the server can look up (for reminders, which are not about someone who has just joined). */
+  const known = (id, over) => {
+    const member = person(id, over);
+    lookable.set(id, member);
+    return member;
+  };
+  return { memory, guild, client, notifier, person, known, lookable };
+}
+
+const joined = async (w, member) => {
+  w.notifier.onMemberAdd(member);
+  return w.notifier.tick();
+};
+
+/** A command's names: its own, and its subcommands'. */
+function commandNames() {
+  const names = new Map();
+  for (const file of fs.readdirSync(path.join(__dirname, '..', 'commands')).filter((f) => f.endsWith('.js'))) {
+    const { data } = require(`../commands/${file}`);
+    if (data?.name) names.set(data.name, new Set((data.options ?? []).map((o) => o.name)));
+  }
+  return names;
+}
+
+describe('what the notice says', () => {
+  const welcome = notice.noticeText({ serverName: 'The Mill' });
+  const reminder = notice.noticeText({ serverName: 'The Mill', reminder: true });
+
+  test('names the server, in a code span, and says it is a note about privacy', () => {
+    expect(welcome).toContain('Welcome to `The Mill`!');
+    expect(welcome).toContain('privacy');
+    expect(reminder).toContain('A reminder about memory in `The Mill`.');
+    expect(reminder).not.toContain('Welcome');
+    expect(welcome).not.toContain('A reminder');
+  });
+
+  test('says what may be kept, for how long (from the store\'s own number), and that it stays in this server', () => {
+    for (const text of [welcome, reminder]) {
+      expect(text).toContain(`${TTL_DAYS} days at most`);
+      expect(text).toContain('for this server only');
+      expect(text).toContain('notes about the server');
+      expect(text).toContain('facts that members ask me to remember');
+      expect(text).toContain('summaries of conversations');
+    }
+  });
+
+  test('says who can see it: admins read the notes and summaries and can delete everything; facts are private', () => {
+    for (const text of [welcome, reminder]) {
+      expect(text).toContain('Admins can read the notes and summaries');
+      expect(text).toContain('delete everything I hold for the server');
+      expect(text).toContain('Your own facts are for your eyes only');
+    }
+  });
+
+  test('says how often it is repeated (from the store\'s own number), and what the button does', () => {
+    expect(welcome).toContain(`every ${REMIND_DAYS} days`);
+    expect(welcome).toContain('The button below stops the reminders');
+    expect(reminder).toContain(`every ${REMIND_DAYS} days`);
+    expect(reminder).toContain('stops these reminders');
+  });
+
+  test('offers the commands, and every command it names exists, with that subcommand', () => {
+    const names = commandNames();
+    const mentioned = [...welcome.matchAll(/`\/([a-z]+)(?: ([a-z]+))?`/g)];
+    expect(mentioned.map((m) => m[0])).toEqual(expect.arrayContaining(['`/mymemory list`', '`/mymemory forget`', '`/forgetme`', '`/quiet`']));
+    for (const [text, command, sub] of mentioned) {
+      expect([text, names.has(command)]).toEqual([text, true]);
+      if (sub) expect([text, names.get(command).has(sub)]).toEqual([text, true]);
+    }
+    for (const adminOnly of ['/memory ', '/engage']) expect(welcome).not.toContain(adminOnly);
+  });
+
+  test('the commands it offers are ones a member can run (not hidden behind a permission)', () => {
+    for (const name of ['mymemory', 'forgetme', 'quiet']) {
+      const { data } = require(`../commands/${name}`);
+      expect([name, data.default_member_permissions ?? null]).toEqual([name, null]);
+    }
+  });
+
+  test('says /quiet does not stop him answering when mentioned (it does not)', () => {
+    expect(welcome).toContain('I still answer when you mention me');
+  });
+
+  test('fits in a Discord message, whatever the server is called', () => {
+    const worst = 'W'.repeat(500);
+    for (const reminderFlag of [false, true]) {
+      const text = notice.noticeText({ serverName: worst, reminder: reminderFlag });
+      expect(text.length).toBeLessThan(notice.MAX_MESSAGE_CHARS - notice.STOPPED_TEXT.length - 10);   // with room for the confirmation to be added
+    }
+    expect(welcome.length).toBeGreaterThan(500);   // not vacuous: it is a real notice
+  });
+
+  test('has no link, no ping and no hidden characters of its own', () => {
+    for (const text of [welcome, reminder]) {
+      expect(text).not.toMatch(/https?:|www\./i);
+      expect(text).not.toMatch(/@everyone|@here|<@/);
+      const hidden = [...text].filter((ch) => ch !== '\n' && /[\p{Cc}\p{Cf}]/u.test(ch));
+      expect(hidden).toEqual([]);
+    }
+  });
+});
+
+describe('the server\'s name in a notice', () => {
+  test.each([
+    ['an ordinary name', 'The Mill', '`The Mill`'],
+    ['a backtick, which could end the code span', 'a`b', '`a\'b`'],
+    ['line breaks and tabs', 'one\ntwo\r\n\tthree', '`one two three`'],
+    ['runs of spaces', '  a    b  ', '`a b`'],
+    ['no name', undefined, 'this server'],
+    ['an empty name', '', 'this server'],
+    ['a name of spaces', '   ', 'this server'],
+    ['a name of nothing but hidden characters', `${ZERO_WIDTH}${RTL_OVERRIDE}`, 'this server'],
+    ['a name that is not text', 42, '`42`'],
+  ])('%s', (_name, input, expected) => {
+    expect(notice.serverLabel(input)).toBe(expected);
+  });
+
+  test('hidden and direction-changing characters are taken out', () => {
+    const label = notice.serverLabel(`Evil${RTL_OVERRIDE}${ZERO_WIDTH}Name`);
+    expect(label).toBe('`Evil Name`');
+    expect(label).not.toContain(RTL_OVERRIDE);
+    expect(label).not.toContain(ZERO_WIDTH);
+  });
+
+  test.each([
+    ['a link', '[click](http://evil.example)'],
+    ['a ping', '@everyone <@123456789012345678>'],
+    ['formatting', '**bold** ||spoiler|| ~~strike~~'],
+    ['a code fence', '```js\nalert(1)\n```'],
+  ])('%s stays inside the code span, which Discord shows as plain text', (_name, name) => {
+    const label = notice.serverLabel(name);
+    expect(label.startsWith('`') && label.endsWith('`')).toBe(true);
+    expect(label.slice(1, -1)).not.toContain('`');
+  });
+
+  test('a long name is cut, with a mark, at the limit, and never in the middle of a character', () => {
+    const long = notice.serverLabel('a'.repeat(200));
+    expect([...long.slice(1, -1)]).toHaveLength(notice.MAX_NAME_CHARS);
+    expect(long.endsWith('…`')).toBe(true);
+    const emoji = String.fromCodePoint(0x1f600);
+    const cut = notice.serverLabel(emoji.repeat(100));
+    expect(cut.slice(1, -1)).toBe(`${emoji.repeat(notice.MAX_NAME_CHARS - 1)}…`);
+    expect(notice.serverLabel('b'.repeat(notice.MAX_NAME_CHARS))).toBe(`\`${'b'.repeat(notice.MAX_NAME_CHARS)}\``);   // exactly the limit is not cut
+  });
+});
+
+describe('the message and its button', () => {
+  const payload = notice.noticePayload({ serverName: 'The Mill', reminder: false });
+
+  test('mentions nobody, shows no link preview, and has one button that stops the reminders', () => {
+    expect(payload.allowedMentions).toEqual({ parse: [] });
+    expect(payload.flags).toBe(MessageFlags.SuppressEmbeds);
+    expect(payload.content).toBe(notice.noticeText({ serverName: 'The Mill', reminder: false }));
+    const rows = payload.components.map((row) => row.toJSON());
+    expect(rows).toHaveLength(1);
+    expect(rows[0].components).toHaveLength(1);
+    expect(rows[0].components[0]).toMatchObject({ custom_id: notice.STOP_ID, label: 'Don\'t remind me again', style: ButtonStyle.Secondary });
+  });
+
+  test('the reminder is the reminder text', () => {
+    expect(notice.noticePayload({ serverName: 'The Mill', reminder: true }).content).toContain('A reminder');
+  });
+
+  test('only the notice\'s own button is recognised', () => {
+    const button = (customId) => ({ isButton: () => true, customId });
+    expect(notice.isStopButton(button(notice.STOP_ID))).toBe(true);
+    expect(notice.isStopButton(button('something-else'))).toBe(false);
+    expect(notice.isStopButton({ isButton: () => false, customId: notice.STOP_ID })).toBe(false);
+    expect(notice.isStopButton({ customId: notice.STOP_ID })).toBe(false);
+    expect(notice.isStopButton(null)).toBe(false);
+    expect(notice.isStopButton(undefined)).toBe(false);
+  });
+});
+
+describe('pressing "Don\'t remind me again"', () => {
+  const press = (userId, content = 'The notice.') => ({
+    user: { id: userId },
+    message: { content },
+    update: jest.fn(async () => {}),
+    reply: jest.fn(async () => {}),
+  });
+
+  test('stops their reminders in every server, takes the button off, and keeps what the message said', async () => {
+    const w = world();
+    w.memory.setOn(OTHER_GUILD, true);
+    w.memory.noteNotice(GUILD, ALEX);
+    w.memory.noteNotice(OTHER_GUILD, ALEX);
+    w.memory.noteNotice(GUILD, BO);
+    const interaction = press(ALEX, 'The notice text.');
+    await notice.handleStopButton(interaction, { memory: w.memory, log });
+    expect(interaction.update).toHaveBeenCalledWith({ content: `The notice text.\n\n${notice.STOPPED_TEXT}`, components: [] });
+    expect(interaction.reply).not.toHaveBeenCalled();
+    expect(w.memory.noticeFor(GUILD, ALEX).notice.stop).toBe(true);
+    expect(w.memory.noticeFor(OTHER_GUILD, ALEX).notice.stop).toBe(true);
+    expect(w.memory.noticeFor(GUILD, BO).notice.stop).toBe(false);
+  });
+
+  test('works whatever the switches say', async () => {
+    const w = world();
+    w.memory.noteNotice(GUILD, ALEX);
+    gate = false;
+    w.memory.setOn(GUILD, false);
+    const interaction = press(ALEX);
+    await notice.handleStopButton(interaction, { memory: w.memory, log });
+    expect(interaction.update).toHaveBeenCalled();
+    expect(w.memory.noticeFor(GUILD, ALEX).notice.stop).toBe(true);
+  });
+
+  test.each([
+    ['a server could not be changed', { changed: 0, failed: 1, listFailed: false }],
+    ['the folder could not be listed', { changed: 1, failed: 0, listFailed: true }],
+  ])('when %s, they are told, and the button stays', async (_name, result) => {
+    const interaction = press(ALEX);
+    await notice.handleStopButton(interaction, { memory: { stopReminders: () => result }, log });
+    expect(interaction.reply).toHaveBeenCalledWith({ content: notice.NOT_STOPPED_TEXT });
+    expect(interaction.update).not.toHaveBeenCalled();
+  });
+
+  test('when the store throws, it is logged (without the person), and they are told', async () => {
+    const interaction = press(ALEX);
+    const boom = { stopReminders: () => { throw new Error('disk on fire'); } };
+    await notice.handleStopButton(interaction, { memory: boom, log });
+    expect(interaction.reply).toHaveBeenCalledWith({ content: notice.NOT_STOPPED_TEXT });
+    expect(log.error).toHaveBeenCalledWith(expect.any(String), 'disk on fire');
+    expect(JSON.stringify(log.error.mock.calls)).not.toContain(ALEX);
+  });
+
+  test('a message too long to add to is replaced by the confirmation alone', async () => {
+    const w = world();
+    const interaction = press(ALEX, 'x'.repeat(notice.MAX_MESSAGE_CHARS - 10));
+    await notice.handleStopButton(interaction, { memory: w.memory, log });
+    expect(interaction.update).toHaveBeenCalledWith({ content: notice.STOPPED_TEXT, components: [] });
+  });
+
+  test('a message of exactly the right length is added to', async () => {
+    const w = world();
+    const room = notice.MAX_MESSAGE_CHARS - notice.STOPPED_TEXT.length - 2;
+    const interaction = press(ALEX, 'x'.repeat(room));
+    await notice.handleStopButton(interaction, { memory: w.memory, log });
+    expect(interaction.update.mock.calls[0][0].content).toHaveLength(notice.MAX_MESSAGE_CHARS);
+  });
+
+  test('a message with no text is answered with the confirmation', async () => {
+    const w = world();
+    const interaction = { user: { id: ALEX }, update: jest.fn(async () => {}), reply: jest.fn() };
+    await notice.handleStopButton(interaction, { memory: w.memory, log });
+    expect(interaction.update.mock.calls[0][0].content.trim()).toBe(notice.STOPPED_TEXT);
+  });
+
+  test('a person with nothing recorded is still told it is done (there is nothing to remind them of)', async () => {
+    const w = world();
+    const interaction = press(CY);
+    await notice.handleStopButton(interaction, { memory: w.memory, log });
+    expect(interaction.update).toHaveBeenCalled();
+  });
+});
+
+describe('who is queued for a notice', () => {
+  test('a member who joins a server with memory on, who was never told', () => {
+    const w = world();
+    w.notifier.onMemberAdd(w.person(ALEX));
+    expect(w.notifier.status()).toEqual({ waiting: 1 });
+  });
+
+  test.each([
+    ['the operator switch is off', (w) => { gate = false; return w.person(ALEX); }],
+    ['memory is off for the server', (w) => { w.memory.setOn(GUILD, false); return w.person(ALEX); }],
+    ['memory was never switched on for the server', (w) => { w.memory.drop(GUILD); return w.person(ALEX); }],
+    ['they are a bot', (w) => w.person(ALEX, { user: { bot: true } })],
+    ['they have not passed the server\'s screening', (w) => w.person(ALEX, { pending: true })],
+    ['they have opted out with /quiet', (w) => { optedOut.add(ALEX); return w.person(ALEX); }],
+    ['they have no id', (w) => w.person(undefined)],
+    ['they are told already, recently', (w) => { w.memory.noteNotice(GUILD, ALEX); clock += REMIND_MS - 1; return w.person(ALEX); }],
+    ['they asked not to be reminded, however long ago', (w) => { w.memory.noteNotice(GUILD, ALEX); w.memory.stopReminders(ALEX); clock += 5 * REMIND_MS; return w.person(ALEX); }],
+    ['the server\'s file cannot be read', (w) => { w.memory.noticeFor = () => ({ ok: false, reason: 'unavailable' }); return w.person(ALEX); }],
+    ['nothing is a member at all', () => null],
+  ])('nobody is queued when %s', (_name, setup) => {
+    const w = world();
+    w.notifier.onMemberAdd(setup(w));
+    expect(w.notifier.status()).toEqual({ waiting: 0 });
+  });
+
+  describe('the notifier\'s own switch, separately from the store\'s (each is checked, so neither relies on the other)', () => {
+    const switchedOff = (w) => createNotifier({ client: w.client, memory: w.memory, isOptedOut: () => false, enabled: () => false, now: () => clock, log });
+
+    test('a join is not queued', async () => {
+      const w = world();
+      const off = switchedOff(w);
+      const member = w.person(ALEX);
+      off.onMemberAdd(member);
+      expect(off.status()).toEqual({ waiting: 0 });
+      expect(await off.tick()).toBeNull();
+      expect(member.send).not.toHaveBeenCalled();
+    });
+
+    test('reminders that are due are not looked for', () => {
+      const w = world();
+      w.memory.noteNotice(GUILD, ALEX);
+      clock += REMIND_MS;
+      expect(w.memory.dueNotices({ limit: 5 })).toHaveLength(1);              // the store itself would hand it over
+      const off = switchedOff(w);
+      expect(off.remindDue()).toBe(0);
+      expect(off.status()).toEqual({ waiting: 0 });
+    });
+
+    test('and nothing already queued is sent', async () => {
+      const w = world();
+      const flipped = { on: true };
+      const sometimes = createNotifier({ client: w.client, memory: w.memory, isOptedOut: () => false, enabled: () => flipped.on, now: () => clock, log });
+      const member = w.person(ALEX);
+      sometimes.onMemberAdd(member);
+      expect(sometimes.status()).toEqual({ waiting: 1 });
+      flipped.on = false;
+      expect(await sometimes.tick()).toBe('not-needed');
+      expect(member.send).not.toHaveBeenCalled();
+      expect(w.memory.noticeFor(GUILD, ALEX).notice).toBeNull();
+    });
+  });
+
+  test('a member who rejoins after the reminder is due is queued again', () => {
+    const w = world();
+    w.memory.noteNotice(GUILD, ALEX);
+    clock += REMIND_MS;
+    w.notifier.onMemberAdd(w.person(ALEX));
+    expect(w.notifier.status()).toEqual({ waiting: 1 });
+  });
+
+  test('the same member twice is queued once', () => {
+    const w = world();
+    const member = w.person(ALEX);
+    w.notifier.onMemberAdd(member);
+    w.notifier.onMemberAdd(member);
+    expect(w.notifier.status()).toEqual({ waiting: 1 });
+  });
+
+  test('a member of a server is told by its guildId when the member has no guild object', () => {
+    const w = world();
+    const member = w.person(ALEX);
+    delete member.guild;
+    member.guildId = GUILD;
+    w.notifier.onMemberAdd(member);
+    expect(w.notifier.status()).toEqual({ waiting: 1 });
+  });
+
+  test('anything that goes wrong is logged without the person, and does not escape', () => {
+    const w = world();
+    w.memory.isOn = () => { throw new Error('store exploded'); };
+    expect(() => w.notifier.onMemberAdd(w.person(ALEX))).not.toThrow();
+    expect(log.error).toHaveBeenCalledWith(expect.any(String), 'store exploded');
+    expect(JSON.stringify(log.error.mock.calls)).not.toContain(ALEX);
+  });
+
+  test('someone who passes the screening is queued, and no other change of a member is', () => {
+    const w = world();
+    w.notifier.onMemberUpdate(w.person(ALEX, { pending: true }), w.person(ALEX, { pending: false }));
+    expect(w.notifier.status()).toEqual({ waiting: 1 });
+    for (const [before, after] of [[false, false], [true, true], [false, true], [undefined, false], [true, undefined]]) {
+      const other = world();
+      other.notifier.onMemberUpdate(other.person(BO, { pending: before }), other.person(BO, { pending: after }));
+      expect([before, after, other.notifier.status().waiting]).toEqual([before, after, 0]);
+    }
+    expect(() => world().notifier.onMemberUpdate(undefined, undefined)).not.toThrow();
+  });
+
+  test('the queue holds a limited number, and says so once', () => {
+    const w = world();
+    for (let i = 0; i < notice.MAX_QUEUE + 5; i++) w.notifier.onMemberAdd(w.person(`2${String(i).padStart(17, '0')}`));
+    expect(w.notifier.status()).toEqual({ waiting: notice.MAX_QUEUE });
+    expect(log.warn).toHaveBeenCalledTimes(1);
+    expect(log.warn.mock.calls[0][0]).toContain(String(notice.MAX_QUEUE));
+  });
+});
+
+describe('sending a notice', () => {
+  test('a new member is sent the welcome, with the button, and the time is noted', async () => {
+    const w = world();
+    const member = w.person(ALEX);
+    expect(await joined(w, member)).toBe('sent');
+    expect(member.send).toHaveBeenCalledTimes(1);
+    expect(member.send).toHaveBeenCalledWith(expect.objectContaining({
+      content: notice.noticeText({ serverName: 'The Mill', reminder: false }),
+      allowedMentions: { parse: [] },
+      flags: MessageFlags.SuppressEmbeds,
+    }));
+    expect(member.send.mock.calls[0][0].components[0].toJSON().components[0].custom_id).toBe(notice.STOP_ID);
+    expect(w.memory.noticeFor(GUILD, ALEX).notice).toEqual({ at: clock, stop: false });
+    expect(w.notifier.status()).toEqual({ waiting: 0 });
+    expect(await w.notifier.tick()).toBeNull();
+  });
+
+  test('they are not sent it again when they rejoin soon, and are sent the reminder when the time is up', async () => {
+    const w = world();
+    await joined(w, w.person(ALEX));
+    const again = w.person(ALEX);
+    clock += REMIND_MS - 1;
+    w.notifier.onMemberAdd(again);
+    expect(w.notifier.status().waiting).toBe(0);
+    clock += 1;
+    expect(await joined(w, again)).toBe('sent');
+    expect(again.send.mock.calls[0][0].content).toContain('A reminder about memory in `The Mill`');
+    expect(w.memory.noticeFor(GUILD, ALEX).notice.at).toBe(clock);
+  });
+
+  test('one at a time, in the order they joined', async () => {
+    const w = world();
+    const members = [ALEX, BO, CY].map((id) => w.person(id));
+    members.forEach((m) => w.notifier.onMemberAdd(m));
+    const order = [];
+    members.forEach((m) => m.send.mockImplementation(async () => { order.push(m.id); }));
+    expect([await w.notifier.tick(), await w.notifier.tick(), await w.notifier.tick(), await w.notifier.tick()]).toEqual(['sent', 'sent', 'sent', null]);
+    expect(order).toEqual([ALEX, BO, CY]);
+  });
+
+  test('a tick while another notice is being sent does nothing, and nothing is lost', async () => {
+    const w = world();
+    let finish;
+    const slow = w.person(ALEX, { send: jest.fn(() => new Promise((resolve) => { finish = resolve; })) });
+    const next = w.person(BO);
+    w.notifier.onMemberAdd(slow);
+    w.notifier.onMemberAdd(next);
+    const first = w.notifier.tick();
+    expect(await w.notifier.tick()).toBe('busy');
+    expect(next.send).not.toHaveBeenCalled();
+    finish();
+    expect(await first).toBe('sent');
+    expect(await w.notifier.tick()).toBe('sent');
+    expect(next.send).toHaveBeenCalledTimes(1);
+  });
+
+  test('messages that are closed: counted as told, and not complained about', async () => {
+    const w = world();
+    const member = w.person(ALEX, { send: jest.fn(async () => { throw apiError(DM_CLOSED, 'Cannot send messages to this user'); }) });
+    expect(await joined(w, member)).toBe('closed');
+    expect(w.memory.noticeFor(GUILD, ALEX).notice).toEqual({ at: clock, stop: false });
+    expect(log.warn).not.toHaveBeenCalled();
+    expect(log.error).not.toHaveBeenCalled();
+  });
+
+  test('any other failure to send: counted as told, and complained about once an hour, without the person', async () => {
+    const w = world();
+    const failing = (id) => w.person(id, { send: jest.fn(async () => { throw apiError(500, 'Internal Server Error\nstack trace here'); }) });
+    expect(await joined(w, failing(ALEX))).toBe('failed');
+    expect(await joined(w, failing(BO))).toBe('failed');
+    expect(w.memory.noticeFor(GUILD, ALEX).notice).not.toBeNull();
+    expect(log.warn).toHaveBeenCalledTimes(1);
+    const said = String(log.warn.mock.calls[0][0]);
+    expect(said).toContain(GUILD);
+    expect(said).toContain('Internal Server Error');
+    expect(said).not.toContain('stack trace');
+    expect(said).not.toContain(ALEX);
+    clock += 61 * 60_000;
+    expect(await joined(w, failing(CY))).toBe('failed');
+    expect(log.warn).toHaveBeenCalledTimes(2);
+  });
+
+  test('when the time cannot be noted, that is logged, and the notice still counts as sent', async () => {
+    const w = world();
+    w.memory.noteNotice = () => ({ ok: false, reason: 'unavailable' });
+    expect(await joined(w, w.person(ALEX))).toBe('sent');
+    expect(log.warn).toHaveBeenCalledTimes(1);
+    expect(String(log.warn.mock.calls[0][0])).toContain('could not note');
+  });
+
+  describe('it is checked again when its turn comes, since a lot can change while one waits', () => {
+    test.each([
+      ['the operator switch went off', (w) => { gate = false; }],
+      ['memory was switched off for the server', (w) => { w.memory.setOn(GUILD, false); }],
+      ['the member opted out', () => { optedOut.add(ALEX); }],
+      ['they were told in the meantime', (w) => { w.memory.noteNotice(GUILD, ALEX); }],
+      ['they are a bot after all', (w, member) => { member.user.bot = true; }],
+      ['they are held back by screening again', (w, member) => { member.pending = true; }],
+    ])('%s', async (_name, change) => {
+      const w = world();
+      const member = w.person(ALEX);
+      w.notifier.onMemberAdd(member);
+      change(w, member);
+      expect(await w.notifier.tick()).toBe('not-needed');
+      expect(member.send).not.toHaveBeenCalled();
+    });
+
+    test('the server is gone', async () => {
+      const w = world();
+      const member = w.person(ALEX);
+      w.notifier.onMemberAdd(member);
+      w.client.guilds.cache.clear();
+      expect(await w.notifier.tick()).toBe('no-server');
+      expect(member.send).not.toHaveBeenCalled();
+    });
+
+    test('the server\'s file cannot be read', async () => {
+      const w = world();
+      const member = w.person(ALEX);
+      w.notifier.onMemberAdd(member);
+      w.memory.noticeFor = () => ({ ok: false, reason: 'unavailable' });
+      expect(await w.notifier.tick()).toBe('unavailable');
+      expect(member.send).not.toHaveBeenCalled();
+    });
+
+    test('something unexpected is logged and does not stop the queue', async () => {
+      const w = world();
+      const first = w.person(ALEX);
+      const second = w.person(BO);
+      w.notifier.onMemberAdd(first);
+      w.notifier.onMemberAdd(second);
+      const real = w.memory.isOn;
+      w.memory.isOn = (id) => { w.memory.isOn = real; throw new Error('store exploded'); };
+      expect(await w.notifier.tick()).toBe('failed');
+      expect(log.error).toHaveBeenCalledWith(expect.any(String), 'store exploded');
+      expect(await w.notifier.tick()).toBe('sent');
+      expect(second.send).toHaveBeenCalledTimes(1);
+    });
+  });
+});
+
+describe('reminders', () => {
+  /** A member told long enough ago to be due a reminder, and whom the server can look up. */
+  function dueMember(w, id = ALEX) {
+    w.memory.noteNotice(GUILD, id);
+    return w.known(id);
+  }
+
+  test('nobody is queued before 90 days; then those due are, and the reminder is sent and noted', async () => {
+    const w = world();
+    const member = dueMember(w);
+    clock += REMIND_MS - 1;
+    expect(w.notifier.remindDue()).toBe(0);
+    clock += 1;
+    expect(w.notifier.remindDue()).toBe(1);
+    expect(w.notifier.remindDue()).toBe(0);   // already waiting
+    expect(await w.notifier.tick()).toBe('sent');
+    expect(member.send.mock.calls[0][0].content).toContain('A reminder about memory in `The Mill`');
+    expect(w.memory.noticeFor(GUILD, ALEX).notice.at).toBe(clock);
+    expect(w.notifier.remindDue()).toBe(0);   // told again: not due for another 90 days
+    expect(w.guild.members.fetch).toHaveBeenCalledTimes(1);
+  });
+
+  test('a member this process already knows is not looked up', async () => {
+    const w = world();
+    const member = dueMember(w);
+    w.guild.members.cache.set(ALEX, member);
+    clock += REMIND_MS;
+    w.notifier.remindDue();
+    expect(await w.notifier.tick()).toBe('sent');
+    expect(w.guild.members.fetch).not.toHaveBeenCalled();
+  });
+
+  test('not those who asked to stop, nor where memory is off, nor when the operator switch is off, nor opted-out members', async () => {
+    const w = world();
+    dueMember(w, ALEX);
+    dueMember(w, BO);
+    dueMember(w, CY);
+    w.memory.stopReminders(ALEX);
+    optedOut.add(BO);
+    clock += REMIND_MS;
+    expect(w.notifier.remindDue()).toBe(2);   // BO is checked when their turn comes, which is when the opt-out matters
+    expect([await w.notifier.tick(), await w.notifier.tick()].sort()).toEqual(['not-needed', 'sent']);
+
+    clock += REMIND_MS;                       // BO and CY are due again; ALEX still asked to stop
+    w.memory.setOn(GUILD, false);
+    expect(w.notifier.remindDue()).toBe(0);
+    w.memory.setOn(GUILD, true);
+    gate = false;
+    expect(w.notifier.remindDue()).toBe(0);
+    gate = true;
+    expect(w.notifier.remindDue()).toBe(2);   // so the zeros above were because of the switches
+  });
+
+  test('a few at a time (the longest overdue first), and the rest at the next look', () => {
+    const w = world();
+    const total = notice.REMIND_BATCH + 7;
+    for (let i = 0; i < total; i++) { w.memory.noteNotice(GUILD, `2${String(i).padStart(17, '0')}`); clock += 1000; }
+    clock += REMIND_MS;
+    expect(w.notifier.remindDue()).toBe(notice.REMIND_BATCH);
+    expect(w.notifier.remindDue()).toBe(0);                     // the longest overdue are all waiting already: the rest come at a later look
+    expect(w.notifier.status()).toEqual({ waiting: notice.REMIND_BATCH });
+  });
+
+  test('and once those are sent, the next ones are taken', async () => {
+    const w = world();
+    const total = notice.REMIND_BATCH + 7;
+    const idOf = (i) => `2${String(i).padStart(17, '0')}`;
+    for (let i = 0; i < total; i++) w.known(idOf(i));
+    for (let i = 0; i < total; i++) { w.memory.noteNotice(GUILD, idOf(i)); clock += 1000; }
+    clock += REMIND_MS;
+    expect(w.notifier.remindDue()).toBe(notice.REMIND_BATCH);
+    for (let i = 0; i < notice.REMIND_BATCH; i++) expect(await w.notifier.tick()).toBe('sent');
+    expect(w.notifier.remindDue()).toBe(7);
+    expect(w.notifier.remindDue()).toBe(0);
+  });
+
+  test('a member who has left is forgotten, not reminded', async () => {
+    const w = world();
+    w.memory.noteNotice(GUILD, ALEX);
+    clock += REMIND_MS;
+    w.notifier.remindDue();
+    expect(await w.notifier.tick()).toBe('gone');
+    expect(w.memory.noticeFor(GUILD, ALEX).notice).toBeNull();
+    expect(w.notifier.remindDue()).toBe(0);
+  });
+
+  test('a member who cannot be looked up for another reason is not counted as told, is complained about once, and is tried at the next look', async () => {
+    const w = world();
+    const member = dueMember(w);
+    w.guild.members.fetch.mockRejectedValueOnce(apiError(500, 'Discord is down\nbody here'));
+    clock += REMIND_MS;
+    w.notifier.remindDue();
+    expect(await w.notifier.tick()).toBe('failed');
+    expect(w.memory.noticeFor(GUILD, ALEX).notice.at).toBe(clock - REMIND_MS);
+    expect(String(log.warn.mock.calls[0][0])).toContain('Discord is down');
+    expect(String(log.warn.mock.calls[0][0])).not.toContain('body here');
+    expect(String(log.warn.mock.calls[0][0])).not.toContain(ALEX);
+    expect(w.notifier.remindDue()).toBe(1);
+    expect(await w.notifier.tick()).toBe('sent');
+    expect(member.send).toHaveBeenCalledTimes(1);
+  });
+
+  test('messages that are closed: counted as told, so they are not tried at every look', async () => {
+    const w = world();
+    const member = w.known(ALEX, { send: jest.fn(async () => { throw apiError(DM_CLOSED); }) });
+    w.memory.noteNotice(GUILD, ALEX);
+    clock += REMIND_MS;
+    w.notifier.remindDue();
+    expect(await w.notifier.tick()).toBe('closed');
+    expect(w.notifier.remindDue()).toBe(0);
+    expect(member.send).toHaveBeenCalledTimes(1);
+  });
+
+  test('a failure to look for reminders is logged, and nothing is queued', () => {
+    const w = world();
+    w.memory.dueNotices = () => { throw new Error('disk on fire'); };
+    expect(w.notifier.remindDue()).toBe(0);
+    expect(log.error).toHaveBeenCalledWith(expect.any(String), 'disk on fire');
+  });
+
+  test('a reminder for a member who has joined meanwhile is sent once, not twice', async () => {
+    const w = world();
+    const member = dueMember(w);
+    clock += REMIND_MS;
+    w.notifier.remindDue();
+    w.notifier.onMemberAdd(member);               // they rejoin while the reminder waits
+    expect(w.notifier.status().waiting).toBe(1);
+    expect(await w.notifier.tick()).toBe('sent');
+    expect(await w.notifier.tick()).toBeNull();
+  });
+});
+
+describe('the timers', () => {
+  beforeEach(() => jest.useFakeTimers());
+  afterEach(() => jest.useRealTimers());
+
+  test('one notice every few seconds however many joined, and reminders are looked for every half hour', async () => {
+    const w = world();
+    const members = [ALEX, BO, CY].map((id) => w.person(id));
+    members.forEach((m) => w.notifier.onMemberAdd(m));
+    const remind = jest.spyOn(w.memory, 'dueNotices');
+    const timers = w.notifier.start();
+    expect(remind).toHaveBeenCalledTimes(1);   // once at the start
+    const sent = () => members.filter((m) => m.send.mock.calls.length).length;
+    await jest.advanceTimersByTimeAsync(notice.SEND_GAP_MS - 1);
+    expect(sent()).toBe(0);
+    await jest.advanceTimersByTimeAsync(1);
+    expect(sent()).toBe(1);
+    await jest.advanceTimersByTimeAsync(notice.SEND_GAP_MS);
+    expect(sent()).toBe(2);
+    await jest.advanceTimersByTimeAsync(notice.REMIND_CHECK_MS);
+    expect(sent()).toBe(3);
+    expect(remind.mock.calls.length).toBeGreaterThanOrEqual(2);
+    timers.stop();
+    const calls = remind.mock.calls.length;
+    await jest.advanceTimersByTimeAsync(3 * notice.REMIND_CHECK_MS);
+    expect(remind).toHaveBeenCalledTimes(calls);   // stopped
+  });
+
+  test('the timers do not keep the process alive', () => {
+    const unref = jest.fn();
+    const set = jest.spyOn(global, 'setInterval').mockImplementation(() => ({ unref }));
+    const w = world();
+    w.notifier.start();
+    expect(set).toHaveBeenCalledTimes(2);
+    expect(unref).toHaveBeenCalledTimes(2);
+    set.mockRestore();
+  });
+
+  test('the pace and the look are what a bot that must not look like spam needs: seconds apart, and a modest look', () => {
+    expect(notice.SEND_GAP_MS).toBeGreaterThanOrEqual(3000);
+    expect(notice.REMIND_CHECK_MS).toBeGreaterThanOrEqual(10 * 60_000);
+    expect(notice.REMIND_CHECK_MS / notice.SEND_GAP_MS).toBeGreaterThanOrEqual(notice.REMIND_BATCH);   // between two looks there is time to send what the first one found
+  });
+
+  test('the numbers are design choices, so changing one is on purpose: a notice every 5 seconds, a look every 30 minutes taking 20, a queue of 200, a name of 50 characters', () => {
+    expect({
+      gap: notice.SEND_GAP_MS,
+      look: notice.REMIND_CHECK_MS,
+      batch: notice.REMIND_BATCH,
+      queue: notice.MAX_QUEUE,
+      name: notice.MAX_NAME_CHARS,
+    }).toEqual({ gap: 5000, look: 30 * 60_000, batch: 20, queue: 200, name: 50 });
+  });
+});
+
+describe('what is logged', () => {
+  test('never the name or id of the person, whatever goes wrong', async () => {
+    const w = world();
+    const boom = (id) => w.person(id, { send: jest.fn(async () => { throw apiError(500, 'Nope'); }) });
+    await joined(w, boom(ALEX));
+    w.memory.noticeFor = () => { throw new Error('store exploded'); };
+    w.notifier.onMemberAdd(boom(BO));
+    const everything = JSON.stringify([log.warn.mock.calls, log.error.mock.calls, log.log.mock.calls]);
+    for (const secret of [ALEX, BO]) expect(everything).not.toContain(secret);
+    expect(log.warn.mock.calls.length + log.error.mock.calls.length).toBeGreaterThan(0);   // so that this looked at something
+  });
+});
+
+describe('the shared defaults', () => {
+  const saved = { ...process.env };
+  afterEach(() => {
+    process.env = { ...saved };
+    memoryStore._resetShared();
+    require('../engagement')._resetShared();
+  });
+
+  test('a notifier made with no options uses the app-wide store, the MEMORY switch and the /quiet list', () => {
+    process.env.MEMORY = 'on';
+    process.env.MEMORY_DIR = 'off';
+    process.env.ENGAGEMENT_FILE = 'off';
+    memoryStore._resetShared();
+    require('../engagement')._resetShared();
+    memoryStore.getMemory().setOn(GUILD, true);
+    const guild = { id: GUILD, name: 'The Mill', members: { cache: new Map() } };
+    const notifier = createNotifier({ client: { guilds: { cache: new Map([[GUILD, guild]]) } }, log });
+    const member = { id: ALEX, user: { bot: false }, pending: false, guild, send: jest.fn(async () => ({})) };
+    notifier.onMemberAdd(member);
+    expect(notifier.status()).toEqual({ waiting: 1 });
+    require('../engagement').getStore().toggleOptOut(ALEX);
+    const other = { ...member, id: BO };
+    require('../engagement').getStore().toggleOptOut(BO);
+    notifier.onMemberAdd(other);
+    expect(notifier.status()).toEqual({ waiting: 1 });   // an opted-out member is not added
+  });
+
+  test('with MEMORY off, nobody is queued', () => {
+    process.env.MEMORY = '';
+    process.env.MEMORY_DIR = 'off';
+    process.env.ENGAGEMENT_FILE = 'off';
+    memoryStore._resetShared();
+    require('../engagement')._resetShared();
+    const guild = { id: GUILD, members: { cache: new Map() } };
+    const notifier = createNotifier({ client: { guilds: { cache: new Map([[GUILD, guild]]) } }, log });
+    notifier.onMemberAdd({ id: ALEX, user: { bot: false }, pending: false, guild });
+    expect(notifier.status()).toEqual({ waiting: 0 });
+  });
+});

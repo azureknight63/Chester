@@ -179,6 +179,20 @@ describe('/engage level', () => {
     expect((await invoke({ sub: 'level', options: { level: 'off' } }).run()).content).not.toMatch(/No channels are on the list/);
   });
 
+  test('tells the admin that members can opt out with /quiet, whenever something is switched on, and not when everything is off', async () => {
+    const optOut = /Any member can opt out of all of this, in every server, with `\/quiet`/;
+    expect((await invoke({ sub: 'status' }).run()).content).not.toMatch(optOut);              // nothing is on yet
+    const on = await invoke({ sub: 'level', options: { level: 'quiet' } }).run();
+    expect(on.content).toMatch(optOut);
+    expect((await invoke({ sub: 'status' }).run()).content).toMatch(optOut);
+    expect((await invoke({ group: 'channel', sub: 'add', channel: textChannel(C2) }).run()).content).toMatch(optOut);
+    const off = await invoke({ sub: 'level', options: { level: 'off' } }).run();
+    expect(off.content).not.toMatch(optOut);
+    store.setGreet(G, { on: true, channel: C3 });                                              // greetings alone count
+    expect((await invoke({ sub: 'status' }).run()).content).toMatch(optOut);
+    expect(require('../commands/quiet').data.name).toBe('quiet');                              // and the command it names exists
+  });
+
   test('says nothing about missing behaviours when this build has them all', async () => {
     expect(Object.values(engagement.AVAILABLE).every(Boolean)).toBe(true);
     const text = (await invoke({ sub: 'level', options: { level: 'lively' } }).run()).content;

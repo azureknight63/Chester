@@ -86,6 +86,30 @@ describe('gatewayIntents', () => {
     expect(gatewayIntents(Bits, { env: on, available: { react: true, greet: true } })).toEqual([1, 2, 4, 8]);
   });
 
+  describe('members: something else (the memory privacy notice) needs to see who joins', () => {
+    const everything = { react: true, chime: true, start: true, greet: true };
+    const nothing = { react: false, chime: false, start: false, greet: false };
+
+    test('asks for Server Members alone, with the engagement gate off', () => {
+      expect(gatewayIntents(Bits, { env: {}, available: everything, members: true })).toEqual([1, 2, 8]);
+    });
+
+    test('asks for it once when engagement wants it too, and for Message Content as well', () => {
+      const asked = gatewayIntents(Bits, { env: on, available: everything, members: true });
+      expect([...asked].sort()).toEqual([1, 2, 4, 8]);
+      expect(new Set(asked).size).toBe(asked.length);
+    });
+
+    test('asks for it with the gate on and nothing built that needs it', () => {
+      expect(gatewayIntents(Bits, { env: on, available: nothing, members: true })).toEqual([1, 2, 8]);
+    });
+
+    test('does not ask for it unless told to', () => {
+      expect(gatewayIntents(Bits, { env: {}, available: everything })).toEqual([1, 2]);
+      expect(gatewayIntents(Bits, { env: {}, available: everything, members: false })).toEqual([1, 2]);
+    });
+  });
+
   test('defaults to this build and the real environment', () => {
     expect(gatewayIntents(Bits, { env: on })).toEqual(
       gatewayIntents(Bits, { env: on, available: AVAILABLE }),
@@ -854,6 +878,25 @@ describe('neededIntents and the login explanation', () => {
   test('with ENGAGEMENT off the hint is not given: the engagement gate cannot be what asked for the intent', () => {
     const lines = explainLoginFailure(new Error('Used disallowed intents'), { env: {} });
     expect(lines).toEqual(['[FATAL] Discord login failed: Used disallowed intents']);
+  });
+
+  test('with MEMORY=on the hint says that memory asked for Server Members, even with ENGAGEMENT off', () => {
+    const lines = explainLoginFailure(new Error('Used disallowed intents'), { env: {}, memory: true });
+    expect(lines).toHaveLength(2);
+    expect(lines[1]).toMatch(/MEMORY=on/);
+    expect(lines[1]).toMatch(/Server Members/);
+    expect(lines[1]).toMatch(/Developer Portal/);
+    expect(lines[1]).not.toMatch(/ENGAGEMENT/);
+  });
+
+  test('with both on, both are named; with MEMORY off, nothing about it; and not for a failure that is not about intents', () => {
+    const both = explainLoginFailure(new Error('Used disallowed intents'), { env: on, memory: true });
+    expect(both).toHaveLength(3);
+    expect(both[1]).toMatch(/ENGAGEMENT=on/);
+    expect(both[2]).toMatch(/MEMORY=on/);
+    expect(explainLoginFailure(new Error('Used disallowed intents'), { env: on, memory: false })).toHaveLength(2);
+    expect(explainLoginFailure(new Error('Used disallowed intents'), { env: {} })).toHaveLength(1);
+    expect(explainLoginFailure(new Error('An invalid token was provided.'), { env: on, memory: true })).toHaveLength(1);
   });
 
   test('the hint follows the real environment when none is passed', () => {

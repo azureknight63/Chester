@@ -13,6 +13,7 @@ const analyticsReport = require('./analyticsReport');
 const engagement = require('./engagement');
 const engagementRunner = require('./engagementRunner');
 const memoryStore = require('./memoryStore');
+const memoryNotice = require('./memoryNotice');
 
 /**
  * Environment-based Bot Credential Selection
@@ -38,7 +39,8 @@ console.log(`[INFO] Memory: ${memoryStore.isEnabled() ? 'ENABLED (servers still 
 
 // Proactive engagement (reacting, joining in, greeting) is off unless ENGAGEMENT=on; only then,
 // and only for behaviours that exist in this build, are the extra privileged intents requested.
-const discordClient = new Client({ intents: engagement.gatewayIntents(GatewayIntentBits) });
+// MEMORY=on also needs the Server Members intent, to see who joins and send them the privacy notice.
+const discordClient = new Client({ intents: engagement.gatewayIntents(GatewayIntentBits, { members: memoryStore.isEnabled() }) });
 const cron = require('node-cron');
 const filePath = 'daily_list.json';
 
@@ -154,6 +156,16 @@ for (const file of commandFiles) {
 })();
 
 discordClient.on(Events.InteractionCreate, async interaction => {
+	// The button on the privacy notice (a direct message). It is handled first, and without the log line below,
+	// which would name the person. It works whatever MEMORY says, so nobody is locked out of stopping the reminders.
+	if (memoryNotice.isStopButton(interaction)) {
+		try {
+			await memoryNotice.handleStopButton(interaction);
+		} catch (error) {
+			console.error('[Memory] The "Don\'t remind me again" button failed:', error);
+		}
+		return;
+	}
 	// A command run in a DM has no named channel, and a channel the bot has not cached has none either.
 	const unnamed = interaction.inGuild?.() ? 'an uncached channel' : 'a direct message';
 	const where = interaction.channel?.name ? `#${interaction.channel.name}` : unnamed;
@@ -197,7 +209,7 @@ discordClient.on(Events.InteractionCreate, async interaction => {
 });
 
 discordClient.login(discordToken).catch((err) => {
-	engagement.explainLoginFailure(err).forEach((line) => console.error(line));
+	engagement.explainLoginFailure(err, { memory: memoryStore.isEnabled() }).forEach((line) => console.error(line));
 	process.exit(1);
 });
 
@@ -216,9 +228,17 @@ if (engagementRun) {
 	discordClient.on(Events.GuildMemberUpdate, (before, after) => engagementRun.onMemberUpdate(before, after));
 }
 
+// The privacy notice for new members exists only with MEMORY=on: otherwise no listener is even attached.
+const memoryNotifier = memoryStore.isEnabled() ? memoryNotice.createNotifier({ client: discordClient }) : null;
+if (memoryNotifier) {
+	discordClient.on(Events.GuildMemberAdd, (member) => memoryNotifier.onMemberAdd(member));
+	discordClient.on(Events.GuildMemberUpdate, (before, after) => memoryNotifier.onMemberUpdate(before, after));
+}
+
 discordClient.on('clientReady', () => {
 	console.log(`Logged in to Discord as ${discordClient.user.tag}!`);
 	engagementRun?.start();
+	memoryNotifier?.start();
 	memoryStore.startSweeping();   // removes expired memories from disk, whatever MEMORY says: it only ever deletes
 });
 

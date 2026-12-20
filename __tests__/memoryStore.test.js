@@ -1156,6 +1156,333 @@ describe('the text of an entry', () => {
   });
 });
 
+describe('the records of who was sent the privacy notice', () => {
+  const { REMIND_MS, REMIND_DAYS, MAX_NOTICES } = memoryStore;
+  const file = (guildId = G) => path.join(dir, `${guildId}.json`);
+  const onDisk = (guildId = G) => JSON.parse(fs.readFileSync(file(guildId), 'utf8'));
+  const idOf = (i) => `2${String(i).padStart(17, '0')}`;
+
+  test('the reminder interval is 90 days, and the cap is generous but bounded', () => {
+    expect(REMIND_DAYS).toBe(90);
+    expect(REMIND_MS).toBe(90 * DAY);
+    expect(MAX_NOTICES).toBeGreaterThanOrEqual(1000);
+    expect(MAX_NOTICES).toBeLessThanOrEqual(20000);
+  });
+
+  test('a member who was never told has no record; noting one stores the time and survives a restart', () => {
+    const mem = on();
+    expect(mem.noticeFor(G, ALEX)).toEqual({ ok: true, notice: null });
+    expect(mem.noteNotice(G, ALEX)).toEqual({ ok: true });
+    expect(mem.noticeFor(G, ALEX)).toEqual({ ok: true, notice: { at: clock, stop: false } });
+    expect(make().noticeFor(G, ALEX)).toEqual({ ok: true, notice: { at: clock, stop: false } });
+    expect(onDisk().notices).toEqual({ [ALEX]: { at: clock, stop: false } });
+  });
+
+  test('noting again moves the time on, and what noticeFor hands back cannot change the store', () => {
+    const mem = on();
+    mem.noteNotice(G, ALEX);
+    clock += 5 * DAY;
+    mem.noteNotice(G, ALEX);
+    const { notice } = mem.noticeFor(G, ALEX);
+    expect(notice.at).toBe(clock);
+    notice.at = 0;
+    notice.stop = true;
+    expect(mem.noticeFor(G, ALEX).notice).toEqual({ at: clock, stop: false });
+  });
+
+  test('records are kept for each server apart', () => {
+    const mem = on();
+    mem.setOn(G2, true);
+    mem.noteNotice(G, ALEX);
+    expect(mem.noticeFor(G2, ALEX)).toEqual({ ok: true, notice: null });
+    expect(mem.noticeFor(G, BO)).toEqual({ ok: true, notice: null });
+  });
+
+  test.each([
+    ['a server that is not an id', ['x', ALEX]],
+    ['a member that is not an id', [G, 'x']],
+    ['a server given as nothing', [undefined, ALEX]],
+    ['a member given as nothing', [G, undefined]],
+  ])('noting a record for %s is refused', (_name, [guildId, userId]) => {
+    const mem = on();
+    expect(mem.noteNotice(guildId, userId)).toEqual({ ok: false, reason: 'invalid' });
+    expect(fs.readdirSync(dir)).toEqual([`${G}.json`]);   // and no file was made for it
+  });
+
+  test('a server whose file cannot be read answers "unavailable", never "told" or "not told"', () => {
+    fs.writeFileSync(file(), '{ not json');
+    const mem = make();
+    expect(mem.noticeFor(G, ALEX)).toEqual({ ok: false, reason: 'unavailable' });
+    expect(mem.noteNotice(G, ALEX)).toEqual({ ok: false, reason: 'unavailable' });
+    expect(mem.removeNotice(G, ALEX)).toEqual({ ok: false, reason: 'unavailable' });
+    expect(fs.readFileSync(file(), 'utf8')).toBe('{ not json');
+  });
+
+  test('a record that cannot be saved is not kept in memory either', () => {
+    const mem = on();
+    mem.noteNotice(G, ALEX);
+    fs.rmSync(file());
+    fs.mkdirSync(file());                                   // the server's file is now something that cannot be replaced
+    expect(mem.noteNotice(G, BO)).toEqual({ ok: false, reason: 'unavailable' });
+    expect(mem.noticeFor(G, BO)).toEqual({ ok: true, notice: null });
+  });
+
+  describe('who is due a reminder', () => {
+    test('nobody before 90 days; then those told that long ago, the longest ago first', () => {
+      const mem = on();
+      mem.noteNotice(G, BO);
+      clock += 10 * DAY;
+      mem.noteNotice(G, ALEX);
+      clock += REMIND_MS - 10 * DAY - 1;                    // BO: one millisecond short of 90 days
+      expect(mem.dueNotices()).toEqual([]);
+      clock += 1;
+      expect(mem.dueNotices().map((d) => d.userId)).toEqual([BO]);
+      clock += 10 * DAY;
+      expect(mem.dueNotices()).toEqual([
+        { guildId: G, userId: BO, at: clock - REMIND_MS - 10 * DAY },
+        { guildId: G, userId: ALEX, at: clock - REMIND_MS },
+      ]);
+    });
+
+    test('at most `limit` of them, 50 unless asked for another number, and none for a limit that is not a number of at least one', () => {
+      const mem = make({ dir: null });
+      mem.setOn(G, true);
+      for (let i = 0; i < 60; i++) { mem.noteNotice(G, idOf(i)); clock += 1000; }
+      clock += REMIND_MS;
+      expect(mem.dueNotices()).toHaveLength(50);
+      expect(mem.dueNotices({ limit: 3 }).map((d) => d.userId)).toEqual([idOf(0), idOf(1), idOf(2)]);
+      for (const limit of [0, -1, NaN, 'x', null]) expect([limit, mem.dueNotices({ limit })]).toEqual([limit, []]);
+    });
+
+    test('only in servers where memory is on, and only while the operator switch is on', () => {
+      const mem = on();
+      mem.setOn(G2, true);
+      mem.noteNotice(G, ALEX);
+      mem.noteNotice(G2, ALEX);
+      clock += REMIND_MS;
+      expect(mem.dueNotices().map((d) => d.guildId).sort()).toEqual([G, G2]);
+      mem.setOn(G2, false);
+      expect(mem.dueNotices().map((d) => d.guildId)).toEqual([G]);
+      gateOn = false;
+      expect(mem.dueNotices()).toEqual([]);
+    });
+
+    test('not those who asked to stop, and a server that cannot be read is skipped without stopping the others', () => {
+      const mem = on();
+      mem.setOn(G2, true);
+      mem.noteNotice(G, ALEX);
+      mem.noteNotice(G, BO);
+      mem.noteNotice(G2, CY);
+      mem.stopReminders(ALEX);
+      clock += REMIND_MS;
+      expect(mem.dueNotices().map((d) => d.userId).sort()).toEqual([BO, CY]);
+      const fresh = make();                                 // a restart, and then one file turns out to be damaged
+      fs.writeFileSync(file(G2), '{ not json');
+      expect(fresh.dueNotices().map((d) => d.userId)).toEqual([BO]);
+    });
+  });
+
+  describe('asking not to be reminded', () => {
+    test('marks the person\'s records in every server, nobody else\'s, and says how many', () => {
+      const mem = on();
+      mem.setOn(G2, true);
+      for (const [guildId, who] of [[G, ALEX], [G, BO], [G2, ALEX]]) mem.noteNotice(guildId, who);
+      expect(mem.stopReminders(ALEX)).toEqual({ changed: 2, failed: 0, listFailed: false });
+      expect(mem.noticeFor(G, ALEX).notice.stop).toBe(true);
+      expect(mem.noticeFor(G2, ALEX).notice.stop).toBe(true);
+      expect(mem.noticeFor(G, BO).notice.stop).toBe(false);
+      expect(onDisk(G2).notices[ALEX].stop).toBe(true);
+    });
+
+    test('asking again changes nothing and writes nothing', () => {
+      const mem = on();
+      mem.noteNotice(G, ALEX);
+      mem.stopReminders(ALEX);
+      const before = fs.statSync(file()).mtimeMs;
+      clock += 1000;
+      expect(mem.stopReminders(ALEX)).toEqual({ changed: 0, failed: 0, listFailed: false });
+      expect(fs.statSync(file()).mtimeMs).toBe(before);
+    });
+
+    test('a person with no records changes nothing', () => {
+      const mem = on();
+      mem.noteNotice(G, BO);
+      expect(mem.stopReminders(ALEX)).toEqual({ changed: 0, failed: 0, listFailed: false });
+      expect(mem.noticeFor(G, BO).notice.stop).toBe(false);
+    });
+
+    test('a server that notes them later copies it, so a new server does not start reminding them', () => {
+      const mem = on();
+      mem.setOn(G2, true);
+      mem.noteNotice(G, ALEX);
+      mem.stopReminders(ALEX);
+      mem.noteNotice(G2, ALEX);
+      expect(mem.noticeFor(G2, ALEX).notice.stop).toBe(true);
+      clock += REMIND_MS;
+      expect(mem.dueNotices()).toEqual([]);
+      mem.noteNotice(G, ALEX);                              // told again in the first server (a rejoin): still stopped
+      expect(mem.noticeFor(G, ALEX).notice.stop).toBe(true);
+    });
+
+    test('it is found in a server only a restart has not yet loaded', () => {
+      const mem = on();
+      mem.setOn(G2, true);
+      mem.noteNotice(G, ALEX);
+      mem.stopReminders(ALEX);
+      const fresh = make();
+      fresh.noteNotice(G2, ALEX);
+      expect(fresh.noticeFor(G2, ALEX).notice.stop).toBe(true);
+    });
+
+    test('works whatever the switches say: nobody is locked out of stopping', () => {
+      const mem = on();
+      mem.noteNotice(G, ALEX);
+      gateOn = false;
+      mem.setOn(G, false);
+      expect(mem.stopReminders(ALEX)).toEqual({ changed: 1, failed: 0, listFailed: false });
+    });
+
+    test('says how many servers could not be changed, and that the folder could not be listed', () => {
+      const mem = on();
+      mem.noteNotice(G, ALEX);
+      fs.rmSync(file());
+      fs.mkdirSync(file());
+      expect(mem.stopReminders(ALEX)).toMatchObject({ changed: 0, failed: 1 });
+      const hidden = make();
+      jest.spyOn(fs, 'readdirSync').mockImplementation(() => { throw Object.assign(new Error('denied'), { code: 'EACCES' }); });
+      expect(hidden.stopReminders(ALEX)).toMatchObject({ listFailed: true });
+      jest.restoreAllMocks();
+    });
+  });
+
+  describe('forgetting', () => {
+    test('/forgetme deletes a person\'s records in every server and nobody else\'s, and does not count them as entries', () => {
+      const mem = on();
+      mem.setOn(G2, true);
+      for (const [guildId, who] of [[G, ALEX], [G, BO], [G2, ALEX]]) mem.noteNotice(guildId, who);
+      mem.add(G, fact('Likes tea.'));
+      expect(mem.forgetMember(ALEX)).toEqual({ removed: 1, failed: 0, listFailed: false });
+      expect(mem.noticeFor(G, ALEX).notice).toBeNull();
+      expect(mem.noticeFor(G2, ALEX).notice).toBeNull();
+      expect(mem.noticeFor(G, BO).notice).not.toBeNull();
+      expect(Object.keys(onDisk().notices)).toEqual([BO]);
+      expect(Object.keys(onDisk(G2).notices)).toEqual([]);
+    });
+
+    test('a server\'s records go with the server', () => {
+      const mem = on();
+      mem.noteNotice(G, ALEX);
+      expect(mem.drop(G)).toBe(true);
+      expect(fs.existsSync(file())).toBe(false);
+      expect(mem.noticeFor(G, ALEX)).toEqual({ ok: true, notice: null });
+    });
+
+    test('/memory clear leaves them: they are not memories', () => {
+      const mem = on();
+      mem.add(G, fact('Likes tea.'));
+      mem.noteNotice(G, ALEX);
+      mem.clear(G);
+      expect(mem.noticeFor(G, ALEX).notice).not.toBeNull();
+    });
+
+    test('removeNotice forgets one record and says whether there was one', () => {
+      const mem = on();
+      mem.noteNotice(G, ALEX);
+      expect(mem.removeNotice(G, ALEX)).toEqual({ ok: true, removed: true });
+      expect(mem.removeNotice(G, ALEX)).toEqual({ ok: true, removed: false });
+      expect(mem.noticeFor(G, ALEX).notice).toBeNull();
+    });
+  });
+
+  test('a server keeps at most as many records as it is allowed: the oldest go first, and the others are not touched', () => {
+    const mem = make({ dir: null, maxNotices: 5 });
+    mem.setOn(G, true);
+    for (let i = 0; i < 8; i++) { mem.noteNotice(G, idOf(i)); clock += 1; }
+    for (const gone of [0, 1, 2]) expect([gone, mem.noticeFor(G, idOf(gone)).notice]).toEqual([gone, null]);
+    for (const kept of [3, 4, 5, 6, 7]) expect([kept, mem.noticeFor(G, idOf(kept)).notice]).not.toEqual([kept, null]);
+    clock += REMIND_MS;
+    expect(mem.dueNotices({ limit: 100 })).toHaveLength(5);
+  });
+
+  test('another server has its own allowance', () => {
+    const mem = make({ dir: null, maxNotices: 2 });
+    mem.setOn(G, true);
+    mem.setOn(G2, true);
+    for (let i = 0; i < 3; i++) { mem.noteNotice(G, idOf(i)); mem.noteNotice(G2, idOf(i)); clock += 1; }
+    expect(mem.dueNotices({ limit: 100 })).toEqual([]);                           // not yet due
+    clock += REMIND_MS;
+    const due = mem.dueNotices({ limit: 100 });
+    expect(due.filter((d) => d.guildId === G)).toHaveLength(2);
+    expect(due.filter((d) => d.guildId === G2)).toHaveLength(2);
+  });
+
+  test('the allowance is 5000 records a server (a design number: changing it is on purpose)', () => {
+    expect(MAX_NOTICES).toBe(5000);
+  });
+
+  test('by default a server keeps MAX_NOTICES of them (a file that already holds that many is cut back by the next record, not before)', () => {
+    const records = Object.fromEntries(Array.from({ length: MAX_NOTICES }, (_, i) => [idOf(i), { at: 1 + i, stop: false }]));
+    fs.writeFileSync(file(), JSON.stringify({ version: 1, on: true, entries: [], notices: records }));
+    const mem = make();
+    expect(mem.noticeFor(G, idOf(0)).notice).not.toBeNull();                       // reading does not cut
+    expect(Object.keys(onDisk().notices)).toHaveLength(MAX_NOTICES);
+    mem.noteNotice(G, idOf(MAX_NOTICES));
+    const kept = Object.keys(onDisk().notices);
+    expect(kept).toHaveLength(MAX_NOTICES);
+    expect(kept).not.toContain(idOf(0));                                           // the oldest went
+    expect(kept).toContain(idOf(1));
+    expect(kept).toContain(idOf(MAX_NOTICES));
+  });
+
+  describe('records read back from a file are not trusted', () => {
+    const write = (notices, extra = {}) => fs.writeFileSync(file(), JSON.stringify({ version: 1, on: true, entries: [], notices, ...extra }));
+
+    test('a file without any (one written before this existed) reads as no records', () => {
+      fs.writeFileSync(file(), JSON.stringify({ version: 1, on: true, entries: [] }));
+      const mem = make();
+      expect(mem.noticeFor(G, ALEX)).toEqual({ ok: true, notice: null });
+      expect(mem.isOn(G)).toBe(true);
+    });
+
+    test.each([
+      ['a person who is not an id', { someone: { at: 1, stop: false } }],
+      ['a time that is not a number', { [ALEX]: { at: 'soon', stop: false } }],
+      ['a time that is negative', { [ALEX]: { at: -1, stop: false } }],
+      ['a time more than a day ahead', { [ALEX]: { at: Date.UTC(2026, 11, 20, 12, 0, 0) + DAY + 1, stop: false } }],
+      ['a stop mark that is not true or false', { [ALEX]: { at: 1, stop: 'yes' } }],
+      ['a record that is not an object', { [ALEX]: 5 }],
+      ['a record that is an array', { [ALEX]: [1, 2] }],
+      ['a record that is nothing', { [ALEX]: null }],
+    ])('a record with %s is left out, and erased at the next change', (_name, bad) => {
+      write({ [BO]: { at: 5, stop: false }, ...bad });
+      const mem = make();
+      expect(mem.noticeFor(G, BO).notice).toEqual({ at: 5, stop: false });
+      expect(mem.noticeFor(G, ALEX).notice).toBeNull();
+      mem.sweep();
+      expect(Object.keys(onDisk().notices)).toEqual([BO]);
+    });
+
+    test('a record without a stop mark is one that has not stopped, and a time up to a day ahead is believed', () => {
+      write({ [ALEX]: { at: clock + DAY } });
+      expect(make().noticeFor(G, ALEX).notice).toEqual({ at: clock + DAY, stop: false });
+    });
+
+    test('only the properties of a record are kept', () => {
+      write({ [ALEX]: { at: 7, stop: true, extra: 'x' } });
+      expect(make().noticeFor(G, ALEX).notice).toEqual({ at: 7, stop: true });
+    });
+
+    test.each([['a list', []], ['text', 'x'], ['a number', 5], ['nothing', null]])('records that are %s mean a file this version does not understand: it is left alone', (_name, notices) => {
+      write(notices);
+      const text = fs.readFileSync(file(), 'utf8');
+      const mem = make();
+      expect(mem.noticeFor(G, ALEX)).toEqual({ ok: false, reason: 'unavailable' });
+      expect(mem.noteNotice(G, ALEX)).toEqual({ ok: false, reason: 'unavailable' });
+      expect(fs.readFileSync(file(), 'utf8')).toBe(text);
+    });
+  });
+});
+
 describe('the shared store', () => {
   const saved = { ...process.env };
   afterEach(() => {
