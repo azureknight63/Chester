@@ -9,6 +9,8 @@ module.exports = {
     'tools/check-providers.js',
     'engagement.js',
     'engagementPolicy.js',
+    'engagementJudge.js',
+    'engagementRunner.js',
     'commands/engage.js',
     'commands/quiet.js',
     'tools/check-engagement.js',

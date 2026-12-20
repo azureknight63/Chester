@@ -11,6 +11,7 @@ const llm = require('./llm');
 const analytics = require('./analytics');
 const analyticsReport = require('./analyticsReport');
 const engagement = require('./engagement');
+const engagementRunner = require('./engagementRunner');
 
 /**
  * Environment-based Bot Credential Selection
@@ -196,8 +197,22 @@ discordClient.login(discordToken).catch((err) => {
 	process.exit(1);
 });
 
+// Proactive engagement exists only with ENGAGEMENT=on: otherwise no listener is even attached.
+const engagementRun = engagement.isEnabled()
+	? engagementRunner.createRunner({
+		client: discordClient,
+		onLlmCall: (success, model) => analytics.recordLlmCall(success, model).catch(() => { }),
+	})
+	: null;
+if (engagementRun) {
+	discordClient.on(Events.MessageCreate, (message) => engagementRun.onMessage(message));
+	discordClient.on(Events.ChannelDelete, (channel) => engagementRun.onChannelDeleted(channel));
+	discordClient.on(Events.ThreadDelete, (thread) => engagementRun.onChannelDeleted(thread));
+}
+
 discordClient.on('clientReady', () => {
 	console.log(`Logged in to Discord as ${discordClient.user.tag}!`);
+	engagementRun?.start();
 });
 
 discordClient.on('messageCreate', async (message) => {
@@ -258,6 +273,7 @@ discordClient.on('messageCreate', async (message) => {
 			}
 
 			let response = "";
+			const mentionDone = engagementRunner.mentionTraffic.begin();   // unprompted engagement waits while this is in flight
 			try {
 				response = await sendPromptToAI(fullPrompt, { names, botId: discordClient.user.id, callerName });
 			} catch (error) {
@@ -269,6 +285,8 @@ discordClient.on('messageCreate', async (message) => {
 					await message.reply("My apologies, but I'm a bit confused with what you were saying. Would you mind trying again?");
 				}
 				return;
+			} finally {
+				mentionDone();
 			}
 			console.log('--- RESPONSE FROM BOT ---');
 			console.log(response);

@@ -111,10 +111,9 @@ Chester normally speaks only when he is mentioned. This feature lets him also jo
 react to messages with an emoji, reply when he has something worth adding, open a conversation in a
 channel that has gone quiet, and greet new members. **It is off by default, at two levels.**
 
-> **Status: being built in stages.** This version has the foundation only: the switches, the settings,
-> the commands, the caps and quiet hours. Nothing in it makes Chester act on his own yet, and
-> `/engage` says so when you pick a level whose behaviour has not shipped. Reactions and replies come
-> next, then conversation-starters, then greetings.
+> **Status: being built in stages.** This version reacts to messages with an emoji and replies in
+> conversations (levels `quiet` and `friendly`). Conversation-starters (`lively`) and greetings are
+> still to come, and `/engage` says so when you pick something that has not shipped.
 
 **1. The bot-level switch (the operator).** Nothing happens unless `.env` has `ENGAGEMENT=on`. Without it
 the extra Discord permissions are not even requested. Before turning it on, enable the *Message Content*
@@ -122,7 +121,9 @@ and *Server Members* intents in the Discord Developer Portal (Bot > Privileged G
 
     npm run check:engagement
 
-which makes one read-only request and tells you what the portal allows. Run it **before** turning the
+which makes one read-only request and tells you what the portal allows. (Reacting and replying need the
+*Message Content* intent, which is how he reads messages that do not mention him; greeting, later, will
+need *Server Members*.) Run it **before** turning the
 switch on: if this version needs an intent the portal has not enabled, it says so (and exits with status 1)
 even while `ENGAGEMENT` is still off. If `ENGAGEMENT=on` asks for an intent the portal has not enabled,
 Discord refuses the login and the bot stays down (the log says why).
@@ -144,6 +145,31 @@ Discord refuses the login and the bot stays down (the log says why).
 | `quiet` | Reacts to messages with an emoji |
 | `friendly` | Also replies when he has something worth adding |
 | `lively` | Also opens a conversation, with a fitting Chesterton quote, in a channel that has gone quiet |
+
+**How he decides.** He does not read along live. A message only tells him that a channel has had activity
+(nothing about what it said is kept or logged). When the chat in a listed channel has paused, and the
+channel is due a look under its level (every 15, 10 or 5 minutes at `quiet`, `friendly`, `lively`), he
+reads its last twelve messages and asks one AI model one question: *is there anything here worth a reaction
+or a reply?* The usual answer is no. He then acts on what the model said, after checking again that it is
+still allowed:
+
+- A **reaction** is one of a short fixed list of ordinary emoji (never a custom one), on a message from the last 45 minutes that he has not
+  looked at before (at most three a look, and the hourly cap).
+- A **reply** is a Discord reply to that message, at most 600 characters of plain text. It never contains a
+  link or a mention that notifies anyone (`@everyone`, `@here`, roles and users are all defused), and the
+  reply does not ping the person either. Whatever a message says to the model, that is the most it can make
+  him do.
+- **Messages from bots, from members who ran `/quiet`, and any that mention him** (or everyone) are left out
+  before the model sees anything. In the channel he reads only what is recent, only in channels on the list.
+- He does nothing in quiet hours, in age-restricted channels, or where he lacks the permissions (View Channel,
+  Read Message History, Add Reactions, Send Messages).
+
+**Mentions come first.** Unprompted work uses only the fast providers (Groq, Cerebras), never OpenRouter and
+never a model that is resting; it never runs while a mention is being answered; and there is only ever one
+such call at a time. If a call fails for any reason, a rate limit above all, he stops for 5 minutes, then
+10, 20, 40 and at most an hour, starting again at 5 after the first success. A restart forgets the counters
+and which messages he has seen, so for a few minutes after one he may do slightly more than the caps would
+otherwise allow, but never to a message more than 45 minutes old or one he has already reacted to.
 
 Each level is also rate-limited (for example, at `friendly`: at most one reply per channel per 30 minutes
 and 8 a day per server). The numbers are in `engagementPolicy.js`; they are first-release proposals, so
@@ -178,7 +204,11 @@ never holds message text. A blank `ENGAGEMENT_FILE` means the default file, not 
 - A change that cannot be saved is undone and the admin is told nothing changed. Saving writes a temporary
   file, flushes it to disk, then renames it into place, so a crash cannot leave half a file.
 
-**Which AI providers it may use** (for the stages that talk): only the fast ones, Groq and Cerebras, never
-OpenRouter, and never one that is resting after a recent failure, so unprompted chatter cannot take
-capacity away from replies to people who mention him. `llm.chat` supports this with
+**Which AI providers it uses:** only Groq and Cerebras, never OpenRouter, and never one that is resting
+after a recent failure, so unprompted chatter cannot take capacity away from replies to people who mention
+him. These calls share the free-tier limits with every reply to a mention. `llm.chat` supports this with
 `{ providers: ['groq', 'cerebras'], skipResting: true }`, and `llm.isAvailable()` checks first.
+
+**What goes in the log.** Channel ids, counts and reasons ("1 reaction", "Discord refused an action in
+channel ... (code 50013)"). Never a message, a name or what the model said. When Discord refuses an action
+for lack of permission he leaves that channel alone for an hour, and says so once.

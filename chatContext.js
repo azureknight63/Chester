@@ -24,9 +24,13 @@ const USER_MENTION = /<@!?(\d+)>/g;
 // Discord snowflakes are 17-20 digits.
 const SNOWFLAKE_IN_REPLY = /<@!?(\d{17,20})>|@(\d{17,20})\b/g;
 
-/** Per-prompt lookup of id -> display name, with a budget for member fetches. */
-function newNameBook() {
-  return { names: new Map(), fetches: 0 };
+/**
+ * Per-prompt lookup of id -> display name, with a budget for member fetches. Background work
+ * passes `canFetch: false` to start with the budget spent: it uses the names already cached
+ * and never makes a REST call for one.
+ */
+function newNameBook({ canFetch = true } = {}) {
+  return { names: new Map(), fetches: canFetch ? 0 : MAX_MEMBER_FETCHES };
 }
 
 /**
@@ -128,4 +132,4 @@ function humanizeIds(text, { names, botId, callerName } = {}) {
   });
 }
 
-module.exports = { buildChatPrompt, humanizeIds, readableText, displayNameOf, MAX_MEMBER_FETCHES };
+module.exports = { buildChatPrompt, humanizeIds, readableText, displayNameOf, newNameBook, MAX_MEMBER_FETCHES };

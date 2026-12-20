@@ -96,6 +96,17 @@ describe('gatewayIntents', () => {
     expect(Object.isFrozen(AVAILABLE)).toBe(true);
     expect(Object.keys(AVAILABLE).sort()).toEqual(['chime', 'greet', 'react', 'start']);
   });
+
+  // What this stage ships. Each later stage changes this on purpose, together with the code that makes it true.
+  test('this build reacts and replies, and does not yet start conversations or greet', () => {
+    expect(AVAILABLE).toEqual({ react: true, chime: true, start: false, greet: false });
+  });
+
+  test('so, with the gate on, it asks for Message Content and not for Server Members; with the gate off, for neither', () => {
+    expect(neededIntents(AVAILABLE)).toEqual({ messageContent: true, guildMembers: false });
+    expect(gatewayIntents(Bits, { env: on, available: AVAILABLE })).toEqual([1, 2, 4]);
+    expect(gatewayIntents(Bits, { env: {}, available: AVAILABLE })).toEqual([1, 2]);
+  });
 });
 
 describe('isValidTimeZone', () => {

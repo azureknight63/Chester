@@ -1,6 +1,6 @@
 'use strict';
 
-const { buildChatPrompt, humanizeIds, readableText, MAX_MEMBER_FETCHES } = require('../chatContext');
+const { buildChatPrompt, humanizeIds, readableText, displayNameOf, newNameBook, MAX_MEMBER_FETCHES } = require('../chatContext');
 
 const BOT_ID = '1085593590882893886';
 const ALEX_ID = '200000000000000001';
@@ -249,5 +249,31 @@ describe('humanizeIds - safety net for the reply', () => {
   test('is a no-op without context or for non-strings', () => {
     expect(humanizeIds(`@${ALEX_ID}`)).toBe(`@${ALEX_ID}`);
     expect(humanizeIds(undefined, ctx)).toBeUndefined();
+  });
+});
+
+describe('a name book that may not fetch (background work)', () => {
+  test('starts with its fetch budget spent, so a name nobody has cached is never looked up', async () => {
+    const guild = makeGuild({ fetchable: { [BEA_ID]: 'Beatrice the Fetchable' } });
+    const book = newNameBook({ canFetch: false });
+    expect(book.fetches).toBe(MAX_MEMBER_FETCHES);
+    expect(await displayNameOf(guild, bea, null, book)).toBe('Bea');          // her account name, from the user object
+    const text = await readableText(msg(guild, alex, `hello <@${BEA_ID}>`, { mentions: [bea] }), BOT_ID, book);
+    expect(text).toBe('hello @Bea');
+    expect(guild.members.fetch).not.toHaveBeenCalled();
+  });
+
+  test('still uses a member that is already cached', async () => {
+    const guild = makeGuild({ cached: { [BEA_ID]: 'Beatrice (cached)' } });
+    expect(await displayNameOf(guild, bea, null, newNameBook({ canFetch: false }))).toBe('Beatrice (cached)');
+    expect(guild.members.fetch).not.toHaveBeenCalled();
+  });
+
+  test('the default book is unchanged: it fetches', async () => {
+    const guild = makeGuild({ fetchable: { [BEA_ID]: 'Beatrice the Fetchable' } });
+    const book = newNameBook();
+    expect(book.fetches).toBe(0);
+    expect(await displayNameOf(guild, bea, null, book)).toBe('Beatrice the Fetchable');
+    expect(guild.members.fetch).toHaveBeenCalledTimes(1);
   });
 });

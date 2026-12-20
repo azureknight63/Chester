@@ -38,7 +38,7 @@ const RETRY_AFTER_TROUBLE_MS = 5000;   // how long an unreadable file is left al
  * it ships; /engage uses it to be honest about what a setting does, and gatewayIntents()
  * uses it so a privileged intent is never requested before something needs it.
  */
-const AVAILABLE = Object.freeze({ react: false, chime: false, start: false, greet: false });
+const AVAILABLE = Object.freeze({ react: true, chime: true, start: false, greet: false });
 
 /**
  * `err.code` on the errors the store throws on purpose, so callers can tell them from bugs:
