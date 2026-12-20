@@ -2,8 +2,9 @@
  * engagementRunner.js
  *
  * Chester joining in on his own: reacting to messages with an emoji, replying when he has
- * something to add, and opening a conversation in a channel that has gone quiet. The rules (what
- * a level allows, which channels, quiet hours, the caps) are in
+ * something to add, and opening a conversation in a channel that has gone quiet; and, through the
+ * greeter (engagementGreeter.js, which this file runs and gives its access to the model),
+ * welcoming new members. The rules (what a level allows, which channels, quiet hours, the caps) are in
  * engagementPolicy.js; what he asks the model, and how its answer is read, is in
  * engagementJudge.js. This is the part that touches Discord and keeps time.
  *
@@ -43,6 +44,10 @@
  *     channel counts as active when anything was said in it or in one of its threads, he never
  *     speaks twice in a row (a channel whose last message is his own is left alone), the channels
  *     of a server take turns, and a server gets only a few such looks a day.
+ *   - Welcoming new members is separate (see engagementGreeter.js): it does not depend on the
+ *     level or on quiet hours, runs before everything above in each turn of the timer, and never
+ *     waits for the model: when the model may not be asked (a mention is being handled, a pause
+ *     after a failure, no fast model ready) a fixed welcome is used.
  *
  * A restart forgets which messages he has already looked at, and the caps (see engagementPolicy.js).
  * He will not react twice to the same message, nor reply twice to one he has already replied to
@@ -57,6 +62,7 @@ const { PermissionFlagsBits: Permission, ChannelType, MessageFlags } = require('
 const engagement = require('./engagement');
 const policy = require('./engagementPolicy');
 const judge = require('./engagementJudge');
+const { createGreeter } = require('./engagementGreeter');
 const chatContext = require('./chatContext');
 
 /** Optional work uses only these, so it can never take OpenRouter's daily quota from people who mention him. */
@@ -682,22 +688,47 @@ function createRunner({
     return 'started';
   }
 
-  // -- 5. the timer -----------------------------------------------------------
+  // -- 5. welcoming new members -------------------------------------------------
 
   /**
-   * One turn of the timer: look at the channel that has waited longest, if any is ready and nothing
-   * stands in the way; if none, at a silent channel that may get a starter. Never overlaps with
-   * itself. Resolves to a short word for what happened (the timer ignores it; the tests read it).
+   * What the greeter asks the model through: the words for a welcome, as the model's text. Null
+   * (so a fixed welcome is used) whenever unprompted work must not call the model: a mention is
+   * being handled, a pause after a failure is running, or no Groq or Cerebras model is ready.
+   */
+  async function askForWelcome(messages) {
+    if (traffic.active() > 0 || backoff.pausedAt(now()) || !llm.isAvailable({ providers: PROACTIVE_PROVIDERS })) return null;
+    try {
+      const result = await llm.chat(messages, { ...LLM_OPTIONS });
+      modelAnswered(result);
+      return result.text;
+    } catch (err) {
+      modelFailed(err);
+      return null;
+    }
+  }
+
+  const greeter = createGreeter({ client, store, ask: askForWelcome, enabled, now, log, random });
+
+  // -- 6. the timer -----------------------------------------------------------
+
+  /**
+   * One turn of the timer: welcome newcomers whose time is up; else look at the channel that has
+   * waited longest, if any is ready and nothing stands in the way; if none, at a silent channel
+   * that may get a starter. Never overlaps with itself. Resolves to a short word for what happened
+   * (the timer ignores it; the tests read it).
    *
-   * @returns {Promise<'disabled'|'busy'|'mention'|'paused'|'no-model'|'nothing-due'|'read-failed'|'nothing-new'|'unanswered'|'nothing-to-go-on'|'no-quotes'|'model-failed'|'unreadable'|'acted'|'started'|'said-nothing'>}
+   * @returns {Promise<'disabled'|'busy'|'greeted'|'not-greeted'|'mention'|'paused'|'no-model'|'nothing-due'|'read-failed'|'nothing-new'|'unanswered'|'nothing-to-go-on'|'no-quotes'|'model-failed'|'unreadable'|'acted'|'started'|'said-nothing'>}
    */
   async function tick() {
     if (!enabled()) return 'disabled';
     if (busy) return 'busy';
     busy = true;
     try {
-      if (traffic.active() > 0) return 'mention';
       const t = now();
+      // A welcome does not wait for anything below: newcomers are welcomed even while a mention is being handled or the model is resting.
+      const welcomed = await greeter.tick(t);
+      if (welcomed !== 'nothing-due') return welcomed;
+      if (traffic.active() > 0) return 'mention';
       if (backoff.pausedAt(t)) return 'paused';
       forgetStale(t);
       if (!llm.isAvailable({ providers: PROACTIVE_PROVIDERS })) {
@@ -729,15 +760,18 @@ function createRunner({
   return {
     onMessage,
     onChannelDeleted,
+    onMemberAdd: greeter.onMemberAdd,
+    onMemberUpdate: greeter.onMemberUpdate,
     tick,
     start,
     stop,
-    /** For the tests: how many channels are being watched, how many have unseen activity, whether unprompted work is paused, and how many channels are being given time before another conversation-starter. */
+    /** For the tests: how many channels are being watched, how many have unseen activity, whether unprompted work is paused, how many channels are being given time before another conversation-starter, and how many servers have newcomers waiting. */
     status: () => ({
       watching: channels.size,
       waiting: [...channels.values()].filter((e) => e.dirty).length,
       paused: backoff.pausedAt(now()),
       starterPauses: starterNextAt.size,
+      newcomerServers: greeter.status().waiting,
     }),
   };
 }

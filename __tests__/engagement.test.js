@@ -98,13 +98,13 @@ describe('gatewayIntents', () => {
   });
 
   // What this stage ships. Each later stage changes this on purpose, together with the code that makes it true.
-  test('this build reacts, replies and starts conversations, and does not yet greet', () => {
-    expect(AVAILABLE).toEqual({ react: true, chime: true, start: true, greet: false });
+  test('this build has every behaviour', () => {
+    expect(AVAILABLE).toEqual({ react: true, chime: true, start: true, greet: true });
   });
 
-  test('so, with the gate on, it asks for Message Content and not for Server Members; with the gate off, for neither', () => {
-    expect(neededIntents(AVAILABLE)).toEqual({ messageContent: true, guildMembers: false });
-    expect(gatewayIntents(Bits, { env: on, available: AVAILABLE })).toEqual([1, 2, 4]);
+  test('so, with the gate on, it asks for Message Content and for Server Members; with the gate off, for neither', () => {
+    expect(neededIntents(AVAILABLE)).toEqual({ messageContent: true, guildMembers: true });
+    expect(gatewayIntents(Bits, { env: on, available: AVAILABLE })).toEqual([1, 2, 4, 8]);
     expect(gatewayIntents(Bits, { env: {}, available: AVAILABLE })).toEqual([1, 2]);
   });
 });

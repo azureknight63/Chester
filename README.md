@@ -111,19 +111,20 @@ Chester normally speaks only when he is mentioned. This feature lets him also jo
 react to messages with an emoji, reply when he has something worth adding, open a conversation in a
 channel that has gone quiet, and greet new members. **It is off by default, at two levels.**
 
-> **Status: being built in stages.** This version reacts to messages with an emoji, replies in
-> conversations and, at `lively`, opens a conversation in a channel that has gone quiet. Greetings are
-> still to come, and `/engage` says so when you pick something that has not shipped.
+> **Status: complete.** All four behaviours are in this version: reactions (`quiet`), replies
+> (`friendly`), conversation-starters (`lively`) and greetings (their own switch).
 
 **1. The bot-level switch (the operator).** Nothing happens unless `.env` has `ENGAGEMENT=on`. Without it
-the extra Discord permissions are not even requested. Before turning it on, enable the *Message Content*
-intent in the Discord Developer Portal (Bot > Privileged Gateway Intents), then run
+the extra Discord permissions are not even requested. Before turning it on, enable **both** the
+*Message Content* and the *Server Members* intents in the Discord Developer Portal (Bot > Privileged
+Gateway Intents), then run
 
     npm run check:engagement
 
-which makes one read-only request and tells you what the portal allows. (Reacting and replying need the
-*Message Content* intent, which is how he reads messages that do not mention him; greeting, when it
-ships, will also need *Server Members*, and this check will say so then.) Run it **before** turning the
+which makes one read-only request and tells you what the portal allows. (Reading messages that do not
+mention him, to react, reply and open conversations, needs *Message Content*; seeing who joins, to greet
+them, needs *Server Members*. He asks for both whenever `ENGAGEMENT=on`, even if no server has turned
+greetings on, because an intent cannot be added without restarting.) Run it **before** turning the
 switch on: if this version needs an intent the portal has not enabled, it says so (and exits with status 1)
 even while `ENGAGEMENT` is still off. If `ENGAGEMENT=on` asks for an intent the portal has not enabled,
 Discord refuses the login and the bot stays down (the log says why).
@@ -190,6 +191,25 @@ looks themselves are limited too: a server gets at most twelve a day, however ma
 Only ordinary text channels are used (not threads, forums or announcement channels). These looks come after
 any waiting messages and use the same providers and limits; if the channel wakes up while the model is
 thinking, nothing is posted. Anyone who replies to his post, or mentions him, is answered the normal way.
+
+**Greetings.** `/engage greet on [channel]` (the system channel by default; it must be an ordinary
+text or announcement channel that is not age-restricted, where he can speak) turns greetings on for the
+server. They do not depend on the level (a server can have greetings and nothing else) and do not
+follow quiet hours. A member who joins is put on a short waiting list (just their id: nothing else
+about them is kept or logged), after checking that they are a person, have not opted out with `/quiet`,
+and are not still going through the server's membership screening (they are welcomed when they pass it).
+Joins are gathered for two minutes and then welcomed together, in **one** message: *"Welcome @a, @b and
+@c! ..."*, followed by a sentence or two in Chesterton's voice. Only the newcomers are mentioned, at most
+eight of them (a raid is counted: "and 40 more"), and only they are notified. The code writes the first
+part; the model, when it may be asked, writes only the sentences after it, and is told how many people
+joined, the server's name and the channel's topic, **never who they are**, so a name someone chose cannot
+steer it. Its words are held to the rules for a reply (no link, no address, no mention). Whenever the model
+may not be asked (a mention is being handled, a pause after a failure is running, no fast model is ready),
+or its answer is unusable, one of six fixed welcomes is used instead: a newcomer is always welcomed. At
+most 50 newcomers wait per server and at most ten welcome messages go out per server per hour; beyond that
+newcomers are not welcomed. Everything is checked again when the welcome is sent: if the member has
+opted out or left in the meantime, or greetings were switched off, or the channel is no longer usable, they
+are left out (and a bad channel is complained about in the log once an hour).
 
 **Mentions come first.** Unprompted work uses only the fast providers (Groq, Cerebras), never OpenRouter and
 never a model that is resting. He counts a mention from the moment he notices it until its reply is sent,

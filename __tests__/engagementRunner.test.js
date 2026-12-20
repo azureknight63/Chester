@@ -4,6 +4,7 @@ const { PermissionFlagsBits, MessageFlags } = require('discord.js');
 const engagement = require('../engagement');
 const policy = require('../engagementPolicy');
 const judge = require('../engagementJudge');
+const { FIXED_WELCOMES, GATHER_MS } = require('../engagementGreeter');
 const runnerModule = require('../engagementRunner');
 
 const { createRunner, createTraffic, mentionTraffic, SETTLE_MS, SETTLE_LIMIT_MS, MAX_TARGET_AGE_MS, BACKOFF_START_MS, BACKOFF_MAX_MS, BLOCKED_MS, TICK_MS } = runnerModule;
@@ -146,7 +147,7 @@ describe('noticing messages (onMessage)', () => {
   test('a human message in a listed channel of a server that has a level marks the channel, and nothing else happens yet', () => {
     const w = makeWorld();
     w.arrives(alex, 'hello');
-    expect(w.runner.status()).toEqual({ watching: 1, waiting: 1, paused: false, starterPauses: 0 });
+    expect(w.runner.status()).toEqual({ watching: 1, waiting: 1, paused: false, starterPauses: 0, newcomerServers: 0 });
     expect(w.channel.messages.fetch).not.toHaveBeenCalled();
     expect(w.llm.chat).not.toHaveBeenCalled();
   });
@@ -1621,6 +1622,159 @@ describe('conversation-starters', () => {
       expect(allLogged(w)).not.toContain('marmalade');
       expect(allLogged(w)).not.toContain('hello');
     });
+  });
+});
+
+describe('welcoming new members', () => {
+  const NEWCOMER = '200000000000000077';
+
+  /** A world with greetings on in the world's channel, whatever the level. */
+  function greetingWorld(options) {
+    const w = makeWorld(options);
+    w.store.setGreet(GUILD_ID, { on: true, channel: CHANNEL_ID });
+    return w;
+  }
+
+  function joins(w, id = NEWCOMER, extra = {}) {
+    const member = { id, user: { bot: false }, pending: false, guild: w.guild, ...extra };
+    w.guild.members.cache.set(id, member);
+    w.runner.onMemberAdd(member);
+    return member;
+  }
+
+  const welcomeText = (w, words) => `Welcome <@${NEWCOMER}>! ${words}`;
+
+  test('the timer welcomes them once the joins have been gathered; the model writes the words, through the fast providers only', async () => {
+    const w = greetingWorld();
+    w.answers({ welcome: 'Do sit down.' });
+    joins(w);
+    expect(w.runner.status().newcomerServers).toBe(1);
+    expect(await w.runner.tick()).toBe('nothing-due');
+    w.advance(GATHER_MS);
+    expect(await w.runner.tick()).toBe('greeted');
+    expect(w.channel.send).toHaveBeenCalledWith({
+      content: welcomeText(w, 'Do sit down.'),
+      allowedMentions: { parse: [], users: [NEWCOMER] },
+      flags: MessageFlags.SuppressEmbeds,
+    });
+    expect(w.llm.chat.mock.calls[0][1]).toMatchObject({ providers: ['groq', 'cerebras'], skipResting: true });
+    expect(w.onLlmCall).toHaveBeenCalledWith(true, 'groq:test');
+    expect(w.runner.status().newcomerServers).toBe(0);
+  });
+
+  test('it does not depend on the level (even off) or on quiet hours', async () => {
+    const w = greetingWorld({ level: 'off', hours: { tz: 'UTC', start: 11, end: 13 } });   // it is noon
+    expect(w.store.getGuild(GUILD_ID).level).toBe('off');
+    w.answers({ welcome: 'Do sit down.' });
+    joins(w);
+    w.advance(GATHER_MS);
+    expect(await w.runner.tick()).toBe('greeted');
+  });
+
+  test('a welcome comes before everything else in a turn of the timer', async () => {
+    const w = greetingWorld();
+    w.arrives(alex, 'hello');
+    w.settle();
+    joins(w);
+    w.advance(GATHER_MS);
+    w.answers({ welcome: 'Do sit down.' });
+    expect(await w.runner.tick()).toBe('greeted');
+    expect(await w.runner.tick()).not.toBe('greeted');   // the waiting message is looked at next
+    expect(w.llm.chat).toHaveBeenCalledTimes(2);
+  });
+
+  test('a member who passes the server\'s screening later is welcomed then', async () => {
+    const w = greetingWorld();
+    w.answers({ welcome: 'Do sit down.' });
+    w.guild.members.cache.set(NEWCOMER, {});
+    w.runner.onMemberUpdate({ pending: true }, { id: NEWCOMER, user: { bot: false }, pending: false, guild: w.guild });
+    w.advance(GATHER_MS);
+    expect(await w.runner.tick()).toBe('greeted');
+  });
+
+  describe('it never waits for the model: a fixed welcome is used', () => {
+    test('while a mention is being handled', async () => {
+      const w = greetingWorld();
+      const done = w.traffic.begin();
+      joins(w);
+      w.advance(GATHER_MS);
+      expect(await w.runner.tick()).toBe('greeted');   // and not 'mention'
+      expect(w.llm.chat).not.toHaveBeenCalled();
+      expect(w.channel.send.mock.calls[0][0].content).toBe(welcomeText(w, FIXED_WELCOMES[0]));
+      done();
+    });
+
+    test('while no fast model is ready', async () => {
+      const w = greetingWorld();
+      w.llm.isAvailable.mockReturnValue(false);
+      joins(w);
+      w.advance(GATHER_MS);
+      expect(await w.runner.tick()).toBe('greeted');
+      expect(w.llm.chat).not.toHaveBeenCalled();
+      expect(w.channel.send.mock.calls[0][0].content).toBe(welcomeText(w, FIXED_WELCOMES[0]));
+      expect(w.log.warn).not.toHaveBeenCalled();   // not a complaint: a welcome is a welcome
+    });
+
+    test('during the pause that follows a failed call, which a welcome neither shortens nor breaks', async () => {
+      const w = greetingWorld();
+      w.arrives(alex, 'hello');
+      w.settle();
+      w.llm.chat.mockRejectedValueOnce(new Error('rate limit'));
+      expect(await w.runner.tick()).toBe('model-failed');
+      expect(w.runner.status().paused).toBe(true);
+
+      joins(w);
+      w.advance(GATHER_MS);
+      expect(await w.runner.tick()).toBe('greeted');
+      expect(w.llm.chat).toHaveBeenCalledTimes(1);   // no new call
+      expect(w.channel.send.mock.calls[0][0].content).toBe(welcomeText(w, FIXED_WELCOMES[0]));
+      expect(w.runner.status().paused).toBe(true);
+    });
+  });
+
+  test('a failed call still gets the newcomer welcomed, and starts the pause for everything unprompted', async () => {
+    const w = greetingWorld();
+    w.llm.chat.mockRejectedValue(new Error(`rate limit ${SECRET}`));
+    joins(w);
+    w.advance(GATHER_MS);
+    expect(await w.runner.tick()).toBe('greeted');
+    expect(w.channel.send.mock.calls[0][0].content).toBe(welcomeText(w, FIXED_WELCOMES[0]));
+    expect(w.onLlmCall).toHaveBeenLastCalledWith(false);
+    expect(w.runner.status().paused).toBe(true);
+    expect(w.log.warn).toHaveBeenCalledWith(expect.stringContaining('The model call failed'));
+    expect(allLogged(w)).not.toContain(NEWCOMER);
+  });
+
+  test('an answer that cannot be used gets a fixed welcome, without a pause', async () => {
+    const w = greetingWorld();
+    w.answers('no idea');
+    joins(w);
+    w.advance(GATHER_MS);
+    expect(await w.runner.tick()).toBe('greeted');
+    expect(w.channel.send.mock.calls[0][0].content).toBe(welcomeText(w, FIXED_WELCOMES[0]));
+    expect(w.runner.status().paused).toBe(false);
+  });
+
+  test('a good answer ends the pause that failures had begun', async () => {
+    const w = greetingWorld();
+    w.llm.chat.mockRejectedValueOnce(new Error('rate limit'));
+    joins(w, '200000000000000071');
+    w.advance(GATHER_MS);
+    await w.runner.tick();
+    expect(w.runner.status().paused).toBe(true);
+
+    w.advance(BACKOFF_START_MS + MINUTE);
+    expect(w.runner.status().paused).toBe(false);
+    w.answers({ welcome: 'Do sit down.' });
+    joins(w, '200000000000000072');
+    w.advance(GATHER_MS);
+    await w.runner.tick();
+    w.llm.chat.mockRejectedValueOnce(new Error('rate limit again'));   // a failure now starts from the first step again, not the second
+    joins(w, '200000000000000073');
+    w.advance(GATHER_MS);
+    await w.runner.tick();
+    w.advance(BACKOFF_START_MS + MINUTE);
+    expect(w.runner.status().paused).toBe(false);
   });
 });
 

@@ -179,11 +179,18 @@ describe('/engage level', () => {
     expect((await invoke({ sub: 'level', options: { level: 'off' } }).run()).content).not.toMatch(/No channels are on the list/);
   });
 
-  test('is honest about behaviours that this version does not have yet', async () => {
+  test('says nothing about missing behaviours when this build has them all', async () => {
+    expect(Object.values(engagement.AVAILABLE)).toEqual([true, true, true, true]);
     const text = (await invoke({ sub: 'level', options: { level: 'lively' } }).run()).content;
-    const missing = ['react', 'chime', 'start'].filter((b) => !engagement.AVAILABLE[b]);
-    if (missing.length) expect(text).toMatch(/Not available in this version yet/);
-    else expect(text).not.toMatch(/Not available in this version yet/);
+    expect(text).not.toMatch(/Not available in this version yet/);
+  });
+
+  test('is honest about behaviours that this build does not have (a behaviour switched off in the build table)', async () => {
+    jest.replaceProperty(engagement, 'AVAILABLE', { react: true, chime: true, start: false, greet: false });
+    const text = (await invoke({ sub: 'level', options: { level: 'lively' } }).run()).content;
+    expect(text).toMatch(/Not available in this version yet: conversation-starters\./);
+    store.setGreet(G, { on: true, channel: C3 });
+    expect((await invoke({ sub: 'status' }).run()).content).toMatch(/Not available in this version yet: conversation-starters, greetings\./);
   });
 });
 
@@ -444,6 +451,7 @@ describe('/engage: replies always fit in a Discord message', () => {
     expect(new Set(store.getGuild(G).channels).size).toBe(engagement.MAX_CHANNELS);   // the list really is full
     store.setLevel(G, 'lively');
     store.setGreet(G, { on: true, channel: C3 });
+    jest.replaceProperty(engagement, 'AVAILABLE', { react: true, chime: true, start: false, greet: false });   // so that this heads-up is there too
     jest.spyOn(store, 'health').mockReturnValue({ problem: 'could not read the file', recoveredFrom: '/x/engagement.json.corrupt-1', persistent: true });
     const text = (await invoke({ sub: 'status' }).run()).content;
     expect(text.length).toBeLessThanOrEqual(2000);

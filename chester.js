@@ -208,6 +208,8 @@ if (engagementRun) {
 	discordClient.on(Events.MessageCreate, (message) => engagementRun.onMessage(message));
 	discordClient.on(Events.ChannelDelete, (channel) => engagementRun.onChannelDeleted(channel));
 	discordClient.on(Events.ThreadDelete, (thread) => engagementRun.onChannelDeleted(thread));
+	discordClient.on(Events.GuildMemberAdd, (member) => engagementRun.onMemberAdd(member));
+	discordClient.on(Events.GuildMemberUpdate, (before, after) => engagementRun.onMemberUpdate(before, after));
 }
 
 discordClient.on('clientReady', () => {
