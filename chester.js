@@ -10,6 +10,7 @@ const {
 const llm = require('./llm');
 const analytics = require('./analytics');
 const analyticsReport = require('./analyticsReport');
+const engagement = require('./engagement');
 
 /**
  * Environment-based Bot Credential Selection
@@ -31,7 +32,10 @@ const discordClientId = APP_ENV === 'prod'
 console.log(`[INFO] Environment: ${APP_ENV}`);
 console.log(`[INFO] Using bot: ${APP_ENV === 'prod' ? 'PRODUCTION' : 'TEST'}`);
 
-const discordClient = new Client({ intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages] });
+// Proactive engagement (reacting, joining in, greeting) is off unless ENGAGEMENT=on; only then,
+// and only for behaviours that exist in this build, are the extra privileged intents requested.
+const discordClient = new Client({ intents: engagement.gatewayIntents(GatewayIntentBits) });
+console.log(`[INFO] Proactive engagement: ${engagement.isEnabled() ? 'ENABLED (servers still start at level off)' : 'disabled'}`);
 const cron = require('node-cron');
 const filePath = 'daily_list.json';
 
@@ -43,7 +47,7 @@ const userTimers = {
 
 const commandsWithDelays = [
 	// commands which require a delay after execution
-	"library", "ping", "quote"
+	"library", "ping", "quote", "engage", "quiet"
 ];
 
 function updateTimers() {
@@ -183,7 +187,14 @@ discordClient.on(Events.InteractionCreate, async interaction => {
 	}
 });
 
-discordClient.login(discordToken);
+discordClient.login(discordToken).catch((err) => {
+	console.error(`[FATAL] Discord login failed: ${err.code ?? ''} ${err.message}`);
+	if (err.code === 'DisallowedIntents') {
+		console.error('[FATAL] ENGAGEMENT=on asks for an intent that is not enabled in the Discord Developer Portal. '
+			+ 'Enable it there (Bot > Privileged Gateway Intents) or unset ENGAGEMENT, then restart. `npm run check:engagement` shows what is enabled.');
+	}
+	process.exit(1);
+});
 
 discordClient.on('clientReady', () => {
 	console.log(`Logged in to Discord as ${discordClient.user.tag}!`);

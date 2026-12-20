@@ -104,3 +104,57 @@ every request; Cerebras answered `402 Payment required` until billing is added; 
 models are capped per day (`free-models-per-day`, resets 00:00 UTC) unless the account holds credit
 (its error message says about 10 credits unlocks 1000 requests a day). Heart of Virtue's notes add that Groq
 meters tokens per minute. Chester's providers share these limits with any other app that uses the same keys.
+
+
+## Proactive engagement ##
+Chester normally speaks only when he is mentioned. This feature lets him also join in unprompted:
+react to messages with an emoji, reply when he has something worth adding, open a conversation in a
+channel that has gone quiet, and greet new members. **It is off by default, at two levels.**
+
+> **Status: being built in stages.** This version has the foundation only: the switches, the settings,
+> the commands, the caps and quiet hours. Nothing in it makes Chester act on his own yet, and
+> `/engage` says so when you pick a level whose behaviour has not shipped. Reactions and replies come
+> next, then conversation-starters, then greetings.
+
+**1. The bot-level switch (the operator).** Nothing happens unless `.env` has `ENGAGEMENT=on`. Without it
+the extra Discord permissions are not even requested. Before turning it on, enable the *Message Content*
+and *Server Members* intents in the Discord Developer Portal (Bot > Privileged Gateway Intents), then run
+
+    npm run check:engagement
+
+which makes one read-only request and tells you what the portal allows. If `ENGAGEMENT=on` asks for an
+intent the portal has not enabled, Discord refuses the login and the bot stays down (the log says why).
+
+**2. The server switch (each server's admin).** Every server starts at level `off`. People with the
+*Manage Server* permission use `/engage` (replies are private to them):
+
+| Command | What it does |
+| --- | --- |
+| `/engage level <off\|quiet\|friendly\|lively>` | How much he joins in (below) |
+| `/engage channel add [channel]` / `remove [channel]` | The channels where he may join in. **Nowhere else**, and age-restricted channels never. A thread counts as its channel. Default: the current channel |
+| `/engage greet <on\|off> [channel]` | Welcome new members (its own switch, independent of the level) |
+| `/engage hours [timezone] [start] [end]` | Quiet hours in the server's time zone (default 22:00-08:00 UTC). Same start and end means none |
+| `/engage status` | Current settings and what he has done in the last 24 hours |
+
+| Level | What he does |
+| --- | --- |
+| `off` | Nothing (the default) |
+| `quiet` | Reacts to messages with an emoji |
+| `friendly` | Also replies when he has something worth adding |
+| `lively` | Also opens a conversation, with a fitting Chesterton quote, in a channel that has gone quiet |
+
+Each level is also rate-limited (for example, at `friendly`: at most one reply per channel per 30 minutes
+and 8 a day per server). The numbers are in `engagementPolicy.js`. During quiet hours he does nothing,
+except that greetings still happen.
+
+**Members can opt out.** Anyone can run `/quiet`: from then on, in every server, Chester will not react
+to, reply to or greet them unless they mention him, and their messages are dropped before anything is
+sent to an AI model for that purpose. Running it again undoes it.
+
+**What is stored.** `engagement.json` (git-ignored) holds each server's level, channel ids, greeting
+channel and quiet hours, plus the user ids of members who ran `/quiet`. It never holds message text.
+
+**Which AI providers it may use** (for the stages that talk): only the fast ones, Groq and Cerebras, never
+OpenRouter, and never one that is resting after a recent failure, so unprompted chatter cannot take
+capacity away from replies to people who mention him. `llm.chat` supports this with
+`{ providers: ['groq', 'cerebras'], skipResting: true }`, and `llm.isAvailable()` checks first.
