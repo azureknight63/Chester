@@ -32,3 +32,6 @@ tools/library/.cache/
 engagement.json
 engagement.json.tmp
 engagement.json.corrupt-*
+
+# What Chester remembers, one file per server (personal data; do not commit)
+memory/

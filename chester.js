@@ -12,6 +12,7 @@ const analytics = require('./analytics');
 const analyticsReport = require('./analyticsReport');
 const engagement = require('./engagement');
 const engagementRunner = require('./engagementRunner');
+const memoryStore = require('./memoryStore');
 
 /**
  * Environment-based Bot Credential Selection
@@ -33,6 +34,7 @@ const discordClientId = APP_ENV === 'prod'
 console.log(`[INFO] Environment: ${APP_ENV}`);
 console.log(`[INFO] Using bot: ${APP_ENV === 'prod' ? 'PRODUCTION' : 'TEST'}`);
 console.log(`[INFO] Proactive engagement: ${engagement.isEnabled() ? 'ENABLED (servers still start at level off)' : 'disabled'}`);
+console.log(`[INFO] Memory: ${memoryStore.isEnabled() ? 'ENABLED (servers still start with it off)' : 'disabled'}`);
 
 // Proactive engagement (reacting, joining in, greeting) is off unless ENGAGEMENT=on; only then,
 // and only for behaviours that exist in this build, are the extra privileged intents requested.
@@ -48,8 +50,9 @@ const userTimers = {
 
 const commandsWithDelays = [
 	// commands which require a delay after execution
-	// (not "engage": an admin setting a server up runs several in a row)
-	"library", "ping", "quote", "quiet"
+	// (not "engage" or "memory": an admin setting a server up runs several in a row)
+	// ("mymemory" and "forgetme" read and rewrite files, so they are not for spamming)
+	"library", "ping", "quote", "quiet", "mymemory", "forgetme"
 ];
 
 function updateTimers() {
@@ -215,6 +218,7 @@ if (engagementRun) {
 discordClient.on('clientReady', () => {
 	console.log(`Logged in to Discord as ${discordClient.user.tag}!`);
 	engagementRun?.start();
+	memoryStore.startSweeping();   // removes expired memories from disk; does nothing unless MEMORY=on
 });
 
 discordClient.on('messageCreate', async (message) => {

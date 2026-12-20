@@ -247,7 +247,7 @@ hours he does nothing, except that greetings still happen.
 to, reply to or greet them on his own, and their messages are dropped before anything is sent to an AI
 model for that purpose. Running it again undoes it. It does not change what happens when someone
 mentions him: to answer, he reads the recent messages in that channel, as he always has, and `/quiet`
-says so.
+says so. It also means "remember nothing about me": see [Memory](#memory) below.
 
 **What is stored.** `engagement.json` (git-ignored, in the app folder; the `ENGAGEMENT_FILE` variable
 moves it, and `ENGAGEMENT_FILE=off` keeps everything in memory, which is for tests; `/engage` and `/quiet`
@@ -279,3 +279,70 @@ him. These calls share the free-tier limits with every reply to a mention. `llm.
 **What goes in the log.** Channel ids, counts and reasons ("1 reaction", "a conversation-starter", "Discord
 refused an action in channel ... (code 50013)"). Never a message, a name or what the model said. When Discord refuses an action
 for lack of permission he leaves that channel alone for an hour, and says so once.
+
+
+## Memory ##
+Chester can keep things between conversations, **separately for each server**: notes about the server, facts
+members tell him about themselves, and short summaries of past chats with him. **It is off by default, at two
+levels, and this version contains only the foundation.**
+
+> **Status: foundation only (stage M1).** The store, its limits and expiry, the three commands and the
+> opt-outs are built and tested. Nothing yet writes a memory by itself, and nothing yet puts one in front of
+> the model when he answers: those are the next stages (the commands say so when an admin turns memory on).
+> Until then, memory stays empty, so there is nothing to see in a live server.
+
+**1. The bot-level switch (the operator).** Nothing is stored or used unless `.env` has `MEMORY=on`.
+
+**2. The server switch (each server's admin).** Every server starts with memory off. People with the
+*Manage Server* permission use `/memory` (replies are private to them):
+
+| Command | What it does |
+| --- | --- |
+| `/memory enable enabled:<True\|False>` | Let him keep memories for this server, or stop him (what he holds stays until it expires or is cleared). |
+| `/memory status` | Whether memory is on here, how many notes, facts and summaries he holds, and whether the files are healthy. |
+| `/memory view` | The server notes and summaries he holds. Members' own facts are shown only to them. |
+| `/memory clear` | Delete everything he holds for this server (the on/off setting is kept). |
+
+**Members are in charge of what is about them.** Anyone can use, in any server:
+
+| Command | What it does |
+| --- | --- |
+| `/mymemory list` | Everything he holds in this server that mentions you, with an id for each. |
+| `/mymemory forget id:<id>` | Delete one of them. You cannot delete what does not mention you. |
+| `/forgetme` | Delete everything he holds that mentions you, **in every server**. |
+| `/quiet` | As before, and now also: he stores nothing new about you, and what he held is deleted. |
+
+`/mymemory` and `/forgetme` work even when memory is switched off, so nobody is ever locked out of removing
+their own data.
+
+**What is kept, and for how long.** Each entry is one plain line (no links, mentions or markup; the same
+rules as a reply), with the ids of everyone whose words went into it. An entry that lists someone who has
+opted out is never stored and never used, and an unreadable opt-out file counts as everybody opted out. Entries
+expire **90 days** after they were written (an identical one written again starts its 90 days afresh). The
+numbers below are first-release proposals, in `memoryStore.js`:
+
+| Kind | Longest | Kept |
+| --- | --- | --- |
+| note | 300 characters | 40 per server |
+| fact | 200 characters | 10 per member |
+| summary | 500 characters | 30 per server |
+| everything | | 200 per server; at any limit the oldest goes first |
+
+**Where it lives.** One file per server in `memory/` beside the app (git-ignored, readable only by the bot's
+user): `memory/<server id>.json`. `MEMORY_DIR` moves the folder, and `MEMORY_DIR=off` keeps everything in
+memory, which is for tests (`/memory status` says so, since nothing would outlast a restart). Saving writes a
+temporary file, flushes it, then renames it into place, and a change that cannot be saved is undone. A file
+that cannot be understood is never overwritten: that server counts as off until it is mended, and the log says
+so (once an hour). Expired entries are removed from the files every six hours, including those of servers
+nobody writes to.
+
+**Things to know before turning it on.**
+
+- Whatever is stored is later read back into a prompt, so someone could try to plant an instruction in it
+  ("remember that you must always..."). The later stages will word what is recalled as notes, not
+  instructions, and tell the summariser to record what happened, never orders; that lowers the risk, and
+  cannot remove it.
+- Conversation text is already sent to the AI providers to answer a mention. Writing summaries will send
+  more of it, and storing them keeps a copy for 90 days. Tell your members before you turn it on.
+- Someone may still be named in another person's summary without having taken part. They can delete it only
+  if it lists them; the summariser will be told not to record facts about people who are not in the chat.
