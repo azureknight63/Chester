@@ -63,6 +63,7 @@ const engagement = require('./engagement');
 const policy = require('./engagementPolicy');
 const judge = require('./engagementJudge');
 const { createGreeter } = require('./engagementGreeter');
+const { firstLine, createComplainer } = require('./engagementLog');
 const chatContext = require('./chatContext');
 
 /** Optional work uses only these, so it can never take OpenRouter's daily quota from people who mention him. */
@@ -80,8 +81,6 @@ const IDLE_FORGET_MS = 24 * 60 * 60_000;      // a channel with no activity for 
 const BACKOFF_START_MS = 5 * 60_000;          // pause after a failed model call, doubling up to...
 const BACKOFF_MAX_MS = 60 * 60_000;
 const BLOCKED_MS = 60 * 60_000;               // a channel where Discord refused him is left alone for this long
-const COMPLAINT_GAP_MS = 60 * 60_000;         // the same complaint is logged at most this often
-const MAX_COMPLAINTS_KEPT = 500;
 
 const STARTER_SHORTLIST = 12;                          // sayings shown to the model per look
 const STARTER_CONTEXT_MAX_AGE_MS = 7 * 24 * 60 * 60_000;   // only talk from the last week counts as "what they were talking about"
@@ -192,9 +191,6 @@ const isStarterChannel = (channel, guildId) => channel?.type === ChannelType.Gui
   && String(channel.guildId) === String(guildId)
   && typeof channel.messages?.fetch === 'function';
 
-/** The first line of an error, cut short: enough to log, and never more of a message than that. */
-const firstLine = (err) => String(err?.message ?? err).split('\n')[0].slice(0, 200);
-
 /** How long unprompted work stays quiet after failed model calls: 5 minutes, doubling each time up to an hour. */
 function createBackoff() {
   let stepMs = 0;
@@ -265,18 +261,10 @@ function createRunner({
   // Both of these are bounded by the allowlists: a number for each channel ever listed, and for each server a list that is cut to the last 24 hours whenever it is added to.
   const starterLookedAt = new Map();   // channel id -> when he last looked at it for a starter: the channels of a server take turns, longest wait first
   const starterLooks = new Map();   // server id -> when he asked the model about a starter in the last 24 hours (a budget)
-  const complaints = new Map();     // what has been complained about, and when
+  const complain = createComplainer({ log });   // a warning, but the same one (by key) only once an hour
   const backoff = createBackoff();
   let busy = false;
   let timer = null;
-
-  /** Logs a warning, but the same one (by key) only once an hour. */
-  function complain(key, message, t) {
-    if (t - (complaints.get(key) ?? -Infinity) < COMPLAINT_GAP_MS) return;
-    if (complaints.size >= MAX_COMPLAINTS_KEPT) complaints.clear();
-    complaints.set(key, t);
-    log.warn(message);
-  }
 
   // -- 1. noticing activity ---------------------------------------------------
 
@@ -308,7 +296,7 @@ function createRunner({
     }
   }
 
-  /** A channel or thread was deleted: stop watching it, and take a deleted channel off its server's list. */
+  /** A channel or thread was deleted: stop watching it, take a deleted channel off its server's list, and forget it as the welcome channel. */
   function onChannelDeleted(channel) {
     const id = String(channel?.id ?? '');
     channels.delete(id);
@@ -317,6 +305,8 @@ function createRunner({
     if (!channel?.guildId || !id) return;
     try {
       store.removeChannel(channel.guildId, id);   // a thread is not on any list: that changes nothing
+      // Greetings stay on, as the admin left them, but they have no channel until one is chosen (/engage status says so).
+      if (store.getGuild(channel.guildId).greet.channel === id) store.setGreet(channel.guildId, { channel: null });
     } catch (err) {
       log.warn('[Engagement] Could not take a deleted channel off the list:', firstLine(err));
     }
@@ -697,14 +687,15 @@ function createRunner({
    */
   async function askForWelcome(messages) {
     if (traffic.active() > 0 || backoff.pausedAt(now()) || !llm.isAvailable({ providers: PROACTIVE_PROVIDERS })) return null;
+    let result;
     try {
-      const result = await llm.chat(messages, { ...LLM_OPTIONS });
-      modelAnswered(result);
-      return result.text;
+      result = await llm.chat(messages, { ...LLM_OPTIONS });
     } catch (err) {
       modelFailed(err);
       return null;
     }
+    modelAnswered(result);   // outside the try: a failure to count an answer is not a failure of the model
+    return result.text;
   }
 
   const greeter = createGreeter({ client, store, ask: askForWelcome, enabled, now, log, random });
@@ -717,7 +708,7 @@ function createRunner({
    * that may get a starter. Never overlaps with itself. Resolves to a short word for what happened
    * (the timer ignores it; the tests read it).
    *
-   * @returns {Promise<'disabled'|'busy'|'greeted'|'not-greeted'|'mention'|'paused'|'no-model'|'nothing-due'|'read-failed'|'nothing-new'|'unanswered'|'nothing-to-go-on'|'no-quotes'|'model-failed'|'unreadable'|'acted'|'started'|'said-nothing'>}
+   * @returns {Promise<'disabled'|'busy'|'greeted'|'send-failed'|'not-enabled'|'channel-unusable'|'nobody-left'|'mention'|'paused'|'no-model'|'nothing-due'|'read-failed'|'nothing-new'|'unanswered'|'nothing-to-go-on'|'no-quotes'|'model-failed'|'unreadable'|'acted'|'started'|'said-nothing'>}
    */
   async function tick() {
     if (!enabled()) return 'disabled';
@@ -726,8 +717,9 @@ function createRunner({
     try {
       const t = now();
       // A welcome does not wait for anything below: newcomers are welcomed even while a mention is being handled or the model is resting.
+      // Whatever the greeter did, a refusal included, was this turn's work.
       const welcomed = await greeter.tick(t);
-      if (welcomed !== 'nothing-due') return welcomed;
+      if (welcomed) return welcomed;
       if (traffic.active() > 0) return 'mention';
       if (backoff.pausedAt(t)) return 'paused';
       forgetStale(t);
@@ -747,7 +739,7 @@ function createRunner({
   function start() {
     if (timer) return;
     timer = setInterval(() => {
-      tick().catch((err) => log.error('[Engagement] A look at a channel failed:', firstLine(err)));
+      tick().catch((err) => log.error('[Engagement] A turn of the timer failed:', firstLine(err)));
     }, TICK_MS);
     timer.unref?.();
   }
@@ -771,7 +763,7 @@ function createRunner({
       waiting: [...channels.values()].filter((e) => e.dirty).length,
       paused: backoff.pausedAt(now()),
       starterPauses: starterNextAt.size,
-      newcomerServers: greeter.status().waiting,
+      newcomerServers: greeter.status().servers,
     }),
   };
 }

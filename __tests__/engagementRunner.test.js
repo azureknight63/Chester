@@ -13,6 +13,8 @@ const BOT_ID = '1085593590882893886';
 const GUILD_ID = '300000000000000001';
 const CHANNEL_ID = '400000000000000001';
 const THREAD_ID = '400000000000000009';
+const OTHER_GUILD_ID = '300000000000000002';
+const OTHER_CHANNEL_ID = '400000000000000002';
 const ALEX = '200000000000000001';
 const BEA = '200000000000000002';
 const CAL = '200000000000000003';
@@ -1642,7 +1644,7 @@ describe('welcoming new members', () => {
     return member;
   }
 
-  const welcomeText = (w, words) => `Welcome <@${NEWCOMER}>! ${words}`;
+  const welcomeText = (words) => `Welcome <@${NEWCOMER}>! ${words}`;
 
   test('the timer welcomes them once the joins have been gathered; the model writes the words, through the fast providers only', async () => {
     const w = greetingWorld();
@@ -1653,7 +1655,7 @@ describe('welcoming new members', () => {
     w.advance(GATHER_MS);
     expect(await w.runner.tick()).toBe('greeted');
     expect(w.channel.send).toHaveBeenCalledWith({
-      content: welcomeText(w, 'Do sit down.'),
+      content: welcomeText('Do sit down.'),
       allowedMentions: { parse: [], users: [NEWCOMER] },
       flags: MessageFlags.SuppressEmbeds,
     });
@@ -1679,8 +1681,17 @@ describe('welcoming new members', () => {
     w.advance(GATHER_MS);
     w.answers({ welcome: 'Do sit down.' });
     expect(await w.runner.tick()).toBe('greeted');
-    expect(await w.runner.tick()).not.toBe('greeted');   // the waiting message is looked at next
+    expect(await w.runner.tick()).toBe('said-nothing');   // the waiting message is looked at next (the same answer says nothing about it)
     expect(w.llm.chat).toHaveBeenCalledTimes(2);
+  });
+
+  test('a welcome that cannot be given ends the turn like one that was: the greeter\'s word is the turn\'s result', async () => {
+    const w = greetingWorld();
+    w.store.setGreet(GUILD_ID, { on: true, channel: OTHER_CHANNEL_ID });   // a channel he cannot find
+    joins(w);
+    w.advance(GATHER_MS);
+    expect(await w.runner.tick()).toBe('channel-unusable');
+    expect(w.llm.chat).not.toHaveBeenCalled();
   });
 
   test('a member who passes the server\'s screening later is welcomed then', async () => {
@@ -1700,7 +1711,7 @@ describe('welcoming new members', () => {
       w.advance(GATHER_MS);
       expect(await w.runner.tick()).toBe('greeted');   // and not 'mention'
       expect(w.llm.chat).not.toHaveBeenCalled();
-      expect(w.channel.send.mock.calls[0][0].content).toBe(welcomeText(w, FIXED_WELCOMES[0]));
+      expect(w.channel.send.mock.calls[0][0].content).toBe(welcomeText(FIXED_WELCOMES[0]));
       done();
     });
 
@@ -1711,7 +1722,7 @@ describe('welcoming new members', () => {
       w.advance(GATHER_MS);
       expect(await w.runner.tick()).toBe('greeted');
       expect(w.llm.chat).not.toHaveBeenCalled();
-      expect(w.channel.send.mock.calls[0][0].content).toBe(welcomeText(w, FIXED_WELCOMES[0]));
+      expect(w.channel.send.mock.calls[0][0].content).toBe(welcomeText(FIXED_WELCOMES[0]));
       expect(w.log.warn).not.toHaveBeenCalled();   // not a complaint: a welcome is a welcome
     });
 
@@ -1727,9 +1738,20 @@ describe('welcoming new members', () => {
       w.advance(GATHER_MS);
       expect(await w.runner.tick()).toBe('greeted');
       expect(w.llm.chat).toHaveBeenCalledTimes(1);   // no new call
-      expect(w.channel.send.mock.calls[0][0].content).toBe(welcomeText(w, FIXED_WELCOMES[0]));
+      expect(w.channel.send.mock.calls[0][0].content).toBe(welcomeText(FIXED_WELCOMES[0]));
       expect(w.runner.status().paused).toBe(true);
     });
+  });
+
+  test('a failure to count a good answer is not taken for a failed call: no pause, and a fixed welcome', async () => {
+    const w = greetingWorld();
+    w.answers({ welcome: 'Do sit down.' });
+    w.onLlmCall.mockImplementation((answered) => { if (answered) throw new Error('analytics are down'); });   // a failure would be counted by calling it with false, which works
+    joins(w);
+    w.advance(GATHER_MS);
+    expect(await w.runner.tick()).toBe('greeted');
+    expect(w.channel.send.mock.calls[0][0].content).toBe(welcomeText(FIXED_WELCOMES[0]));
+    expect(w.runner.status().paused).toBe(false);
   });
 
   test('a failed call still gets the newcomer welcomed, and starts the pause for everything unprompted', async () => {
@@ -1738,7 +1760,7 @@ describe('welcoming new members', () => {
     joins(w);
     w.advance(GATHER_MS);
     expect(await w.runner.tick()).toBe('greeted');
-    expect(w.channel.send.mock.calls[0][0].content).toBe(welcomeText(w, FIXED_WELCOMES[0]));
+    expect(w.channel.send.mock.calls[0][0].content).toBe(welcomeText(FIXED_WELCOMES[0]));
     expect(w.onLlmCall).toHaveBeenLastCalledWith(false);
     expect(w.runner.status().paused).toBe(true);
     expect(w.log.warn).toHaveBeenCalledWith(expect.stringContaining('The model call failed'));
@@ -1751,7 +1773,7 @@ describe('welcoming new members', () => {
     joins(w);
     w.advance(GATHER_MS);
     expect(await w.runner.tick()).toBe('greeted');
-    expect(w.channel.send.mock.calls[0][0].content).toBe(welcomeText(w, FIXED_WELCOMES[0]));
+    expect(w.channel.send.mock.calls[0][0].content).toBe(welcomeText(FIXED_WELCOMES[0]));
     expect(w.runner.status().paused).toBe(false);
   });
 
@@ -1785,6 +1807,28 @@ describe('deleted channels', () => {
     w.runner.onChannelDeleted(w.channel);
     expect(w.runner.status().watching).toBe(0);
     expect(w.store.getGuild(GUILD_ID).channels).toEqual([]);
+  });
+
+  test('the welcome channel, when deleted, is forgotten: greetings stay on but have no channel', () => {
+    const w = makeWorld();
+    w.store.setGreet(GUILD_ID, { on: true, channel: OTHER_CHANNEL_ID });
+    w.runner.onChannelDeleted({ id: OTHER_CHANNEL_ID, guildId: GUILD_ID });
+    expect(w.store.getGuild(GUILD_ID).greet).toEqual({ on: true, channel: null });
+    expect(w.store.getGuild(GUILD_ID).channels).toEqual([CHANNEL_ID]);
+  });
+
+  test('another deleted channel leaves the welcome channel alone', () => {
+    const w = makeWorld();
+    w.store.setGreet(GUILD_ID, { on: true, channel: OTHER_CHANNEL_ID });
+    w.runner.onChannelDeleted(w.channel);
+    expect(w.store.getGuild(GUILD_ID).greet).toEqual({ on: true, channel: OTHER_CHANNEL_ID });
+  });
+
+  test('the welcome channel of another server is not touched by a deletion in this one', () => {
+    const w = makeWorld();
+    w.store.setGreet(OTHER_GUILD_ID, { on: true, channel: OTHER_CHANNEL_ID });
+    w.runner.onChannelDeleted({ id: OTHER_CHANNEL_ID, guildId: GUILD_ID });
+    expect(w.store.getGuild(OTHER_GUILD_ID).greet).toEqual({ on: true, channel: OTHER_CHANNEL_ID });
   });
 
   test('a deleted thread is forgotten, and the list is left alone', () => {
@@ -1841,7 +1885,7 @@ describe('the timer', () => {
     w.llm.isAvailable.mockImplementation(() => { throw new Error('boom'); });
     w.runner.start();
     await jest.advanceTimersByTimeAsync(TICK_MS);
-    expect(w.log.error).toHaveBeenCalledWith(expect.stringContaining('A look at a channel failed'), 'boom');
+    expect(w.log.error).toHaveBeenCalledWith(expect.stringContaining('A turn of the timer failed'), 'boom');
     w.runner.stop();
   });
 });

@@ -97,6 +97,13 @@ function channelProblem(channel, member) {
 	return null;
 }
 
+/** Why he could not post in the channel himself, or null. (What the admin may see is `channelProblem`'s business.) */
+function botCannotSpeak(channel, interaction) {
+	const me = interaction.guild?.members?.me ?? interaction.client?.user;
+	const canSpeak = channel.permissionsFor?.(me)?.has([PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages]);
+	return canSpeak === true ? null : 'I would not be able to post there: I need View Channel and Send Messages in that channel.';
+}
+
 /**
  * Heads-ups that apply to the server's current settings.
  * @param {{ levelJustSwitchedOff?: boolean }} [options]  true right after the admin set the level to off:
@@ -214,7 +221,7 @@ function setGreeting(ctx) {
 	const named = interaction.options.getChannel('channel');
 	const channel = resolveGreetChannel(interaction, store.getGuild(guildId).greet.channel);
 	if (!channel) return 'Pick a channel to greet people in: this server has no system channel to use by default.';
-	const problem = channelProblem(channel, interaction.member);
+	const problem = channelProblem(channel, interaction.member) ?? botCannotSpeak(channel, interaction);
 	// When no channel was named, say which one was tried: the admin never typed it.
 	if (problem) return named ? problem : `I would greet people in ${channelMention(channel.id)}, but: ${problem} Pick another with the channel option.`;
 	const settings = store.setGreet(guildId, { on: true, channel: channel.id });

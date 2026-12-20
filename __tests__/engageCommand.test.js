@@ -180,7 +180,7 @@ describe('/engage level', () => {
   });
 
   test('says nothing about missing behaviours when this build has them all', async () => {
-    expect(Object.values(engagement.AVAILABLE)).toEqual([true, true, true, true]);
+    expect(Object.values(engagement.AVAILABLE).every(Boolean)).toBe(true);
     const text = (await invoke({ sub: 'level', options: { level: 'lively' } }).run()).content;
     expect(text).not.toMatch(/Not available in this version yet/);
   });
@@ -349,6 +349,71 @@ describe('/engage greet', () => {
   test('when the channel was named, the refusal is just the reason', async () => {
     const reply = await invoke({ sub: 'greet', options: { enabled: true, channel: textChannel(C2, { nsfw: true }) } }).run();
     expect(reply.content).not.toMatch(/Pick another/);
+  });
+
+  describe('a welcome channel where he himself could not post', () => {
+    const everyoneButHim = (allowed) => (who) => ({ has: () => who?.id === 'bot' ? allowed : true });
+    const botIn = (channel, me = { id: 'bot' }) => {
+      const run = invoke({ sub: 'greet', options: { enabled: true, channel } });
+      run.interaction.guild.members = { me };
+      return run;
+    };
+
+    test('is refused, naming what he needs, and nothing is saved', async () => {
+      const reply = await botIn(textChannel(C2, { permissionsFor: everyoneButHim(false) })).run();
+      expect(reply.content).toMatch(/I need View Channel and Send Messages/);
+      expect(store.getGuild(G).greet.on).toBe(false);
+    });
+
+    test('is accepted when he can', async () => {
+      await botIn(textChannel(C2, { permissionsFor: everyoneButHim(true) })).run();
+      expect(store.getGuild(G).greet).toEqual({ on: true, channel: C2 });
+    });
+
+    test('asks about both permissions, for himself', async () => {
+      const asked = [];
+      const channel = textChannel(C2, { permissionsFor: (who) => ({ has: (flags) => { asked.push([who?.id, flags]); return true; } }) });
+      await botIn(channel).run();
+      const forHim = asked.filter(([who]) => who === 'bot').map(([, flags]) => flags.map(String).sort());
+      expect(forHim).toEqual([[PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages].map(String).sort()]);
+    });
+
+    test('is judged by the bot user when the server has not got him as a member yet', async () => {
+      const run = botIn(textChannel(C2, { permissionsFor: (who) => ({ has: () => [USER, 'bot-user'].includes(who?.id) }) }), null);
+      run.interaction.client = { user: { id: 'bot-user' } };
+      const reply = await run.run();
+      expect(reply.content).toMatch(/Done\./);
+    });
+
+    test.each([
+      ['has no way to tell', { permissionsFor: undefined }],
+      ['cannot say', { permissionsFor: () => null }],
+      ['says nothing definite', { permissionsFor: () => ({ has: () => undefined }) }],
+    ])('a channel that %s is refused, not assumed fine', async (_what, over) => {
+      const reply = await invoke({ sub: 'greet', options: { enabled: true, channel: textChannel(C2, { permissionsFor: undefined, ...over }) } }).run();
+      expect(reply.content).toMatch(/cannot see that channel|I need View Channel and Send Messages/);
+      expect(store.getGuild(G).greet.on).toBe(false);
+    });
+
+    test.each([
+      ['has no way to tell what he may do', { permissionsFor: (who) => (who?.id === USER ? { has: () => true } : undefined) }],
+      ['cannot say what he may do', { permissionsFor: (who) => (who?.id === USER ? { has: () => true } : null) }],
+      ['says nothing definite about what he may do', { permissionsFor: (who) => ({ has: () => (who?.id === USER ? true : undefined) }) }],
+    ])('a channel that %s is refused, not assumed fine', async (_what, over) => {
+      const reply = await botIn(textChannel(C2, over)).run();
+      expect(reply.content).toMatch(/I need View Channel and Send Messages/);
+      expect(store.getGuild(G).greet.on).toBe(false);
+    });
+
+    test('with no channel named, the one tried is named in the refusal', async () => {
+      store.setGreet(G, { channel: C2 });
+      const run = invoke({ sub: 'greet', options: { enabled: true }, channels: { [C2]: textChannel(C2, { permissionsFor: everyoneButHim(false) }) } });
+      run.interaction.guild.members = { me: { id: 'bot' } };
+      const reply = await run.run();
+      expect(reply.content).toContain(`<#${C2}>`);
+      expect(reply.content).toMatch(/I need View Channel and Send Messages/);
+      expect(reply.content).toMatch(/Pick another/);
+    });
   });
 
   test('an age-restricted welcome channel is refused', async () => {

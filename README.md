@@ -136,7 +136,7 @@ Discord refuses the login and the bot stays down (the log says why).
 | --- | --- |
 | `/engage level <off\|quiet\|friendly\|lively>` | How much he joins in (below) |
 | `/engage channel add [channel]` / `remove [channel]` | The channels where he may join in. **Nowhere else**, and age-restricted channels never. A thread counts as its channel. Default: the current channel |
-| `/engage greet <on\|off> [channel]` | Welcome new members (its own switch, independent of the level) |
+| `/engage greet enabled:<True\|False> [channel]` | Welcome new members (its own switch, independent of the level), in the channel named, else the one chosen before, else the system channel |
 | `/engage hours [timezone] [start] [end]` | Quiet hours in the server's time zone (default 22:00-08:00 UTC). Same start and end means none |
 | `/engage status` | Current settings and what he has done in the last 24 hours |
 
@@ -192,24 +192,41 @@ Only ordinary text channels are used (not threads, forums or announcement channe
 any waiting messages and use the same providers and limits; if the channel wakes up while the model is
 thinking, nothing is posted. Anyone who replies to his post, or mentions him, is answered the normal way.
 
-**Greetings.** `/engage greet on [channel]` (the system channel by default; it must be an ordinary
-text or announcement channel that is not age-restricted, where he can speak) turns greetings on for the
-server. They do not depend on the level (a server can have greetings and nothing else) and do not
-follow quiet hours. A member who joins is put on a short waiting list (just their id: nothing else
-about them is kept or logged), after checking that they are a person, have not opted out with `/quiet`,
-and are not still going through the server's membership screening (they are welcomed when they pass it).
-Joins are gathered for two minutes and then welcomed together, in **one** message: *"Welcome @a, @b and
-@c! ..."*, followed by a sentence or two in Chesterton's voice. Only the newcomers are mentioned, at most
-eight of them (a raid is counted: "and 40 more"), and only they are notified. The code writes the first
-part; the model, when it may be asked, writes only the sentences after it, and is told how many people
-joined, the server's name and the channel's topic, **never who they are**, so a name someone chose cannot
-steer it. Its words are held to the rules for a reply (no link, no address, no mention). Whenever the model
-may not be asked (a mention is being handled, a pause after a failure is running, no fast model is ready),
-or its answer is unusable, one of six fixed welcomes is used instead: a newcomer is always welcomed. At
-most 50 newcomers wait per server and at most ten welcome messages go out per server per hour; beyond that
-newcomers are not welcomed. Everything is checked again when the welcome is sent: if the member has
-opted out or left in the meantime, or greetings were switched off, or the channel is no longer usable, they
-are left out (and a bad channel is complained about in the log once an hour).
+**Greetings.** `/engage greet enabled:True [channel]` turns greetings on for the server, in the channel
+named, else the one chosen before, else the server's system channel. The channel must be an ordinary text or
+announcement channel that is not age-restricted, which the admin can see and where Chester himself can
+View Channel and Send Messages (the command checks all of that, and checks it again when a welcome is sent).
+Greetings do not depend on the level (a server can have greetings and nothing else) and do not follow quiet
+hours. If the welcome channel is deleted, greetings stay on but have no channel until one is chosen
+(`/engage status` says so).
+
+*Who is welcomed.* A member who joins is put on a short waiting list (just their id: nothing else about
+them is kept or logged), after checking that they are a person, have not opted out with `/quiet`, are not
+still going through the server's membership screening (they are welcomed when they pass it), have not been
+quarantined by AutoMod or timed out by a moderator, and have not been welcomed in the last 24 hours (so that
+leaving and rejoining does not earn another welcome; his memory of this is their id and the time, in memory
+only, and it is forgotten on a restart).
+
+*What is said.* Joins are gathered for two minutes and then welcomed together, in **one** message:
+*"Welcome @a, @b and @c! ..."*, followed by a sentence or two in Chesterton's voice. Only the newcomers
+are mentioned, at most eight of them (the rest are counted: "and 40 more"), and only they are notified. The
+code writes the first part; the model, when it may be asked, writes only the sentences after it, and is told
+the server's name, the channel's name and topic, and how many people joined (99 at most), **never who they
+are**, so a name someone chose cannot steer it. Its words are held to the rules for a reply (no link, no
+address, no mention, one line). Whenever the model may not be asked (a mention is being handled, a pause after
+a failure is running, no fast model is ready), or its answer is unusable, one of six fixed welcomes is used
+instead: a newcomer is welcomed either way.
+
+*Limits.* At most 50 newcomers are kept waiting per server (more are only counted), and at most ten welcome
+messages are attempted per server per hour, an attempt that fails included. Newcomers who arrive once a
+server has used its ten wait, and are welcomed together as soon as the oldest attempt of that hour is an hour old.
+
+*Checked again.* The waiting list, and who is on it, is checked when the two minutes are up **and again after
+the model has answered**, which can take a while: if a member has opted out or left, been quarantined or
+timed out, or been welcomed already, or greetings were switched off, or the channel is no longer usable (it
+is complained about in the log once an hour), they are left out, and nothing is posted if no one who could be
+named is left. A restart forgets the waiting list (up to two minutes of joins), and someone who passes
+screening after a restart, before the bot has seen them again, is not welcomed.
 
 **Mentions come first.** Unprompted work uses only the fast providers (Groq, Cerebras), never OpenRouter and
 never a model that is resting. He counts a mention from the moment he notices it until its reply is sent,

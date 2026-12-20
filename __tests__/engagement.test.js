@@ -97,7 +97,7 @@ describe('gatewayIntents', () => {
     expect(Object.keys(AVAILABLE).sort()).toEqual(['chime', 'greet', 'react', 'start']);
   });
 
-  // What this stage ships. Each later stage changes this on purpose, together with the code that makes it true.
+  // What this build ships. Changing a flag is done on purpose, together with the code that makes it true.
   test('this build has every behaviour', () => {
     expect(AVAILABLE).toEqual({ react: true, chime: true, start: true, greet: true });
   });

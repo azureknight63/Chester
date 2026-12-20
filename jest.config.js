@@ -12,6 +12,7 @@ module.exports = {
     'engagementJudge.js',
     'engagementRunner.js',
     'engagementGreeter.js',
+    'engagementLog.js',
     'commands/engage.js',
     'commands/quiet.js',
     'tools/check-engagement.js',
