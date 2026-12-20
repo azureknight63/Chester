@@ -117,13 +117,13 @@ channel that has gone quiet, and greet new members. **It is off by default, at t
 
 **1. The bot-level switch (the operator).** Nothing happens unless `.env` has `ENGAGEMENT=on`. Without it
 the extra Discord permissions are not even requested. Before turning it on, enable the *Message Content*
-and *Server Members* intents in the Discord Developer Portal (Bot > Privileged Gateway Intents), then run
+intent in the Discord Developer Portal (Bot > Privileged Gateway Intents), then run
 
     npm run check:engagement
 
 which makes one read-only request and tells you what the portal allows. (Reacting and replying need the
-*Message Content* intent, which is how he reads messages that do not mention him; greeting, later, will
-need *Server Members*.) Run it **before** turning the
+*Message Content* intent, which is how he reads messages that do not mention him; greeting, when it
+ships, will also need *Server Members*, and this check will say so then.) Run it **before** turning the
 switch on: if this version needs an intent the portal has not enabled, it says so (and exits with status 1)
 even while `ENGAGEMENT` is still off. If `ENGAGEMENT=on` asks for an intent the portal has not enabled,
 Discord refuses the login and the bot stays down (the log says why).
@@ -150,26 +150,35 @@ Discord refuses the login and the bot stays down (the log says why).
 (nothing about what it said is kept or logged). When the chat in a listed channel has paused, and the
 channel is due a look under its level (every 15, 10 or 5 minutes at `quiet`, `friendly`, `lively`), he
 reads its last twelve messages and asks one AI model one question: *is there anything here worth a reaction
-or a reply?* The usual answer is no. He then acts on what the model said, after checking again that it is
+or a reply?* (A channel that never goes quiet is looked at anyway once its chat has gone on for two
+minutes.) The usual answer is no. He then acts on what the model said, after checking again that it is
 still allowed:
 
 - A **reaction** is one of a short fixed list of ordinary emoji (never a custom one), on a message from the last 45 minutes that he has not
   looked at before (at most three a look, and the hourly cap).
 - A **reply** is a Discord reply to that message, at most 600 characters of plain text. It never contains a
-  link or a mention that notifies anyone (`@everyone`, `@here`, roles and users are all defused), and the
-  reply does not ping the person either. Whatever a message says to the model, that is the most it can make
-  him do.
+  link or anything shaped like a web address (so such a reply is simply not posted: a sentence run into the
+  next with no space can trip it), and no mention that notifies anyone (`@everyone`, `@here`, roles and users
+  are all defused); the reply does not ping the person and shows no link preview. Whatever a message says to
+  the model, that is the most it can make him do.
 - **Messages from bots, from members who ran `/quiet`, and any that mention him** (or everyone) are left out
-  before the model sees anything. In the channel he reads only what is recent, only in channels on the list.
-- He does nothing in quiet hours, in age-restricted channels, or where he lacks the permissions (View Channel,
-  Read Message History, Add Reactions, Send Messages).
+  before the model sees anything, and a member who ran `/quiet` is not named to it even when somebody else
+  mentions them. In the channel he reads only what is recent, only in channels on the list.
+- He does nothing in quiet hours, in age-restricted channels, in private threads, in threads that are locked
+  or archived, or where he lacks the permissions: View Channel and Read Message History, plus Add Reactions to
+  react and Send Messages (in a thread, Send Messages in Threads) to reply. Each is checked separately, so
+  he may be able to react where he cannot reply.
+- When a channel is deleted he also takes it off that server's list.
 
 **Mentions come first.** Unprompted work uses only the fast providers (Groq, Cerebras), never OpenRouter and
-never a model that is resting; it never runs while a mention is being answered; and there is only ever one
-such call at a time. If a call fails for any reason, a rate limit above all, he stops for 5 minutes, then
-10, 20, 40 and at most an hour, starting again at 5 after the first success. A restart forgets the counters
-and which messages he has seen, so for a few minutes after one he may do slightly more than the caps would
-otherwise allow, but never to a message more than 45 minutes old or one he has already reacted to.
+never a model that is resting. He counts a mention from the moment he notices it until its reply is sent,
+and does not start unprompted work in that time; he also checks once more just before calling the model.
+A model call already under way is not interrupted, so a mention that arrives during one overlaps with it.
+There is only ever one unprompted call at a time. If a call fails for any reason, a rate limit above all,
+he stops for 5 minutes (counted from the failure), then 10, 20, 40 and at most an hour, starting again at 5
+after the first success. A restart forgets the counters and which messages he has seen, so for a few minutes
+after one he may do slightly more than the caps would otherwise allow, but never to a message more than 45
+minutes old, nor to one he has already reacted to or replied to (he reads both back from the channel).
 
 Each level is also rate-limited (for example, at `friendly`: at most one reply per channel per 30 minutes
 and 8 a day per server). The numbers are in `engagementPolicy.js`; they are first-release proposals, so

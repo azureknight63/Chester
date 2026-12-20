@@ -224,6 +224,17 @@ describe('readableText', () => {
     const text = await readableText(msg(guild, alex, `hey <@${BOT_ID}>   what is up`), BOT_ID, { names: new Map(), fetches: 0 });
     expect(text).toBe('hey what is up');
   });
+
+  test('a user the caller asks to hide shows as @someone, is never looked up, and is not added to the names; others are named as usual', async () => {
+    const guild = makeGuild({ fetchable: { [BEA_ID]: 'Beatrice the Fetchable' } });
+    const book = newNameBook();
+    const message = msg(guild, alex, `hi <@${BEA_ID}> and <@${ALEX_ID}>`, { mentions: [bea, alex] });
+    const text = await readableText(message, BOT_ID, book, { hide: (id) => id === BEA_ID });
+    expect(text).toBe('hi @someone and @Alex Egbert');
+    expect(guild.members.fetch).not.toHaveBeenCalledWith(BEA_ID);
+    expect(book.names.has(BEA_ID)).toBe(false);
+    expect(await readableText(message, BOT_ID, newNameBook())).toContain('@Bea');   // and without the option, she is named
+  });
 });
 
 describe('humanizeIds - safety net for the reply', () => {

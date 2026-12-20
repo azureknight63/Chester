@@ -217,6 +217,7 @@ discordClient.on('clientReady', () => {
 
 discordClient.on('messageCreate', async (message) => {
 	console.log("A message!");
+	let mentionDone = () => { };   // set once this turns out to be a mention (see below)
 	try {
 		if (message.author.bot) { return false; } // Do not respond to this bot's own messages. That would be silly.
 		if (message.mentions.everyone || message.content.includes('@everyone') || message.content.includes('@here')) {
@@ -244,7 +245,8 @@ discordClient.on('messageCreate', async (message) => {
 			});
 		}
 		if ((message.mentions.has(discordClient.user)) || (bot_Chester_rolename_used)) {
-			// Respond to the mention
+			// Respond to the mention. Unprompted engagement waits from now until the reply is sent.
+			mentionDone = engagementRunner.mentionTraffic.begin();
 			console.log('--- Message sent to AI... ---');
 			analytics.recordChat(message.guildId).catch(() => { });
 
@@ -273,7 +275,6 @@ discordClient.on('messageCreate', async (message) => {
 			}
 
 			let response = "";
-			const mentionDone = engagementRunner.mentionTraffic.begin();   // unprompted engagement waits while this is in flight
 			try {
 				response = await sendPromptToAI(fullPrompt, { names, botId: discordClient.user.id, callerName });
 			} catch (error) {
@@ -285,8 +286,6 @@ discordClient.on('messageCreate', async (message) => {
 					await message.reply("My apologies, but I'm a bit confused with what you were saying. Would you mind trying again?");
 				}
 				return;
-			} finally {
-				mentionDone();
 			}
 			console.log('--- RESPONSE FROM BOT ---');
 			console.log(response);
@@ -311,6 +310,8 @@ discordClient.on('messageCreate', async (message) => {
 		}
 	} catch (error) {
 		console.log("Error in LLM messaging: " + error);
+	} finally {
+		mentionDone();
 	}
 
 });

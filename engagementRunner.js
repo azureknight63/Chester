@@ -6,6 +6,9 @@
  * engagementPolicy.js; what he asks the model, and how its answer is read, is in
  * engagementJudge.js. This is the part that touches Discord and keeps time.
  *
+ * Words used below: a "look" is one pass over one channel (read it, ask the model once, act on
+ * the answer). A "reply" in the prose is what the policy calls the "chime" behaviour.
+ *
  * How it works, and what it deliberately does not do:
  *
  *   - A message only *marks* its channel as having had activity (ids and times, in memory). Nothing
@@ -13,24 +16,31 @@
  *     is not in an allowlisted channel, if its author is a bot or has opted out with /quiet, or if
  *     it is addressed to Chester (those are answered by the mention handler in chester.js).
  *   - A timer looks at the marked channels, one at a time. For a channel whose chatting has died
- *     down and which is due under its level's schedule, it reads the last dozen messages (one REST
- *     call), makes ONE model call and acts on the answer: a few emoji reactions, and perhaps one
- *     reply (a Discord reply to that message, which notifies nobody).
+ *     down (or has gone on for two minutes) and which is due under its level's schedule, it reads
+ *     the last dozen messages (one REST call), makes ONE model call and acts on the answer: a few
+ *     emoji reactions, and perhaps one reply (a Discord reply to that message, which notifies
+ *     nobody).
  *   - Mentions come first. Unprompted work uses Groq and Cerebras only, never OpenRouter and never
- *     a model that is resting; it waits while any mention is being answered; there is never more
- *     than one such call in flight; and after any failed call it pauses, for longer each time.
+ *     a model that is resting. It does not start while a mention is being handled (chester.js
+ *     counts a mention from the moment it is noticed until its reply is sent), and it looks again
+ *     just before calling the model; a call already in flight is not interrupted, so a mention
+ *     that arrives then can overlap it. There is never more than one such call in flight, and
+ *     after any failed call it pauses, for longer each time.
  *   - Because there is only ever one look at a time, "check the caps, then act, then count" cannot
  *     be raced by another look. The checks are repeated after the model has answered, since
  *     settings, quiet hours and opt-outs can change while it thinks.
+ *   - Private threads, and threads that are locked or archived, are left alone: an administrator
+ *     who listed a channel did not mean its private conversations.
  *
  * A restart forgets which messages he has already looked at, and the caps (see engagementPolicy.js).
- * He will not react twice to the same message, and a message older than MAX_TARGET_AGE_MS is never
- * answered, so the damage a restart can do is bounded.
+ * He will not react twice to the same message, nor reply twice to one he has already replied to
+ * (both are read back from Discord), and a message older than MAX_TARGET_AGE_MS is never answered,
+ * so the damage a restart can do is bounded.
  */
 
 'use strict';
 
-const { PermissionFlagsBits: Permission } = require('discord.js');
+const { PermissionFlagsBits: Permission, ChannelType, MessageFlags } = require('discord.js');
 const engagement = require('./engagement');
 const policy = require('./engagementPolicy');
 const judge = require('./engagementJudge');
@@ -38,6 +48,8 @@ const chatContext = require('./chatContext');
 
 /** Optional work uses only these, so it can never take OpenRouter's daily quota from people who mention him. */
 const PROACTIVE_PROVIDERS = Object.freeze(['groq', 'cerebras']);
+// max_tokens leaves room for a model that thinks before it answers (the answer itself is a few dozen
+// tokens); a lower temperature than a chat reply, so the answer stays in the JSON shape asked for.
 const LLM_OPTIONS = Object.freeze({ providers: PROACTIVE_PROVIDERS, skipResting: true, max_tokens: 1024, temperature: 0.7 });
 
 const TICK_MS = 30_000;                       // how often the timer looks at the marked channels
@@ -52,27 +64,35 @@ const BLOCKED_MS = 60 * 60_000;               // a channel where Discord refused
 const COMPLAINT_GAP_MS = 60 * 60_000;         // the same complaint is logged at most this often
 const MAX_COMPLAINTS_KEPT = 500;
 
-// Discord's refusals that mean "not here, not now" rather than "that one message is gone".
+// Discord's refusals that mean "not here, not now": the channel is left alone for BLOCKED_MS.
 const CHANNEL_REFUSED = new Set([
   50001,    // Missing Access
   50013,    // Missing Permissions
   50083,    // Thread is archived
   160002,   // Cannot reply without permission to read message history
+  160005,   // Thread is locked
+  10003,    // Unknown Channel
 ]);
-const MESSAGE_GONE = 10008;   // Unknown Message: deleted since it was read; nothing wrong with the channel
+// Refusals about one message only: nothing is wrong with the channel, so the look carries on.
+const MESSAGE_SKIPPED = new Set([
+  10008,    // Unknown Message: deleted since it was read
+  90001,    // Reaction blocked: that message's author has blocked him
+  30010,    // The message already has the most distinct reactions Discord allows
+]);
 
 // ---------------------------------------------------------------------------
 // Mentions have priority
 // ---------------------------------------------------------------------------
 
 /**
- * Counts the mention replies in progress. chester.js wraps each one in begin()/end(); unprompted
- * work does not start while the count is above zero.
+ * Counts the mentions being handled. chester.js calls begin() when it notices a mention and the
+ * function it returns when the reply has been sent; unprompted work does not start while the count
+ * is above zero.
  */
 function createTraffic() {
   let active = 0;
   return {
-    /** @returns {() => void} call it when the reply is done (calling it twice counts once) */
+    /** @returns {() => void} call it when the mention has been dealt with (calling it twice counts once) */
     begin() {
       active += 1;
       let ended = false;
@@ -92,20 +112,54 @@ const mentionTraffic = createTraffic();
 // Small helpers
 // ---------------------------------------------------------------------------
 
+/** Chester as a member of the guild (a user object when that is not cached). */
+const selfOf = (guild, client) => guild?.members?.me ?? client.user;
+
 /**
  * Whether a message is for Chester (or for everyone), and so not his to react to unprompted. When
  * it cannot be told, it counts as addressed to him: he stays out of it.
  */
 function isAddressed(message, client) {
-  const me = message.guild?.members?.me ?? client.user;
+  const me = selfOf(message.guild, client);
   if (!me || typeof message.mentions?.has !== 'function') return true;
   const content = typeof message.content === 'string' ? message.content : '';
   return message.mentions.has(me) || content.includes('@everyone') || content.includes('@here');
 }
 
+/** A message a person wrote: it has an author who is not a bot, and it is not a webhook post or a system message. */
+const isPerson = (message) => Boolean(message?.author) && !message.author.bot && !message.webhookId && !message.system;
+
+/** Threads he stays out of: private ones (the administrator listed the parent, not those), and locked or archived ones. */
+function offLimitsThread(channel) {
+  if (channel?.isThread?.() !== true) return false;
+  return channel.type === ChannelType.PrivateThread || channel.locked === true || channel.archived === true;
+}
+
 const isNewer = (id, than) => BigInt(id) > BigInt(than);
 
+/** The newest of some messages, by id (ids are snowflakes: later ones are bigger). */
+const newestId = (messages) => messages.reduce((best, m) => (best === null || isNewer(m.id, best) ? m.id : best), null);
+
+/** The first line of an error, cut short: enough to log, and never more of a message than that. */
 const firstLine = (err) => String(err?.message ?? err).split('\n')[0].slice(0, 200);
+
+/** How long unprompted work stays quiet after failed model calls: 5 minutes, doubling each time up to an hour. */
+function createBackoff() {
+  let stepMs = 0;
+  let until = 0;
+  return {
+    /** A call failed at time t. Returns the length of the pause that now begins. */
+    failed(t) {
+      stepMs = Math.min(stepMs ? stepMs * 2 : BACKOFF_START_MS, BACKOFF_MAX_MS);
+      until = t + stepMs;
+      return stepMs;
+    },
+    succeeded() {
+      stepMs = 0;
+    },
+    pausedAt: (t) => t < until,
+  };
+}
 
 // ---------------------------------------------------------------------------
 // The runner
@@ -116,7 +170,7 @@ const firstLine = (err) => String(err?.message ?? err).split('\n')[0].slice(0, 2
  * @param {object}   options.client                discord.js Client
  * @param {object}   [options.store]               engagement.js store (settings and opt-outs)
  * @param {object}   [options.governor]            engagementPolicy.js Governor (the caps)
- * @param {object}   [options.llm]                 llm.js (chat, isAvailable)
+ * @param {object}   [options.llm]                 llm.js (chat, isAvailable); the real one unless a test passes a fake
  * @param {Function} [options.enabled]             () => boolean: the ENGAGEMENT gate
  * @param {Function} [options.now]                 () => epoch milliseconds
  * @param {object}   [options.log]                 console-like: log, warn, error
@@ -134,18 +188,26 @@ function createRunner({
   traffic = mentionTraffic,
   onLlmCall = () => {},
 } = {}) {
-  // Channels that have had activity, by channel id. Only allowlisted channels ever get an entry, so
-  // this is bounded by the allowlists (and the threads under them, which are forgotten when idle).
-  //   governedId   the channel the allowlist and the caps are about (a thread counts as its parent)
+  // Channels that have had activity, by the id of the channel or thread the messages were in (the
+  // "watched" id). Only allowlisted channels ever get an entry, so this is bounded by the allowlists
+  // (and the threads under them, which are forgotten when idle). An entry holds:
+  //   guildId      the server
+  //   governedId   the channel the allowlist and the caps are about: the watched channel itself, or a
+  //                thread's parent. The caps and the schedule must always use this id and never the
+  //                watched one, or a thread would get caps of its own.
   //   firstAt      when the unseen activity began; newestAt: its latest message
-  //   dirty        there is activity he has not looked at
-  //   seenThrough  the newest message id he has already considered (never reacted or replied to again)
+  //   dirty        there is activity he has not looked at. onMessage sets it; a look clears it as it
+  //                begins (so a message that arrives during the look sets it again); a look that fails
+  //                before the model has answered sets it again, so the same messages are tried once more
+  //   seenThrough  the newest message id he has already considered, so that no message is acted on
+  //                twice. It advances once the model has answered (before its answer is acted on, so a
+  //                failure part-way never repeats a reaction). It does not advance when the read or the
+  //                model call fails, so those messages are judged next time.
   const channels = new Map();
-  const blockedUntil = new Map();
-  const complaints = new Map();
+  const blockedUntil = new Map();   // watched id -> until when Discord has told him to keep away
+  const complaints = new Map();     // what has been complained about, and when
+  const backoff = createBackoff();
   let busy = false;
-  let pausedUntil = 0;
-  let backoffMs = 0;
   let timer = null;
 
   /** Logs a warning, but the same one (by key) only once an hour. */
@@ -161,10 +223,11 @@ function createRunner({
   /** A message arrived. Cheap, and it remembers nothing about what was said. */
   function onMessage(message) {
     try {
-      if (!enabled() || !message.guildId || message.author?.bot || message.webhookId || message.system) return;
+      if (!enabled() || !message.guildId || !isPerson(message)) return;
       if (isAddressed(message, client)) return;
       const guild = store.getGuild(message.guildId);
       if (!policy.levelAllows(guild.level, 'react')) return;   // every level that does anything includes reacting
+      if (offLimitsThread(message.channel)) return;
       const info = policy.channelInfo(message.channel);
       if (policy.channelVerdict(guild, info) !== null) return;
       if (store.isOptedOut(message.author.id)) return;
@@ -211,102 +274,121 @@ function createRunner({
     }
   }
 
-  /** What he may do in a channel right now: the policy, and what Discord has given him the permissions for. */
-  function abilities(channel, entry, guild, t) {
-    const info = policy.channelInfo(channel);
-    const allowed = (behaviour) => policy.decide({
-      enabled: enabled(), guild, guildId: entry.guildId, channel: info, behaviour, governor, date: new Date(t),
-    }).ok;
-    const permissions = channel.permissionsFor?.(channel.guild?.members?.me ?? client.user);
-    const has = (...flags) => permissions?.has(flags) === true;
-    const reading = [Permission.ViewChannel, Permission.ReadMessageHistory];
-    return {
-      react: allowed('react') && has(...reading, Permission.AddReactions),
-      chime: allowed('chime') && has(...reading, info.isThread ? Permission.SendMessagesInThreads : Permission.SendMessages),
-    };
-  }
-
-  /** The channel that has waited longest and is ready to be looked at, or null. */
-  function nextDue(t) {
-    const waiting = [...channels.entries()].filter(([, e]) => e.dirty).sort(([, a], [, b]) => a.firstAt - b.firstAt);
-    for (const [channelId, entry] of waiting) {
-      const chatting = t - entry.newestAt < SETTLE_MS && t - entry.firstAt < SETTLE_LIMIT_MS;
-      if (chatting || (blockedUntil.get(channelId) ?? 0) > t) continue;
-      if (t - entry.newestAt > MAX_TARGET_AGE_MS) {
-        entry.dirty = false;   // everything there is too old to answer
-        continue;
-      }
-      const channel = client.channels.cache.get(channelId);
-      if (!channel) {
-        channels.delete(channelId);
-        continue;
-      }
-      const guild = store.getGuild(entry.guildId);
-      if (!governor.evaluationDue({ channelId: entry.governedId, level: guild.level }, t)) continue;
-      const can = abilities(channel, entry, guild, t);
-      if (can.react || can.chime) return { channelId, channel, entry, can };
-    }
-    return null;
-  }
-
-  // -- 3. looking at one channel ----------------------------------------------
-
-  /** Handles a refusal from Discord. Returns true when nothing more should be tried in this look. */
-  function refused(channelId, err, t) {
-    const code = Number(err?.code);
-    if (code === MESSAGE_GONE) return false;
-    if (CHANNEL_REFUSED.has(code)) {
-      blockedUntil.set(channelId, t + BLOCKED_MS);
-      complain(`refused:${channelId}:${code}`, `[Engagement] Discord refused an action in channel ${channelId} (code ${code}); leaving it alone for an hour.`, t);
-      return true;
-    }
-    complain(`failed:${channelId}`, `[Engagement] An action in channel ${channelId} failed: ${firstLine(err)}`, t);
-    return true;
-  }
-
-  /** A model call failed: say so, and stay quiet for longer each time in a row. */
-  function modelFailed(err, entry, t) {
-    onLlmCall(false);
-    backoffMs = Math.min(backoffMs ? backoffMs * 2 : BACKOFF_START_MS, BACKOFF_MAX_MS);
-    pausedUntil = t + backoffMs;
-    entry.dirty = true;   // judge the same messages when he is back, if they are still fresh enough
-    log.warn(`[Engagement] The model call failed, so no unprompted activity for ${Math.round(backoffMs / 60_000)} min: ${firstLine(err)}`);
-    return 'model-failed';
-  }
-
-  /** The recent messages as the model will see them: people only, nobody opted out, nothing addressed to him. */
-  async function readChannel(channel, entry, t) {
-    const fetched = await channel.messages.fetch({ limit: FETCH_LIMIT });
-    const sorted = [...fetched.values()].sort((a, b) => a.createdTimestamp - b.createdTimestamp);
-    const book = chatContext.newNameBook({ canFetch: false });
-    const botId = client.user?.id;
-    const rows = [];
-    for (const message of sorted) {
-      if (!message.author || message.author.bot || message.webhookId || message.system) continue;
-      if (isAddressed(message, client) || store.isOptedOut(message.author.id)) continue;
-      const text = await chatContext.readableText(message, botId, book);
-      if (!text) continue;   // attachments, embeds or stickers with no text
-      const name = await chatContext.displayNameOf(message.guild, message.author, message.member, book, { canFetch: false });
-      const unseen = entry.seenThrough === null || isNewer(message.id, entry.seenThrough);
-      const mine = message.reactions?.cache?.some?.((reaction) => reaction.me) === true;
-      rows.push({ message, name, text, fresh: unseen && !mine && t - message.createdTimestamp < MAX_TARGET_AGE_MS });
-    }
-    return { rows, book, botId, newestId: sorted.at(-1)?.id ?? null };
-  }
-
-  /** Carries out the model's answer, checking everything again first. Returns what was done. */
-  async function act(channelId, channel, entry, fresh, judgement, { book, botId }) {
-    const where = { guildId: entry.guildId, channelId: entry.governedId };
-    const mayNow = (behaviour) => policy.decide({
+  /** Whether the policy lets him do something here at time t, going by the settings as they are right now. */
+  function allowedNow(behaviour, channel, entry, t) {
+    if (offLimitsThread(channel)) return false;
+    return policy.decide({
       enabled: enabled(),
       guild: store.getGuild(entry.guildId),
       guildId: entry.guildId,
       channel: policy.channelInfo(channel),
       behaviour,
       governor,
-      date: new Date(now()),
+      date: new Date(t),
     }).ok;
+  }
+
+  /** What he may do in a channel right now: the policy, and what Discord has given him the permissions for. */
+  function abilities(channel, entry, t) {
+    const permissions = channel.permissionsFor?.(selfOf(channel.guild, client));
+    const has = (...flags) => permissions?.has(flags) === true;
+    const reading = [Permission.ViewChannel, Permission.ReadMessageHistory];
+    const writing = policy.channelInfo(channel).isThread ? Permission.SendMessagesInThreads : Permission.SendMessages;
+    return {
+      react: allowedNow('react', channel, entry, t) && has(...reading, Permission.AddReactions),
+      chime: allowedNow('chime', channel, entry, t) && has(...reading, writing),
+    };
+  }
+
+  /** The channel that has waited longest and is ready to be looked at, or null. */
+  function nextDue(t) {
+    const waiting = [...channels.entries()].filter(([, e]) => e.dirty).sort(([, a], [, b]) => a.firstAt - b.firstAt);
+    for (const [watchedId, entry] of waiting) {
+      const chatting = t - entry.newestAt < SETTLE_MS && t - entry.firstAt < SETTLE_LIMIT_MS;
+      if (chatting || (blockedUntil.get(watchedId) ?? 0) > t) continue;
+      if (t - entry.newestAt > MAX_TARGET_AGE_MS) {
+        entry.dirty = false;   // everything there is too old to answer
+        continue;
+      }
+      const channel = client.channels.cache.get(watchedId);
+      if (!channel) {
+        channels.delete(watchedId);
+        continue;
+      }
+      const level = store.getGuild(entry.guildId).level;
+      if (!governor.evaluationDue({ channelId: entry.governedId, level }, t)) continue;
+      const can = abilities(channel, entry, t);
+      if (can.react || can.chime) return { watchedId, channel, entry, can };
+    }
+    return null;
+  }
+
+  // -- 3. looking at one channel ----------------------------------------------
+
+  /**
+   * Deals with a Discord action that failed. Returns true when nothing more should be tried in this
+   * look: a message that is gone (or will not take a reaction) is skipped and the look carries on; a
+   * refusal means "not in this channel for a while"; anything else is logged, at most once an hour.
+   */
+  function actionFailed(watchedId, err, t) {
+    const code = Number(err?.code);
+    if (MESSAGE_SKIPPED.has(code)) return false;
+    if (CHANNEL_REFUSED.has(code)) {
+      blockedUntil.set(watchedId, t + BLOCKED_MS);
+      complain(`refused:${watchedId}:${code}`, `[Engagement] Discord refused an action in channel ${watchedId} (code ${code}); leaving it alone for an hour.`, t);
+      return true;
+    }
+    complain(`failed:${watchedId}`, `[Engagement] An action in channel ${watchedId} failed: ${firstLine(err)}`, t);
+    return true;
+  }
+
+  /** A model call failed: say so, and stay quiet for longer each time in a row. */
+  function modelFailed(err, entry) {
+    onLlmCall(false);
+    const pauseMs = backoff.failed(now());   // from the failure, not from when the look began
+    entry.dirty = true;   // judge the same messages when he is back, if they are still fresh enough
+    log.warn(`[Engagement] The model call failed, so no unprompted activity for ${Math.round(pauseMs / 60_000)} min: ${firstLine(err)}`);
+    return 'model-failed';
+  }
+
+  /**
+   * The recent messages as the model will see them: people only, nobody opted out, nothing addressed
+   * to him. `fresh` marks the ones he may respond to: not seen before, not already reacted to or
+   * replied to by him, and not too old.
+   */
+  async function readChannel(channel, entry, t) {
+    const fetched = await channel.messages.fetch({ limit: FETCH_LIMIT });
+    const sorted = [...fetched.values()].sort((a, b) => a.createdTimestamp - b.createdTimestamp);
+    const book = chatContext.newNameBook({ canFetch: false });   // names already known, and no REST calls for the rest
+    const botId = client.user?.id;
+    // What he has already replied to (a restart forgets his own record; Discord keeps the replies).
+    const answered = new Set(sorted
+      .filter((m) => botId && m.author?.id === botId && m.reference?.messageId)
+      .map((m) => String(m.reference.messageId)));
+    const rows = [];
+    for (const message of sorted) {
+      if (!isPerson(message) || isAddressed(message, client) || store.isOptedOut(message.author.id)) continue;
+      // Somebody who opted out is not named to the model either, even when someone else mentions them.
+      const text = await chatContext.readableText(message, botId, book, { hide: (id) => store.isOptedOut(id) });
+      if (!text) continue;   // attachments, embeds or stickers with no text
+      const name = await chatContext.displayNameOf(message.guild, message.author, message.member, book);
+      const unseen = entry.seenThrough === null || isNewer(message.id, entry.seenThrough);
+      const handled = answered.has(String(message.id)) || message.reactions?.cache?.some?.((reaction) => reaction.me) === true;
+      rows.push({ message, name, text, fresh: unseen && !handled && t - message.createdTimestamp < MAX_TARGET_AGE_MS });
+    }
+    return { rows, book, botId, newestId: newestId(sorted) };
+  }
+
+  /**
+   * Carries out the model's answer, checking everything again first. Returns what was done.
+   * `fresh` is what the model was shown as the numbered messages, so its numbers (checked against
+   * fresh.length by parseJudgement) always point at one of them.
+   */
+  async function act({ watchedId, channel, entry, fresh, judgement, book, botId }) {
+    const where = { guildId: entry.guildId, channelId: entry.governedId };
+    const mayNow = (behaviour) => allowedNow(behaviour, channel, entry, now());
     const done = { reactions: 0, replied: false };
+    let stopped = false;
 
     for (const { index, emoji } of judgement.reactions) {
       if (!mayNow('react')) break;
@@ -317,21 +399,30 @@ function createRunner({
         governor.record('react', where, now());
         done.reactions += 1;
       } catch (err) {
-        if (refused(channelId, err, now())) break;
+        if (actionFailed(watchedId, err, now())) {
+          stopped = true;
+          break;
+        }
       }
     }
 
-    if (judgement.reply) {
+    if (judgement.reply && !stopped) {
       const { message, name } = fresh[judgement.reply.index - 1];
       const text = judge.cleanReply(judgement.reply.text, { names: book.names, botId, callerName: name });
       if (text && !store.isOptedOut(message.author.id) && mayNow('chime')) {
         try {
-          // A reply to that message that notifies nobody, and that is not posted at all if the message is gone.
-          await message.reply({ content: text, allowedMentions: { parse: [], repliedUser: false }, failIfNotExists: true });
+          // A reply to that message that notifies nobody, with no link preview, and that is not
+          // posted at all if the message is gone.
+          await message.reply({
+            content: text,
+            allowedMentions: { parse: [], repliedUser: false },
+            flags: MessageFlags.SuppressEmbeds,
+            failIfNotExists: true,
+          });
           governor.record('chime', where, now());
           done.replied = true;
         } catch (err) {
-          refused(channelId, err, now());
+          actionFailed(watchedId, err, now());
         }
       }
     }
@@ -339,7 +430,7 @@ function createRunner({
   }
 
   /** One look at one channel: read, ask the model once, act. */
-  async function evaluate({ channelId, channel, entry, can }, t) {
+  async function evaluate({ watchedId, channel, entry, can }, t) {
     // The pause comes first: whatever happens next, this channel is not looked at again before it has passed.
     governor.markEvaluated({ channelId: entry.governedId }, t);
     entry.dirty = false;
@@ -348,13 +439,15 @@ function createRunner({
     try {
       reading = await readChannel(channel, entry, t);
     } catch (err) {
-      refused(channelId, err, t);
+      if (!CHANNEL_REFUSED.has(Number(err?.code))) entry.dirty = true;   // trouble that may pass: try these messages again
+      actionFailed(watchedId, err, now());
       return 'read-failed';
     }
     const fresh = reading.rows.filter((row) => row.fresh);
-    if (fresh.length === 0) {
-      entry.seenThrough = reading.newestId ?? entry.seenThrough;
-      return 'nothing-new';
+    if (fresh.length === 0) return 'nothing-new';   // nothing there that he has not dealt with, or that is not too old
+    if (traffic.active() > 0) {   // someone mentioned him while he was reading: they come first
+      entry.dirty = true;
+      return 'mention';
     }
 
     const prompt = judge.buildPrompt({
@@ -369,20 +462,20 @@ function createRunner({
     try {
       result = await llm.chat(prompt, { ...LLM_OPTIONS });
     } catch (err) {
-      return modelFailed(err, entry, t);
+      return modelFailed(err, entry);
     }
     onLlmCall(true, result.model);
-    backoffMs = 0;
+    backoff.succeeded();
     entry.seenThrough = reading.newestId ?? entry.seenThrough;
 
     const judgement = judge.parseJudgement(result.text, { count: fresh.length, canReact: can.react, canReply: can.chime });
     if (!judgement.readable) {
-      complain(`unreadable:${channelId}`, `[Engagement] The model's answer for channel ${channelId} could not be read; doing nothing.`, t);
+      complain(`unreadable:${watchedId}`, `[Engagement] The model's answer for channel ${watchedId} could not be read; doing nothing.`, t);
       return 'unreadable';
     }
-    const done = await act(channelId, channel, entry, fresh, judgement, reading);
+    const done = await act({ watchedId, channel, entry, fresh, judgement, book: reading.book, botId: reading.botId });
     if (done.reactions || done.replied) {
-      log.log(`[Engagement] Channel ${channelId}: ${policy.plural(done.reactions, 'reaction')}${done.replied ? ' and a reply' : ''}.`);
+      log.log(`[Engagement] Channel ${watchedId}: ${policy.plural(done.reactions, 'reaction')}${done.replied ? ' and a reply' : ''}.`);
       return 'acted';
     }
     return 'said-nothing';
@@ -392,7 +485,10 @@ function createRunner({
 
   /**
    * One turn of the timer: look at the channel that has waited longest, if any is ready and nothing
-   * stands in the way. Never overlaps with itself. Resolves to a short word for what happened.
+   * stands in the way. Never overlaps with itself. Resolves to a short word for what happened (the
+   * timer ignores it; the tests read it).
+   *
+   * @returns {Promise<'disabled'|'busy'|'mention'|'paused'|'no-model'|'nothing-due'|'read-failed'|'nothing-new'|'model-failed'|'unreadable'|'acted'|'said-nothing'>}
    */
   async function tick() {
     if (!enabled()) return 'disabled';
@@ -401,9 +497,12 @@ function createRunner({
     try {
       if (traffic.active() > 0) return 'mention';
       const t = now();
-      if (t < pausedUntil) return 'paused';
+      if (backoff.pausedAt(t)) return 'paused';
       forgetStale(t);
-      if (!llm.isAvailable({ providers: PROACTIVE_PROVIDERS })) return 'no-model';
+      if (!llm.isAvailable({ providers: PROACTIVE_PROVIDERS })) {
+        complain('no-model', '[Engagement] No Groq or Cerebras model is ready (no key, or all of them resting), so no unprompted activity for now.', t);
+        return 'no-model';
+      }
       const next = nextDue(t);
       return next ? await evaluate(next, t) : 'nothing-due';
     } finally {
@@ -430,8 +529,8 @@ function createRunner({
     tick,
     start,
     stop,
-    /** For tests and diagnostics: how many channels are being watched, and whether unprompted work is paused. */
-    status: () => ({ watching: channels.size, waiting: [...channels.values()].filter((e) => e.dirty).length, paused: now() < pausedUntil }),
+    /** For the tests: how many channels are being watched, how many have unseen activity, and whether unprompted work is paused. */
+    status: () => ({ watching: channels.size, waiting: [...channels.values()].filter((e) => e.dirty).length, paused: backoff.pausedAt(now()) }),
   };
 }
 
@@ -443,6 +542,7 @@ module.exports = {
   SETTLE_LIMIT_MS,
   FETCH_LIMIT,
   MAX_TARGET_AGE_MS,
+  IDLE_FORGET_MS,
   BACKOFF_START_MS,
   BACKOFF_MAX_MS,
   BLOCKED_MS,

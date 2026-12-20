@@ -60,17 +60,20 @@ async function displayNameOf(guild, user, knownMember, book, { canFetch = true }
 /**
  * A message's text as a person would read it: Chester's own mention removed,
  * other users' mentions as @Name, roles/channels/emoji by name, no raw ids.
+ * `hide(id)` may name users who must not be named (they show as @someone).
  */
-async function readableText(msg, botId, book) {
+async function readableText(msg, botId, book, { hide = () => false } = {}) {
   let text = msg.content ?? '';
   if (botId) text = text.replace(new RegExp(`<@!?${botId}>`, 'g'), ' ');
 
   const ids = [...new Set([...text.matchAll(USER_MENTION)].map((m) => m[1]))];
   for (const id of ids) {
     const user = msg.mentions?.users?.get(id);
-    const name = user
-      ? await displayNameOf(msg.guild, user, msg.mentions?.members?.get(id), book)
-      : (book.names.get(id) ?? 'someone');
+    const name = hide(id)
+      ? 'someone'
+      : user
+        ? await displayNameOf(msg.guild, user, msg.mentions?.members?.get(id), book)
+        : (book.names.get(id) ?? 'someone');
     text = text.replaceAll(new RegExp(`<@!?${id}>`, 'g'), `@${name}`);
   }
 

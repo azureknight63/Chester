@@ -33,7 +33,7 @@ const REACTION_EMOJI = Object.freeze([
   '🌟', '📚', '☕', '🍻', '🍷', '🎩', '🕯️', '🤝', '🙏', '🏰', '🐉', '🌹',
 ]);
 
-const withoutVariationSelector = (text) => text.replace(/️/g, '');
+const withoutVariationSelector = (text) => text.replace(/\uFE0F/g, '');
 const EMOJI_BY_BARE_FORM = new Map(REACTION_EMOJI.map((emoji) => [withoutVariationSelector(emoji), emoji]));
 
 /** The allowed emoji a model's answer means (it may leave off the invisible variation selector), or null. */
@@ -46,9 +46,16 @@ function canonicalEmoji(value) {
 // The question
 // ---------------------------------------------------------------------------
 
-/** One line of text: no line breaks (so a message cannot forge another one), trimmed and cut. */
+/**
+ * One line of text: no line breaks of any kind (so a message cannot forge another one), no invisible
+ * formatting or bidirectional-control characters, trimmed and cut.
+ */
 function tidy(value, max) {
-  return String(value ?? '').replace(/\s+/g, ' ').trim().slice(0, max);
+  return String(value ?? '')
+    .replace(/\p{Cf}/gu, '')
+    .replace(/[\s\u0085\p{Cc}]+/gu, ' ')
+    .trim()
+    .slice(0, max);
 }
 
 /** A name as it appears in front of a message. The characters that frame a line are taken out of it. */
@@ -172,15 +179,32 @@ function parseJudgement(text, { count, canReact = true, canReply = true }) {
   return { readable: true, reactions, reply };
 }
 
-// Anything that looks like a link or an invite. A reply to a conversation has no need of one, and
-// this is the shape of the damage a message that talks the model round could do.
-const LINK_LIKE = /(?:https?:|www\.|discord\.gg|discord(?:app)?\.com|\b[a-z0-9-]+\.(?:com|net|org|io|gg|ly|co|me|xyz|app|dev|info|link|tk)\b)/i;
+// Anything that looks like a link, an invite or a web address (discord.gg/x, www.x.org and free-nitro.shop
+// are all just "name.ending"). A reply to a conversation has no need of one, and this is the shape of
+// the damage a message that talks the model round could do. It is checked on a plainer copy of the
+// text (see looksLikeLink), and it is deliberately jumpy: a reply that trips it is simply not posted.
+const LINK_SCHEME = /https?:/i;
+const WEB_ADDRESS = /[\p{L}\p{N}-]+(?:\.|\[\.\]|\(\.\))\p{L}{2,}/u;   // name.ending, with the dot written plainly or in brackets
+
+/**
+ * Whether text looks like it holds a link or a web address, however it is spelled: fullwidth or
+ * look-alike forms are folded to plain ones, invisible characters and backslashes are dropped first.
+ */
+function looksLikeLink(text) {
+  const plain = text.normalize('NFKC').replace(/[\p{Cf}\\]/gu, '');
+  return LINK_SCHEME.test(plain) || WEB_ADDRESS.test(plain);
+}
+
+// Characters that hide or reorder text (zero-width and bidirectional controls). The zero-width joiner
+// is left in, because emoji such as family or profession sequences are built with it.
+const HIDING_CHARS = /[\u200B\u200C\u200E\u200F\u202A-\u202E\u2060-\u2064\u2066-\u2069\uFEFF]/g;
 
 /**
  * The text of a reply, made safe to post, or null if it should not be posted at all.
- * Ids the model wrote are turned back into names, `@everyone` and `@here` are broken (the
- * message is also sent so that nothing notifies anyone), a leading "Chester:" label or
- * "[2]" marker is dropped, and a reply with a link in it, or one that is empty or too long, is refused.
+ * Ids the model wrote are turned back into names, characters that hide or reorder text are dropped,
+ * `@everyone` and `@here` are broken (the message is also sent so that nothing notifies anyone), a
+ * leading "Chester:" label or "[2]" marker is dropped, and a reply with a link or web address in
+ * it, or one that is empty or too long, is refused.
  *
  * @param {string} text
  * @param {{ names?: Map<string, string>, botId?: string, callerName?: string }} [ctx]  As for chatContext.humanizeIds
@@ -189,11 +213,12 @@ const LINK_LIKE = /(?:https?:|www\.|discord\.gg|discord(?:app)?\.com|\b[a-z0-9-]
 function cleanReply(text, ctx = {}) {
   if (typeof text !== 'string') return null;
   const cleaned = cleanMessageContent(chatContext.humanizeIds(text, ctx))
-    .replace(/@(everyone|here)/gi, `@${ZERO_WIDTH_SPACE}$1`)
-    .replace(/\s+/g, ' ')
+    .replace(HIDING_CHARS, '')
+    .replace(/[\s\u0085]+/g, ' ')
     .trim()
-    .replace(/^(?:(?:Chester|G\.?\s?K\.?\s?Chesterton)\s*:\s*|\[\d{1,3}\]\s*|#+\s*)+/i, '');
-  if (!cleaned || cleaned.length > MAX_REPLY_CHARS || LINK_LIKE.test(cleaned)) return null;
+    .replace(/^(?:(?:Chester|G\.?\s?K\.?\s?Chesterton)\s*:\s*|\[\d{1,3}\]\s*|#+\s*)+/i, '')
+    .replace(/@(everyone|here)/gi, `@${ZERO_WIDTH_SPACE}$1`);   // last, so nothing above can strip the break
+  if (!cleaned || cleaned.length > MAX_REPLY_CHARS || looksLikeLink(cleaned)) return null;
   return cleaned;
 }
 

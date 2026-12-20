@@ -1,5 +1,6 @@
 'use strict';
 
+const { PermissionFlagsBits, MessageFlags } = require('discord.js');
 const engagement = require('../engagement');
 const policy = require('../engagementPolicy');
 const runnerModule = require('../engagementRunner');
@@ -40,7 +41,7 @@ function makeWorld({ level = 'friendly', listed = true, hours, permissions = tru
   if (listed) store.addChannel(GUILD_ID, CHANNEL_ID);
   if (hours) store.setHours(GUILD_ID, hours);
 
-  const guild = { id: GUILD_ID, members: { me: { displayName: 'Chester' }, cache: new Map(), fetch: jest.fn() } };
+  const guild = { id: GUILD_ID, members: { me: { id: BOT_ID, displayName: 'Chester' }, cache: new Map(), fetch: jest.fn() } };
   const history = [];   // what channel.messages.fetch returns
   const channel = {
     id: CHANNEL_ID, guild, guildId: GUILD_ID, name: 'general', topic, nsfw, parentId: null, type: 0,
@@ -64,7 +65,7 @@ function makeWorld({ level = 'friendly', listed = true, hours, permissions = tru
     const message = {
       id: newId(), guildId: GUILD_ID, guild, channel: to, author, member: null, content, system: false, webhookId: null,
       createdTimestamp: t - ageMs,
-      mentions: { has: jest.fn(() => mentionsMe), users: new Map(), members: new Map() },
+      mentions: { has: jest.fn((who) => mentionsMe && who?.id === BOT_ID), users: new Map(), members: new Map() },
       reactions: { cache: { some: () => false } },
       react: jest.fn(async () => {}),
       reply: jest.fn(async () => ({})),
@@ -86,6 +87,28 @@ function makeWorld({ level = 'friendly', listed = true, hours, permissions = tru
   const settle = () => advance(SETTLE_MS + 1_000);
   return { t: () => t, advance, settle, log, store, guild, channel, client, governor, llm, traffic, onLlmCall, runner, say, arrives, answers, history };
 }
+
+/** A public thread under the world's channel, with a history of its own. */
+function addThread(w, extra = {}) {
+  const history = [];
+  const thread = {
+    ...w.channel, id: THREAD_ID, parentId: CHANNEL_ID, parent: { nsfw: false, topic: 'The parent topic' }, name: 'a thread',
+    nsfw: undefined, topic: undefined, type: 11, locked: false, archived: false, isThread: () => true,
+    permissionsFor: jest.fn(() => ({ has: jest.fn(() => true) })),
+    messages: { fetch: jest.fn(async () => new Map(history.map((m) => [m.id, m]))) },
+    ...extra,
+  };
+  w.client.channels.cache.set(THREAD_ID, thread);
+  const arrivesIn = (author, content, options) => {
+    const message = w.say(author, content, { ...options, to: thread });
+    history.push(message);
+    w.runner.onMessage(message);
+    return message;
+  };
+  return { thread, arrivesIn };
+}
+
+const sortedFlags = (flags) => flags.map(String).sort();
 
 const promptOf = (world, call = 0) => world.llm.chat.mock.calls[call][0];
 const userPromptOf = (world, call = 0) => promptOf(world, call)[1].content;
@@ -160,6 +183,53 @@ describe('noticing messages (onMessage)', () => {
     expect(await w.runner.tick()).toBe('nothing-due');
   });
 
+  test('a message with no author is ignored quietly', () => {
+    const w = makeWorld();
+    w.runner.onMessage({ ...w.say(alex, 'hi'), author: undefined });
+    expect(w.runner.status().watching).toBe(0);
+    expect(w.log.error).not.toHaveBeenCalled();
+  });
+
+  test('a public thread is watched; a private, locked or archived one is left alone', () => {
+    const open = makeWorld();
+    addThread(open).arrivesIn(alex, 'in the open');
+    expect(open.runner.status().watching).toBe(1);
+
+    for (const [name, extra] of [['private', { type: 12 }], ['locked', { locked: true }], ['archived', { archived: true }]]) {
+      const w = makeWorld();
+      addThread(w, extra).arrivesIn(alex, `in a ${name} thread`);
+      expect(w.runner.status().watching).toBe(0);
+    }
+  });
+
+  test('a thread that is locked after it was noticed is not looked at', async () => {
+    const w = makeWorld();
+    const { thread, arrivesIn } = addThread(w);
+    arrivesIn(alex, 'hi');
+    thread.locked = true;
+    w.settle();
+    expect(await w.runner.tick()).toBe('nothing-due');
+    expect(w.llm.chat).not.toHaveBeenCalled();
+  });
+
+  test('in a thread he asks for the thread permission, and what he does counts against the parent channel', async () => {
+    const w = makeWorld();
+    const { thread, arrivesIn } = addThread(w);
+    const asked = [];
+    thread.permissionsFor.mockImplementation(() => ({ has: (flags) => { asked.push(flags); return true; } }));
+    const record = jest.spyOn(w.governor, 'record');
+    const m = arrivesIn(alex, 'hi');
+    w.answers({ reactions: [{ message: 1, emoji: '👍' }], reply: { to: 1, text: 'Good day.' } });
+    w.settle();
+    expect(await w.runner.tick()).toBe('acted');
+    expect(m.react).toHaveBeenCalledTimes(1);
+    expect(m.reply).toHaveBeenCalledTimes(1);
+
+    const { ViewChannel, ReadMessageHistory, AddReactions, SendMessagesInThreads } = PermissionFlagsBits;
+    expect(asked.map(sortedFlags)).toEqual([sortedFlags([ViewChannel, ReadMessageHistory, AddReactions]), sortedFlags([ViewChannel, ReadMessageHistory, SendMessagesInThreads])]);
+    expect(record.mock.calls.map(([behaviour, where]) => [behaviour, where.channelId])).toEqual([['react', CHANNEL_ID], ['chime', CHANNEL_ID]]);
+  });
+
   test('a failing store never throws out of the gateway handler', () => {
     const w = makeWorld();
     w.store.getGuild = () => { throw new Error('disk on fire'); };
@@ -177,8 +247,9 @@ describe('when he looks (tick)', () => {
     expect(w.channel.messages.fetch).not.toHaveBeenCalled();
 
     w.advance(2_000);
-    expect(await w.runner.tick()).not.toBe('nothing-due');
+    expect(await w.runner.tick()).toBe('said-nothing');
     expect(w.channel.messages.fetch).toHaveBeenCalledTimes(1);
+    expect(w.channel.messages.fetch).toHaveBeenCalledWith({ limit: 12 });   // the last dozen, in one request
 
     // A channel that never goes quiet is still looked at, once its chat has gone on for SETTLE_LIMIT_MS.
     const busy = makeWorld();
@@ -190,7 +261,7 @@ describe('when he looks (tick)', () => {
     }
     busy.advance(10_000);
     busy.arrives(bea, 'and more');
-    expect(await busy.runner.tick()).not.toBe('nothing-due');
+    expect(await busy.runner.tick()).toBe('said-nothing');
   });
 
   test('never while a mention is being answered, and then straight away once it is done', async () => {
@@ -202,8 +273,27 @@ describe('when he looks (tick)', () => {
     expect(w.llm.isAvailable).not.toHaveBeenCalled();
     expect(w.channel.messages.fetch).not.toHaveBeenCalled();
     done();
-    expect(await w.runner.tick()).not.toBe('mention');
+    expect(await w.runner.tick()).toBe('said-nothing');
     expect(w.channel.messages.fetch).toHaveBeenCalledTimes(1);
+  });
+
+  test('a mention that arrives while he is reading comes first: no model call, and the messages wait', async () => {
+    const w = makeWorld();
+    w.arrives(alex, 'hi');
+    let done;
+    w.channel.messages.fetch.mockImplementationOnce(async () => {
+      done = w.traffic.begin();   // someone mentions him just as he reads
+      return new Map(w.history.map((m) => [m.id, m]));
+    });
+    w.settle();
+    expect(await w.runner.tick()).toBe('mention');
+    expect(w.llm.chat).not.toHaveBeenCalled();
+    expect(w.runner.status().waiting).toBe(1);
+
+    done();
+    w.advance(policy.rulesFor('friendly').evalEveryMs);
+    expect(await w.runner.tick()).toBe('said-nothing');
+    expect(w.llm.chat).toHaveBeenCalledTimes(1);
   });
 
   test('only one look at a time: a tick that arrives while another is mid-way does nothing', async () => {
@@ -218,7 +308,7 @@ describe('when he looks (tick)', () => {
     release();
     await first;
     expect(w.llm.chat).toHaveBeenCalledTimes(1);
-    expect(await w.runner.tick()).not.toBe('busy');
+    expect(await w.runner.tick()).toBe('nothing-due');   // that look has been made; nothing else is waiting
   });
 
   test('not when no allowed provider has a model to offer right now', async () => {
@@ -229,6 +319,21 @@ describe('when he looks (tick)', () => {
     expect(await w.runner.tick()).toBe('no-model');
     expect(w.channel.messages.fetch).not.toHaveBeenCalled();
     expect(w.llm.isAvailable).toHaveBeenCalledWith({ providers: ['groq', 'cerebras'] });
+  });
+
+  test('"no model" is said once an hour, not at every tick', async () => {
+    const w = makeWorld();
+    w.arrives(alex, 'hi');
+    w.settle();
+    w.llm.isAvailable.mockReturnValue(false);
+    for (let i = 0; i < 3; i++) {
+      expect(await w.runner.tick()).toBe('no-model');
+      w.advance(30_000);
+    }
+    expect(w.log.warn).toHaveBeenCalledTimes(1);
+    w.advance(61 * MINUTE);
+    await w.runner.tick();
+    expect(w.log.warn).toHaveBeenCalledTimes(2);
   });
 
   test('does nothing, and says so, when the gate is off', async () => {
@@ -250,24 +355,28 @@ describe('when he looks (tick)', () => {
     w.arrives(bea, 'three');
     w.settle();
     expect(w.channel.messages.fetch).toHaveBeenCalledTimes(1);
-    expect(await w.runner.tick()).not.toBe('nothing-due');
+    expect(await w.runner.tick()).toBe('said-nothing');
     expect(w.channel.messages.fetch).toHaveBeenCalledTimes(2);
   });
 
-  test('the channel that has waited longest goes first', async () => {
+  test('the channel that has waited longest goes first, whatever order the channels were first noticed in', async () => {
     const w = makeWorld();
     const second = { ...w.channel, id: '400000000000000002', messages: { fetch: jest.fn(async () => new Map()) } };
     w.client.channels.cache.set(second.id, second);
     w.store.addChannel(GUILD_ID, second.id);
-    w.runner.onMessage(w.say(alex, 'later', { to: second }));
+    w.arrives(alex, 'noticed first, in the main channel');
     w.advance(5_000);
-    w.arrives(bea, 'sooner');   // a different channel, marked later
+    w.runner.onMessage(w.say(bea, 'noticed a little later, in the other', { to: second }));
+    w.settle();
+    await w.runner.tick();   // the main channel has waited longer
+    expect(w.channel.messages.fetch).toHaveBeenCalledTimes(1);
+    expect(second.messages.fetch).not.toHaveBeenCalled();
+
+    w.advance(policy.rulesFor('friendly').evalEveryMs);
+    w.arrives(alex, 'and now the main channel again');   // so now the other one has waited longer, though it was entered second
     w.settle();
     await w.runner.tick();
     expect(second.messages.fetch).toHaveBeenCalledTimes(1);
-    expect(w.channel.messages.fetch).not.toHaveBeenCalled();
-    w.advance(0);
-    await w.runner.tick();
     expect(w.channel.messages.fetch).toHaveBeenCalledTimes(1);
   });
 
@@ -286,18 +395,15 @@ describe('when he looks (tick)', () => {
     expect(mute.llm.chat).not.toHaveBeenCalled();
   });
 
-  test('asks Discord for exactly the permissions the action needs: reacting and replying differ, and threads reply differently', async () => {
+  test('asks Discord for exactly the permissions the action needs: to see and read, plus to add reactions or to send messages', async () => {
     const w = makeWorld();
     const asked = [];
     w.channel.permissionsFor.mockImplementation(() => ({ has: (flags) => { asked.push(flags); return false; } }));
     w.arrives(alex, 'hi');
     w.settle();
     await w.runner.tick();
-    expect(asked).toHaveLength(2);   // one question for reactions, one for replies
-    const names = (flags) => flags.map(String).sort();
-    expect(names(asked[0])).not.toEqual(names(asked[1]));
-    expect(asked[0]).toHaveLength(3);
-    expect(asked[1]).toHaveLength(3);
+    const { ViewChannel, ReadMessageHistory, AddReactions, SendMessages } = PermissionFlagsBits;
+    expect(asked.map(sortedFlags)).toEqual([sortedFlags([ViewChannel, ReadMessageHistory, AddReactions]), sortedFlags([ViewChannel, ReadMessageHistory, SendMessages])]);
   });
 
   test('a channel that was deleted from the cache is forgotten rather than retried', async () => {
@@ -326,13 +432,16 @@ describe('when he looks (tick)', () => {
     expect(w.runner.status().watching).toBe(0);
   });
 
-  test('an idle channel is forgotten after a day', async () => {
+  test('an idle channel is forgotten after a day, and not before', async () => {
     const w = makeWorld();
     w.arrives(alex, 'hi');
     w.settle();
     await w.runner.tick();
     expect(w.runner.status().watching).toBe(1);
-    w.advance(25 * 60 * MINUTE);
+    w.advance(24 * 60 * MINUTE - 10 * MINUTE);   // a day, less ten minutes
+    await w.runner.tick();
+    expect(w.runner.status().watching).toBe(1);
+    w.advance(20 * MINUTE);
     await w.runner.tick();
     expect(w.runner.status().watching).toBe(0);
   });
@@ -353,6 +462,16 @@ describe('what the model is shown', () => {
     const shown = userPromptOf(w);
     expect(shown).toContain('Bea: a perfectly ordinary message');
     for (const hidden of ['beep from a bot', 'opted out', 'hey chester', 'attention', 'Robo', 'Cal']) expect(shown).not.toContain(hidden);
+  });
+
+  test('an opted-out member is not named to the model even when somebody else mentions them', async () => {
+    const w = makeWorld();
+    w.store.toggleOptOut(CAL);
+    w.arrives(alex, `did you see what <@${CAL}> said?`, { extra: { mentions: { has: () => false, users: new Map([[CAL, cal]]), members: new Map() } } });
+    w.settle();
+    await w.runner.tick();
+    expect(userPromptOf(w)).toContain('Alex: did you see what @someone said?');
+    expect(userPromptOf(w)).not.toContain('Cal');
   });
 
   test('earlier messages are context, new ones are numbered, and the channel name and topic are given', async () => {
@@ -481,6 +600,7 @@ describe('what he does with the answer', () => {
     expect(m.reply).toHaveBeenCalledWith({
       content: 'Orthodoxy, my friend; it is nothing but paradox.',
       allowedMentions: { parse: [], repliedUser: false },
+      flags: MessageFlags.SuppressEmbeds,
       failIfNotExists: true,
     });
     expect(w.governor.usage(GUILD_ID, w.t()).chime).toBe(1);
@@ -491,7 +611,6 @@ describe('what he does with the answer', () => {
     w.settle();
     await w.runner.tick();
     expect(systemPromptOf(w, 1)).toContain('A reply is not allowed this time');
-    w.answers({ reactions: [], reply: { to: 1, text: 'No.' } });
     expect(again.reply).not.toHaveBeenCalled();
   });
 
@@ -569,13 +688,59 @@ describe('what he does with the answer', () => {
     expect(userPromptOf(w)).toContain('[1] Bea: new');
   });
 
+  test('a message he has already replied to (before a restart, say) is context, not a target; another bot\'s reply does not count', async () => {
+    const w = makeWorld();
+    const answered = w.say(alex, 'a question he already answered');
+    w.say(botUser, 'My answer, some time ago.', { extra: { reference: { messageId: answered.id } } });
+    const other = w.say(alex, 'a question another bot answered');
+    w.say(user('200000000000000077', 'Robo', { bot: true }), 'a robot answer', { extra: { reference: { messageId: other.id } } });
+    w.arrives(bea, 'new');
+    w.settle();
+    await w.runner.tick();
+    expect(userPromptOf(w)).toContain('Earlier (context only):\nAlex: a question he already answered');
+    expect(userPromptOf(w)).toContain('[1] Alex: a question another bot answered');
+    expect(userPromptOf(w)).toContain('[2] Bea: new');
+    expect(userPromptOf(w)).not.toContain('My answer');
+  });
+
+  test('"seen through" is the biggest message id, even when two messages share a millisecond and are listed the other way round', async () => {
+    const w = makeWorld({ level: 'quiet' });
+    const smaller = w.say(alex, 'the smaller id');
+    const bigger = w.say(bea, 'the bigger id');
+    bigger.createdTimestamp = smaller.createdTimestamp;   // tied on time...
+    w.history.reverse();                                  // ...and listed the bigger id first
+    w.runner.onMessage(bigger);
+    w.settle();
+    await w.runner.tick();
+
+    w.advance(policy.rulesFor('quiet').evalEveryMs);
+    w.arrives(cal, 'something new');
+    w.settle();
+    await w.runner.tick();
+    expect(userPromptOf(w, 1)).toContain('[1] Cal: something new');
+    expect(userPromptOf(w, 1)).not.toContain('[2]');
+  });
+
+  test('a message that arrives while he is thinking is not lost: it is looked at next', async () => {
+    const w = makeWorld({ level: 'quiet' });
+    w.arrives(alex, 'before');
+    w.llm.chat.mockImplementationOnce(async () => {
+      w.arrives(bea, 'during');
+      return { text: '{"reactions":[],"reply":null}', model: 'groq:x', provider: 'groq' };
+    });
+    w.settle();
+    expect(await w.runner.tick()).toBe('said-nothing');
+    expect(w.runner.status().waiting).toBe(1);
+
+    w.advance(policy.rulesFor('quiet').evalEveryMs);
+    expect(await w.runner.tick()).toBe('said-nothing');
+    expect(userPromptOf(w, 1)).toContain('[1] Bea: during');
+    expect(userPromptOf(w, 1)).toContain('Earlier (context only):\nAlex: before');
+  });
+
   test('nothing new to answer means no model call at all', async () => {
     const w = makeWorld();
     w.arrives(alex, 'old news', { ageMs: MAX_TARGET_AGE_MS + MINUTE });
-    w.advance(0);
-    w.runner.onMessage(w.say(alex, 'x'));
-    w.history.length = 0;
-    w.history.push(w.say(alex, 'only old', { ageMs: MAX_TARGET_AGE_MS + MINUTE }));
     w.settle();
     expect(await w.runner.tick()).toBe('nothing-new');
     expect(w.llm.chat).not.toHaveBeenCalled();
@@ -648,7 +813,7 @@ describe('things that change while the model is thinking', () => {
 describe('when Discord says no', () => {
   const discordError = (code) => Object.assign(new Error('Discord says no'), { code });
 
-  test.each([[50013], [50001], [160002], [50083]])('code %i: no count, the channel is left alone for an hour, and it is said once', async (code) => {
+  test.each([[50013], [50001], [160002], [50083], [160005], [10003]])('code %i: no count, the channel is left alone for an hour, and it is said once', async (code) => {
     const w = makeWorld();
     const m = w.arrives(alex, 'hi');
     m.react.mockRejectedValue(discordError(code));
@@ -667,7 +832,7 @@ describe('when Discord says no', () => {
     w.advance(BLOCKED_MS);
     w.arrives(bea, 'much later');
     w.settle();
-    expect(await w.runner.tick()).not.toBe('nothing-due');
+    expect(await w.runner.tick()).toBe('acted');   // the hour is over, and the same answer now reaches a message that takes it
   });
 
   test('a failure that is not a refusal is logged once an hour, not once per look, and does not block the channel', async () => {
@@ -704,10 +869,29 @@ describe('when Discord says no', () => {
     w.advance(policy.rulesFor('friendly').evalEveryMs);
     w.arrives(bea, 'again');
     w.settle();
-    expect(await w.runner.tick()).not.toBe('nothing-due');
+    expect(await w.runner.tick()).toBe('acted');   // the same answer now reaches a message that takes it
   });
 
-  test('a failed reply is not counted, and a reply to a deleted message is not sent as a plain message', async () => {
+  test.each([[10008], [90001], [30010]])('code %i: only that message is skipped; the look carries on, nothing is logged and the channel is not left alone', async (code) => {
+    const w = makeWorld();
+    const a = w.arrives(alex, 'one');
+    const b = w.arrives(bea, 'two');
+    a.react.mockRejectedValue(discordError(code));
+    w.answers({ reactions: [{ message: 1, emoji: '👍' }, { message: 2, emoji: '👍' }], reply: { to: 2, text: 'Good day.' } });
+    w.settle();
+    expect(await w.runner.tick()).toBe('acted');
+    expect(b.react).toHaveBeenCalledTimes(1);
+    expect(b.reply).toHaveBeenCalledTimes(1);
+    expect(w.log.warn).not.toHaveBeenCalled();
+    expect(w.governor.usage(GUILD_ID, w.t())).toEqual({ react: 1, chime: 1, start: 0 });
+
+    w.advance(policy.rulesFor('friendly').evalEveryMs);
+    w.arrives(cal, 'later');
+    w.settle();
+    expect(await w.runner.tick()).toBe('acted');   // not blocked
+  });
+
+  test('a reply that fails is not counted', async () => {
     const w = makeWorld();
     const m = w.arrives(alex, 'hi');
     m.reply.mockRejectedValue(discordError(50035));
@@ -715,28 +899,48 @@ describe('when Discord says no', () => {
     w.settle();
     expect(await w.runner.tick()).toBe('said-nothing');
     expect(w.governor.usage(GUILD_ID, w.t()).chime).toBe(0);
-    expect(m.reply.mock.calls[0][0].failIfNotExists).toBe(true);
   });
 
-  test('after a refusal, the rest of that look is not attempted', async () => {
+  test('after a refusal, the rest of that look is not attempted: no more reactions, and no reply either', async () => {
     const w = makeWorld();
     const a = w.arrives(alex, 'one');
     const b = w.arrives(bea, 'two');
     a.react.mockRejectedValue(discordError(50013));
-    w.answers({ reactions: [{ message: 1, emoji: '👍' }, { message: 2, emoji: '👍' }], reply: null });
+    w.answers({ reactions: [{ message: 1, emoji: '👍' }, { message: 2, emoji: '👍' }], reply: { to: 2, text: 'Good day.' } });
     w.settle();
     await w.runner.tick();
     expect(b.react).not.toHaveBeenCalled();
+    expect(b.reply).not.toHaveBeenCalled();
   });
 
-  test('a channel he cannot read is reported once and does not throw', async () => {
+  test('a channel he cannot read is reported once, left alone for an hour, and does not throw', async () => {
     const w = makeWorld();
     w.arrives(alex, 'hi');
     w.channel.messages.fetch.mockRejectedValue(discordError(50001));
     w.settle();
     expect(await w.runner.tick()).toBe('read-failed');
     expect(w.llm.chat).not.toHaveBeenCalled();
+    expect(w.runner.status().waiting).toBe(0);   // Discord said no, so these messages are not retried
+
+    w.advance(policy.rulesFor('friendly').evalEveryMs);
+    w.arrives(bea, 'again');
+    w.settle();
+    expect(await w.runner.tick()).toBe('nothing-due');
+    expect(w.channel.messages.fetch).toHaveBeenCalledTimes(1);
     expect(w.log.warn).toHaveBeenCalledTimes(1);
+  });
+
+  test('a read that fails for some passing reason is tried again when the channel is next due', async () => {
+    const w = makeWorld();
+    w.arrives(alex, 'hi');
+    w.channel.messages.fetch.mockRejectedValueOnce(new Error('socket hang up'));
+    w.settle();
+    expect(await w.runner.tick()).toBe('read-failed');
+    expect(w.runner.status().waiting).toBe(1);
+
+    w.advance(policy.rulesFor('friendly').evalEveryMs);
+    expect(await w.runner.tick()).toBe('said-nothing');
+    expect(w.channel.messages.fetch).toHaveBeenCalledTimes(2);
   });
 });
 
@@ -775,6 +979,21 @@ describe('when the model fails', () => {
     expect(waited).toBe(BACKOFF_START_MS);   // back to the first step after a success
   });
 
+  test('the pause is counted from the failure, not from when the look began', async () => {
+    const w = makeWorld();
+    w.arrives(alex, 'hi');
+    w.llm.chat.mockImplementation(async () => {
+      w.advance(90_000);   // the whole chain of models took this long to give up
+      throw new Error('timed out');
+    });
+    w.settle();
+    expect(await w.runner.tick()).toBe('model-failed');
+    w.advance(BACKOFF_START_MS - 1_000);
+    expect(w.runner.status().paused).toBe(true);
+    w.advance(2_000);
+    expect(w.runner.status().paused).toBe(false);
+  });
+
   test('the messages that were not judged are tried again when he is back, if they are still fresh', async () => {
     const w = makeWorld({ level: 'quiet' });
     const m = w.arrives(alex, 'hi');
@@ -788,7 +1007,7 @@ describe('when the model fails', () => {
     expect(m.react).toHaveBeenCalledWith('👍');
   });
 
-  test('a failure that happens in quiet succession does not hammer: nothing is asked while paused', async () => {
+  test('a failure that happens in quick succession does not hammer: nothing is asked while paused', async () => {
     const w = makeWorld();
     w.arrives(alex, 'hi');
     w.llm.chat.mockRejectedValue(new Error('429'));
@@ -801,28 +1020,45 @@ describe('when the model fails', () => {
 });
 
 describe('privacy', () => {
-  test('nothing anybody wrote is ever logged, whatever happens', async () => {
+  // What people write, and what the model answers, never reaches a log. (Discord's own error text and
+  // the model chain's one-line summary are logged by their first line, and carry neither.)
+  test('nothing anybody wrote, and nothing the model said, is ever logged, however a look ends', async () => {
     const w = makeWorld({ level: 'lively' });
-    const m = w.arrives(alex, `hello ${SECRET}`);
-    m.react.mockRejectedValue(Object.assign(new Error(`failed on ${SECRET}`), { code: 50013 }));
+    const every = policy.rulesFor('lively').evalEveryMs;
+
+    // 1. Discord refuses a reaction, and its error quotes the message.
+    const first = w.arrives(alex, `hello ${SECRET}`);
+    first.react.mockRejectedValue(Object.assign(new Error(`failed on ${SECRET}`), { code: 50013 }));
     w.answers({ reactions: [{ message: 1, emoji: '👍' }], reply: { to: 1, text: `I will not say ${SECRET}` } });
     w.settle();
-    await w.runner.tick();
+    expect(await w.runner.tick()).toBe('said-nothing');
 
-    w.advance(policy.rulesFor('lively').evalEveryMs + BLOCKED_MS);
+    // 2. The model fails.
+    w.advance(every + BLOCKED_MS);
     w.arrives(alex, `again ${SECRET}`);
     w.llm.chat.mockRejectedValue(new Error('rate limited'));
     w.settle();
-    await w.runner.tick();
-    w.advance(10 * MINUTE);
-    w.arrives(alex, `third ${SECRET}`);
-    w.settle();
-    w.llm.chat.mockResolvedValue({ text: `not json about ${SECRET}`, model: 'x', provider: 'groq' });
-    w.advance(BACKOFF_MAX_MS);
-    await w.runner.tick();
+    expect(await w.runner.tick()).toBe('model-failed');
 
-    expect(allLogged(w)).not.toContain('marmalade');
-    expect(allLogged(w)).not.toContain('hello');
+    // 3. The model's answer cannot be read, and it quotes the conversation.
+    w.advance(BACKOFF_MAX_MS);
+    w.arrives(alex, `third ${SECRET}`);
+    w.llm.chat.mockResolvedValue({ text: `not json about ${SECRET}`, model: 'x', provider: 'groq' });
+    w.settle();
+    expect(await w.runner.tick()).toBe('unreadable');
+
+    // 4. A reaction fails for no reason Discord gives.
+    w.advance(every);
+    const fourth = w.arrives(alex, `fourth ${SECRET}`);
+    fourth.react.mockRejectedValue(new Error('socket hang up'));
+    w.answers({ reactions: [{ message: 1, emoji: '👍' }], reply: { to: 1, text: `and ${SECRET}` } });
+    w.settle();
+    expect(await w.runner.tick()).toBe('said-nothing');
+
+    // Every one of those ended in a log line, so the check below is not looking at nothing.
+    const warnings = w.log.warn.mock.calls.map(([line]) => line).join('\n');
+    for (const expected of ['code 50013', 'model call failed', 'could not be read', 'An action in channel']) expect(warnings).toContain(expected);
+    for (const secret of ['marmalade', 'hello', 'again', 'third', 'fourth']) expect(allLogged(w)).not.toContain(secret);
   });
 });
 
@@ -872,7 +1108,19 @@ describe('the timer', () => {
     expect(w.llm.isAvailable).toHaveBeenCalledTimes(3);
   });
 
-  test('does not keep the process alive, and a failing look is logged, not thrown', async () => {
+  test('does not keep the process alive', () => {
+    const w = makeWorld();
+    const unref = jest.fn();
+    const setIntervalSpy = jest.spyOn(global, 'setInterval').mockReturnValue({ unref });
+    try {
+      w.runner.start();
+      expect(unref).toHaveBeenCalledTimes(1);
+    } finally {
+      setIntervalSpy.mockRestore();
+    }
+  });
+
+  test('a failing look is logged, not thrown', async () => {
     const w = makeWorld();
     w.llm.isAvailable.mockImplementation(() => { throw new Error('boom'); });
     w.runner.start();
@@ -895,7 +1143,18 @@ describe('the mention counter', () => {
     expect(traffic.active()).toBe(0);
   });
 
-  test('the shared one starts empty', () => {
+  test('a runner given no counter waits for the shared one, the one chester.js counts mentions on', async () => {
+    const w = makeWorld();
+    const runner = createRunner({ client: w.client, store: w.store, governor: w.governor, llm: w.llm, enabled: () => true, now: w.t, log: w.log });
+    runner.onMessage(w.say(alex, 'hi'));
+    w.settle();
+    const done = mentionTraffic.begin();
+    try {
+      expect(await runner.tick()).toBe('mention');
+    } finally {
+      done();
+    }
     expect(mentionTraffic.active()).toBe(0);
+    expect(await runner.tick()).toBe('said-nothing');
   });
 });
