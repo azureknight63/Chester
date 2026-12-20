@@ -55,7 +55,7 @@ afterEach(() => {
 
 describe('the operator switch and the server switch', () => {
   test.each([
-    ['on', true], ['ON', true], [' on ', true], ['true', false], ['1', false], ['', false], [undefined, false],
+    ['on', true], ['ON', true], [' on ', true], ['true', true], ['1', true], ['yes', true], ['off', false], ['no', false], ['', false], [undefined, false],
   ])('MEMORY=%j is %s', (value, expected) => {
     expect(memoryStore.isEnabled({ MEMORY: value })).toBe(expected);
   });
@@ -74,7 +74,22 @@ describe('the operator switch and the server switch', () => {
     expect(mem.isOn(G)).toBe(false);
     expect(mem.add(G, fact('Likes coffee.'))).toEqual({ ok: false, reason: 'off' });
     expect(mem.recall(G, { userIds: [ALEX] })).toEqual([]);
-    expect(mem.setOn(G, false)).toEqual({ ok: false, reason: 'gate-off' });
+    expect(mem.setOn(G, true)).toEqual({ ok: false, reason: 'gate-off' });
+  });
+
+  test('a server can still be switched off while the operator switch is off, and it stays off when that comes back', () => {
+    const mem = on();
+    gateOn = false;
+    expect(mem.setOn(G, false)).toEqual({ ok: true, on: false });
+    gateOn = true;
+    expect(mem.isOn(G)).toBe(false);
+  });
+
+  test('says whether the operator switch is on', () => {
+    const mem = make();
+    expect(mem.health().enabled).toBe(true);
+    gateOn = false;
+    expect(mem.health().enabled).toBe(false);
   });
 
   test('the operator switch off does not stop anyone listing or deleting', () => {
@@ -82,7 +97,7 @@ describe('the operator switch and the server switch', () => {
     const { entry } = mem.add(G, fact('Likes tea.'));
     gateOn = false;
     expect(mem.list(G, { userId: ALEX })).toHaveLength(1);
-    expect(mem.removeOwn(G, ALEX, entry.id)).toBe(true);
+    expect(mem.removeOwn(G, ALEX, entry.id)).toEqual({ ok: true, removed: true });
     expect(mem.list(G)).toEqual([]);
   });
 
@@ -334,9 +349,21 @@ describe('limits and expiry', () => {
     expect(all[0].text).toBe(`Fact number ${LIMITS.entriesPerServer + 9}.`);
   });
 
+  test('at a cap it is the entry written longest ago that goes, even when an earlier one in the file was renewed since', () => {
+    const mem = on();
+    for (let i = 0; i < LIMITS.notes; i++) { mem.add(G, note(`Note ${i}.`)); clock += 1000; }
+    mem.add(G, note('Note 0.'));                       // renewed: still first in the file, but now the newest in time
+    clock += 1000;
+    mem.add(G, note('One more.'));
+    const texts = mem.list(G).map((e) => e.text);
+    expect(texts).toHaveLength(LIMITS.notes);
+    expect(texts).toContain('Note 0.');
+    expect(texts).not.toContain('Note 1.');
+  });
+
   test('the limits are the ones the design note lists', () => {
     expect(LIMITS).toEqual({
-      chars: { note: 300, fact: 200, summary: 500 }, notes: 40, summaries: 30, factsPerMember: 10, entriesPerServer: 200, aboutPerEntry: 25,
+      chars: { note: 300, fact: 200, summary: 500 }, notes: 40, summaries: 30, factsPerMember: 10, entriesPerServer: 200, aboutPerEntry: 25, recall: 8,
     });
     expect(Object.isFrozen(LIMITS)).toBe(true);
     expect(Object.isFrozen(LIMITS.chars)).toBe(true);
@@ -418,7 +445,7 @@ describe('servers are kept apart', () => {
     expect(mem.list(G).map((e) => e.text)).toEqual(['First server note.']);
     expect(mem.recall(G2).map((e) => e.text)).toEqual(['Second server note.']);
     expect(mem.counts(G2).total).toBe(1);
-    expect(mem.clear(G)).toBe(1);
+    expect(mem.clear(G)).toEqual({ ok: true, removed: 1 });
     expect(mem.list(G2)).toHaveLength(1);
   });
 
@@ -471,28 +498,28 @@ describe('listing, showing and deleting', () => {
 
   test('lists nothing for a server it knows nothing of', () => {
     expect(make().list(G)).toEqual([]);
-    expect(make().counts(G)).toEqual({ on: false, notes: 0, facts: 0, summaries: 0, total: 0 });
+    expect(make().counts(G)).toEqual({ readable: true, on: false, notes: 0, facts: 0, summaries: 0, total: 0 });
   });
 
   test('an admin can remove any entry, a member only their own', () => {
     const mem = on();
     const bo = mem.add(G, fact('Bo fact.', BO)).entry;
     const alex = mem.add(G, fact('Alex fact.', ALEX)).entry;
-    expect(mem.removeOwn(G, ALEX, bo.id)).toBe(false);
+    expect(mem.removeOwn(G, ALEX, bo.id)).toEqual({ ok: true, removed: false });
     expect(mem.list(G)).toHaveLength(2);
-    expect(mem.remove(G, bo.id)).toBe(true);
+    expect(mem.remove(G, bo.id)).toEqual({ ok: true, removed: true });
     expect(mem.list(G).map((e) => e.id)).toEqual([alex.id]);       // only that one went
-    expect(mem.remove(G, bo.id)).toBe(false);
-    expect(mem.removeOwn(G, ALEX, alex.id)).toBe(true);
-    expect(mem.removeOwn(G, ALEX, alex.id)).toBe(false);
+    expect(mem.remove(G, bo.id)).toEqual({ ok: true, removed: false });
+    expect(mem.removeOwn(G, ALEX, alex.id)).toEqual({ ok: true, removed: true });
+    expect(mem.removeOwn(G, ALEX, alex.id)).toEqual({ ok: true, removed: false });
     expect(mem.list(G)).toEqual([]);
   });
 
   test('a member can delete a summary that lists them, and one that does not list them is out of reach', () => {
     const mem = on();
     const s = mem.add(G, summary('Alex and Bo talked.', [ALEX, BO])).entry;
-    expect(mem.removeOwn(G, CY, s.id)).toBe(false);
-    expect(mem.removeOwn(G, BO, s.id)).toBe(true);
+    expect(mem.removeOwn(G, CY, s.id)).toEqual({ ok: true, removed: false });
+    expect(mem.removeOwn(G, BO, s.id)).toEqual({ ok: true, removed: true });
   });
 
   test('removing in one server does not remove the same id in another', () => {
@@ -507,15 +534,15 @@ describe('listing, showing and deleting', () => {
   test('clear empties a server but keeps its switch, and says how many went', () => {
     const mem = on();
     mem.add(G, note('One.')); mem.add(G, note('Two.'));
-    expect(mem.clear(G)).toBe(2);
+    expect(mem.clear(G)).toEqual({ ok: true, removed: 2 });
     expect(mem.isOn(G)).toBe(true);
-    expect(mem.clear(G)).toBe(0);
+    expect(mem.clear(G)).toEqual({ ok: true, removed: 0 });
   });
 
   test('counts say how much is held by kind', () => {
     const mem = on();
     mem.add(G, note('N1.')); mem.add(G, fact('F1.')); mem.add(G, fact('F2.')); mem.add(G, summary('S1.'));
-    expect(mem.counts(G)).toEqual({ on: true, notes: 1, facts: 2, summaries: 1, total: 4 });
+    expect(mem.counts(G)).toEqual({ readable: true, on: true, notes: 1, facts: 2, summaries: 1, total: 4 });
   });
 });
 
@@ -528,7 +555,7 @@ describe('forgetting a person', () => {
     mem.add(G, fact('Bo likes coffee.', BO));
     mem.add(G2, note('Alex in another server.', [ALEX]));
     mem.add(G2, note('Cy only.', [CY]));
-    expect(mem.forgetMember(ALEX)).toEqual({ removed: 3, failed: 0 });
+    expect(mem.forgetMember(ALEX)).toEqual({ removed: 3, failed: 0, listFailed: false });
     expect(mem.list(G).map((e) => e.text)).toEqual(['Bo likes coffee.']);
     expect(mem.list(G2).map((e) => e.text)).toEqual(['Cy only.']);
   });
@@ -537,7 +564,7 @@ describe('forgetting a person', () => {
     const mem = on();
     mem.add(G, summary('Bo and Alex talked.', [BO, ALEX]));
     mem.add(G, summary('Bo and Cy talked.', [BO, CY]));
-    expect(mem.forgetMember(ALEX)).toEqual({ removed: 1, failed: 0 });
+    expect(mem.forgetMember(ALEX)).toEqual({ removed: 1, failed: 0, listFailed: false });
     expect(mem.list(G).map((e) => e.text)).toEqual(['Bo and Cy talked.']);
   });
 
@@ -547,7 +574,7 @@ describe('forgetting a person', () => {
     first.add(G, fact('Alex likes tea.', ALEX));
     first.add(G2, fact('Alex likes cake.', ALEX));
     const restarted = make();
-    expect(restarted.forgetMember(ALEX)).toEqual({ removed: 2, failed: 0 });
+    expect(restarted.forgetMember(ALEX)).toEqual({ removed: 2, failed: 0, listFailed: false });
     expect(make().list(G)).toEqual([]);
     expect(make().list(G2)).toEqual([]);
   });
@@ -557,7 +584,7 @@ describe('forgetting a person', () => {
     mem.add(G, fact('Alex likes tea.', ALEX));
     mem.setOn(G, false);
     gateOn = false;
-    expect(mem.forgetMember(ALEX)).toEqual({ removed: 1, failed: 0 });
+    expect(mem.forgetMember(ALEX)).toEqual({ removed: 1, failed: 0, listFailed: false });
   });
 
   test('a person with nothing held loses nothing, and no file is created or rewritten', () => {
@@ -566,18 +593,18 @@ describe('forgetting a person', () => {
     const file = path.join(dir, `${G}.json`);
     const before = fs.statSync(file).mtimeMs;
     clock += 1000;
-    expect(mem.forgetMember(ALEX)).toEqual({ removed: 0, failed: 0 });
+    expect(mem.forgetMember(ALEX)).toEqual({ removed: 0, failed: 0, listFailed: false });
     expect(fs.statSync(file).mtimeMs).toBe(before);
     expect(fs.readdirSync(dir)).toEqual([`${G}.json`]);
   });
 
   test('works with no folder yet, and with other files in the folder', () => {
     fs.rmSync(dir, { recursive: true, force: true });
-    expect(make().forgetMember(ALEX)).toEqual({ removed: 0, failed: 0 });
+    expect(make().forgetMember(ALEX)).toEqual({ removed: 0, failed: 0, listFailed: false });
     fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(path.join(dir, 'notes.txt'), 'not a server');
     fs.writeFileSync(path.join(dir, 'abc.json'), '{}');
-    expect(make().forgetMember(ALEX)).toEqual({ removed: 0, failed: 0 });
+    expect(make().forgetMember(ALEX)).toEqual({ removed: 0, failed: 0, listFailed: false });
     expect(fs.readFileSync(path.join(dir, 'abc.json'), 'utf8')).toBe('{}');
   });
 
@@ -589,7 +616,7 @@ describe('forgetting a person', () => {
     fs.rmSync(path.join(dir, `${G2}.json`));
     fs.mkdirSync(path.join(dir, `${G2}.json`));        // a folder where a file should be: it can be neither read nor replaced
     const restarted = make();
-    expect(restarted.forgetMember(ALEX)).toEqual({ removed: 1, failed: 1 });
+    expect(restarted.forgetMember(ALEX)).toEqual({ removed: 1, failed: 1, listFailed: false });
     expect(restarted.list(G)).toEqual([]);
   });
 
@@ -600,22 +627,34 @@ describe('forgetting a person', () => {
     first.add(G2, fact('Alex likes cake.', ALEX));
     fs.rmSync(path.join(dir, `${G}.json`));
     fs.mkdirSync(path.join(dir, `${G}.json`));         // the first server's file cannot be read
-    expect(make().forgetMember(ALEX)).toEqual({ removed: 1, failed: 1 });
+    expect(make().forgetMember(ALEX)).toEqual({ removed: 1, failed: 1, listFailed: false });
     expect(make().list(G2)).toEqual([]);
   });
 
   test('says so when the folder cannot be listed', () => {
     fs.rmSync(dir, { recursive: true, force: true });
     fs.writeFileSync(dir, 'a file where the folder should be');
-    expect(make().forgetMember(ALEX)).toEqual({ removed: 0, failed: 1 });
+    expect(make().forgetMember(ALEX)).toEqual({ removed: 0, failed: 0, listFailed: true });
     expect(log.warn).toHaveBeenCalled();
+  });
+
+  test('still tries the servers it already knows when the folder cannot be listed, and says which it could not change', () => {
+    const mem = on();
+    mem.add(G, fact('Alex likes tea.', ALEX));
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.writeFileSync(dir, 'a file where the folder should be');
+    expect(mem.forgetMember(ALEX)).toEqual({ removed: 0, failed: 1, listFailed: true });
+    expect(mem.list(G)).toHaveLength(1);                // the disk refused, so nothing was changed, in memory either
+    fs.rmSync(dir, { force: true });
+    fs.mkdirSync(dir);
+    expect(mem.forgetMember(ALEX)).toEqual({ removed: 1, failed: 0, listFailed: false });   // and it works once the disk does
   });
 
   test('works in memory only too', () => {
     const mem = createMemory({ dir: null, now: () => clock, log, isOptedOut: () => false, gate: () => true });
     mem.setOn(G, true);
     mem.add(G, fact('Alex likes tea.', ALEX));
-    expect(mem.forgetMember(ALEX)).toEqual({ removed: 1, failed: 0 });
+    expect(mem.forgetMember(ALEX)).toEqual({ removed: 1, failed: 0, listFailed: false });
   });
 });
 
@@ -700,7 +739,7 @@ describe('the files on disk', () => {
     expect(mem.add(G, note('Lost.'))).toEqual({ ok: false, reason: 'unavailable' });
     expect(mem.list(G).map((e) => e.text)).toEqual(['Kept.']);
     expect(fs.readdirSync(dir)).toEqual([`${G}.json`]);  // and no temporary file is left
-    expect(log.warn).toHaveBeenCalledWith(expect.stringContaining('could not save'));
+    expect(log.warn).toHaveBeenCalledWith(expect.stringContaining('could not be updated'));
   });
 
   test('a failed save of a deletion keeps what was to be deleted, and says so to the caller', () => {
@@ -709,8 +748,9 @@ describe('the files on disk', () => {
     const file = path.join(dir, `${G}.json`);
     fs.rmSync(file);
     fs.mkdirSync(file);
-    expect(mem.remove(G, entry.id)).toBe(false);
-    expect(mem.clear(G)).toBe(0);
+    expect(mem.remove(G, entry.id)).toEqual({ ok: false, reason: 'unavailable' });
+    expect(mem.removeOwn(G, ALEX, entry.id)).toEqual({ ok: false, reason: 'unavailable' });
+    expect(mem.clear(G)).toEqual({ ok: false, reason: 'unavailable' });
     expect(mem.list(G)).toHaveLength(1);
   });
 
@@ -719,7 +759,7 @@ describe('the files on disk', () => {
     mem.setOn(G, true);
     mem.add(G, note('Held.'));
     expect(mem.list(G)).toHaveLength(1);
-    expect(mem.health()).toEqual({ persistent: false, unreadable: [] });
+    expect(mem.health()).toEqual({ enabled: true, persistent: false, unreadable: [] });
     expect(fs.readdirSync(dir)).toEqual([]);
   });
 });
@@ -739,11 +779,15 @@ describe('a file that cannot be understood is left alone', () => {
     write(text);
     const mem = make();
     expect(mem.isOn(G)).toBe(false);
-    expect(mem.list(G)).toEqual([]);
+    expect(mem.list(G)).toBeNull();                      // not [], which would say "nothing is held"
+    expect(mem.counts(G)).toEqual({ readable: false, on: false, notes: 0, facts: 0, summaries: 0, total: 0 });
+    expect(mem.remove(G, 'abcdef01')).toEqual({ ok: false, reason: 'unavailable' });
+    expect(mem.removeOwn(G, ALEX, 'abcdef01')).toEqual({ ok: false, reason: 'unavailable' });
+    expect(mem.clear(G)).toEqual({ ok: false, reason: 'unavailable' });
     expect(mem.recall(G, { userIds: [ALEX] })).toEqual([]);
     expect(mem.add(G, note('x'))).toEqual({ ok: false, reason: 'unavailable' });
     expect(mem.setOn(G, true)).toEqual({ ok: false, reason: 'unavailable' });
-    expect(mem.forgetMember(ALEX)).toEqual({ removed: 0, failed: 1 });
+    expect(mem.forgetMember(ALEX)).toEqual({ removed: 0, failed: 1, listFailed: false });
     expect(fs.readFileSync(path.join(dir, `${G}.json`), 'utf8')).toBe(text);
     expect(mem.health().unreadable).toEqual([G]);
     expect(log.warn).toHaveBeenCalled();
@@ -827,12 +871,12 @@ describe('only server ids are ever turned into file names', () => {
     fs.writeFileSync(path.join(dir, '..', 'x.json'), JSON.stringify({ version: 1, on: true, entries: [{ id: 'abcdef01', kind: 'note', text: 'Outside.', about: [ALEX], at: clock }] }));
     try {
       expect(mem.isOn(id)).toBe(false);
-      expect(mem.list(id)).toEqual([]);
+      expect(mem.list(id)).toBeNull();
       expect(mem.recall(id)).toEqual([]);
-      expect(mem.counts(id)).toEqual({ on: false, notes: 0, facts: 0, summaries: 0, total: 0 });
-      expect(mem.remove(id, 'abcdef01')).toBe(false);
-      expect(mem.removeOwn(id, ALEX, 'abcdef01')).toBe(false);
-      expect(mem.clear(id)).toBe(0);
+      expect(mem.counts(id)).toEqual({ readable: false, on: false, notes: 0, facts: 0, summaries: 0, total: 0 });
+      expect(mem.remove(id, 'abcdef01')).toEqual({ ok: false, reason: 'unavailable' });
+      expect(mem.removeOwn(id, ALEX, 'abcdef01')).toEqual({ ok: false, reason: 'unavailable' });
+      expect(mem.clear(id)).toEqual({ ok: false, reason: 'unavailable' });
       expect(mem.setOn(id, true).ok).toBe(false);
       expect(JSON.parse(fs.readFileSync(path.join(dir, '..', 'x.json'), 'utf8')).entries).toHaveLength(1);
       expect(fs.readdirSync(dir)).toEqual([`${G}.json`]);
@@ -846,9 +890,10 @@ describe('only server ids are ever turned into file names', () => {
     on().add(G, note('Kept.'));
     fs.writeFileSync(path.join(dir, `${OUTSIDE}.json.bak`), 'not a server file');
     fs.writeFileSync(path.join(dir, '1234.json'), 'too short to be a server');
+    fs.writeFileSync(path.join(dir, `${OUTSIDE}.txt`), 'not a .json file, though its name starts like a server id');
     const restarted = make();
-    expect(restarted.forgetMember(ALEX)).toEqual({ removed: 1, failed: 0 });
-    expect(restarted.sweep()).toEqual({ servers: 1, failed: 0 });
+    expect(restarted.forgetMember(ALEX)).toEqual({ removed: 1, failed: 0, listFailed: false });
+    expect(restarted.sweep()).toEqual({ checked: 1, failed: 0, listFailed: false });
   });
 
   test('the folder is private to the bot\'s user where that means anything', () => {
@@ -867,7 +912,7 @@ describe('removing expired entries from disk', () => {
     first.add(G, note('Middle.', [BO]));
     clock += 50 * DAY;
     const restarted = make();
-    expect(restarted.sweep()).toEqual({ servers: 1, failed: 0 });
+    expect(restarted.sweep()).toEqual({ checked: 1, failed: 0, listFailed: false });
     const onDisk = JSON.parse(fs.readFileSync(path.join(dir, `${G}.json`), 'utf8'));
     expect(onDisk.entries.map((e) => e.text)).toEqual(['Middle.']);
     expect(onDisk.on).toBe(true);
@@ -881,7 +926,7 @@ describe('removing expired entries from disk', () => {
     clock += TTL_MS + 1;
     mem.add(G2, note('New.'));
     const before = fs.statSync(path.join(dir, `${G2}.json`)).mtimeMs;
-    expect(make().sweep()).toEqual({ servers: 2, failed: 0 });
+    expect(make().sweep()).toEqual({ checked: 2, failed: 0, listFailed: false });
     expect(JSON.parse(fs.readFileSync(path.join(dir, `${G}.json`), 'utf8')).entries).toEqual([]);
     expect(fs.statSync(path.join(dir, `${G2}.json`)).mtimeMs).toBe(before);
   });
@@ -890,15 +935,15 @@ describe('removing expired entries from disk', () => {
     on().add(G, note('Old.'));
     fs.writeFileSync(path.join(dir, `${G2}.json`), 'not json');
     clock += TTL_MS + 1;
-    expect(make().sweep()).toEqual({ servers: 2, failed: 1 });
+    expect(make().sweep()).toEqual({ checked: 2, failed: 1, listFailed: false });
     expect(fs.readFileSync(path.join(dir, `${G2}.json`), 'utf8')).toBe('not json');
   });
 
   test('says so when the folder cannot be listed, and copes with no folder at all', () => {
     fs.rmSync(dir, { recursive: true, force: true });
-    expect(make().sweep()).toEqual({ servers: 0, failed: 0 });
+    expect(make().sweep()).toEqual({ checked: 0, failed: 0, listFailed: false });
     fs.writeFileSync(dir, 'a file where the folder should be');
-    expect(make().sweep()).toEqual({ servers: 0, failed: 1 });
+    expect(make().sweep()).toEqual({ checked: 0, failed: 0, listFailed: true });
     expect(log.warn).toHaveBeenCalled();
   });
 
@@ -907,7 +952,7 @@ describe('removing expired entries from disk', () => {
     mem.setOn(G, true);
     mem.add(G, note('Old.'));
     clock += TTL_MS + 1;
-    expect(mem.sweep()).toEqual({ servers: 1, failed: 0 });
+    expect(mem.sweep()).toEqual({ checked: 1, failed: 0, listFailed: false });
     expect(mem.counts(G).total).toBe(0);
   });
 
@@ -915,17 +960,9 @@ describe('removing expired entries from disk', () => {
     beforeEach(() => jest.useFakeTimers());
     afterEach(() => jest.useRealTimers());
 
-    test('does nothing, and starts nothing, unless the operator has switched memory on', () => {
-      const memory = { sweep: jest.fn() };
-      expect(memoryStore.startSweeping({ memory, enabled: () => false })).toBeNull();
-      jest.advanceTimersByTime(10 * DAY);
-      expect(memory.sweep).not.toHaveBeenCalled();
-      expect(jest.getTimerCount()).toBe(0);
-    });
-
     test('sweeps once at once, then every six hours, until stopped', () => {
       const memory = { sweep: jest.fn() };
-      const sweeping = memoryStore.startSweeping({ memory, enabled: () => true });
+      const sweeping = memoryStore.startSweeping({ memory });
       expect(memory.sweep).toHaveBeenCalledTimes(1);
       jest.advanceTimersByTime(6 * 60 * 60_000 - 1);
       expect(memory.sweep).toHaveBeenCalledTimes(1);
@@ -940,7 +977,7 @@ describe('removing expired entries from disk', () => {
 
     test('a failed sweep is logged, in one line, and the next one still happens', () => {
       const memory = { sweep: jest.fn(() => { throw new Error('disk gone\nsecret detail'); }) };
-      memoryStore.startSweeping({ memory, log, everyMs: 1000, enabled: () => true });
+      memoryStore.startSweeping({ memory, log, everyMs: 1000 });
       jest.advanceTimersByTime(1000);
       expect(memory.sweep).toHaveBeenCalledTimes(2);
       expect(log.error).toHaveBeenCalledWith('[Memory] Removing expired entries failed: disk gone');
@@ -951,30 +988,171 @@ describe('removing expired entries from disk', () => {
       const realSetInterval = global.setInterval;
       global.setInterval = jest.fn(() => ({ unref }));
       try {
-        memoryStore.startSweeping({ memory: { sweep() {} }, enabled: () => true });
+        memoryStore.startSweeping({ memory: { sweep() {} } });
       } finally {
         global.setInterval = realSetInterval;
       }
       expect(unref).toHaveBeenCalled();
     });
 
-    test('is on only with MEMORY=on when started with no options', () => {
+    test('runs whatever the operator switch says, since all it does is delete', () => {
       const saved = { ...process.env };
       process.env.MEMORY_DIR = 'off';
       process.env.ENGAGEMENT_FILE = 'off';
       delete process.env.MEMORY;
       memoryStore._resetShared();
       try {
-        expect(memoryStore.startSweeping()).toBeNull();
-        process.env.MEMORY = 'on';
         const sweeping = memoryStore.startSweeping();
         expect(sweeping).not.toBeNull();
+        expect(jest.getTimerCount()).toBe(1);
         sweeping.stop();
+        expect(jest.getTimerCount()).toBe(0);
       } finally {
         process.env = saved;
         memoryStore._resetShared();
       }
     });
+  });
+});
+
+describe('what is read back from a file is not trusted', () => {
+  const file = () => path.join(dir, `${G}.json`);
+  const write = (entries) => fs.writeFileSync(file(), JSON.stringify({ version: 1, on: true, entries }));
+  const good = () => ({ id: 'abcdef01', kind: 'note', text: 'Good.', about: [ALEX], at: clock });
+
+  test.each([
+    ['text with a line break', { text: 'One.\nTwo.' }],
+    ['text with a link', { text: 'See https://example.com now.' }],
+    ['text with a ping', { text: 'Hello @everyone.' }],
+    ['text longer than its kind allows', { text: 'a'.repeat(LIMITS.chars.note + 1) }],
+    ['text with a spoiler mark', { text: 'a ||hidden|| b' }],
+    ['text with a code mark', { text: 'a `code` b' }],
+    ['text that is not text', { text: 5 }],
+    ['text with spaces at the ends', { text: ' padded ' }],
+    ['a date more than a day ahead', { at: 0 + Date.UTC(2026, 11, 20, 12, 0, 0) + DAY + 1 }],
+    ['a date that is not a number', { at: '2026-12-20' }],
+    ['an id that is not eight hex digits', { id: 'xyz' }],
+    ['a person list that is not a list', { about: ALEX }],
+    ['no person list', { about: undefined }],
+    ['an empty person list', { about: [] }],
+    ['a person who is not an id', { about: ['someone'] }],
+    ['a fact about two people', { kind: 'fact', about: [ALEX, BO] }],
+    ['more people than an entry may list', { about: Array.from({ length: LIMITS.aboutPerEntry + 1 }, (_, i) => `4000000000000000${String(i).padStart(2, '0')}`) }],
+  ])('an entry with %s is left out', (_name, bad) => {
+    write([good(), { ...good(), id: 'abcdef02', ...bad }]);
+    expect(make().list(G).map((e) => e.id)).toEqual(['abcdef01']);
+  });
+
+  test('a date up to a day ahead is believed, since clocks differ', () => {
+    write([{ ...good(), at: clock + DAY }]);
+    expect(make().list(G)).toHaveLength(1);
+  });
+
+  test('only the properties of an entry are kept', () => {
+    write([{ ...good(), extra: 'x', more: { deep: true } }]);
+    expect(Object.keys(make().list(G)[0]).sort()).toEqual(['about', 'at', 'id', 'kind', 'text']);
+  });
+
+  test('an entry that was left out is erased from the file at the next change, even one that removes nothing', () => {
+    write([good(), { ...good(), id: 'abcdef02', text: 'Bad\nline', about: [BO] }]);
+    const mem = make();
+    expect(mem.forgetMember(CY)).toEqual({ removed: 0, failed: 0, listFailed: false });
+    expect(JSON.parse(fs.readFileSync(file(), 'utf8')).entries.map((e) => e.id)).toEqual(['abcdef01']);
+  });
+
+  test('and by a sweep, which then leaves the file alone', () => {
+    write([good(), { ...good(), id: 'abcdef02', kind: 'secret' }]);
+    const mem = make();
+    mem.sweep();
+    expect(JSON.parse(fs.readFileSync(file(), 'utf8')).entries.map((e) => e.id)).toEqual(['abcdef01']);
+    const before = fs.statSync(file()).mtimeMs;
+    clock += 1000;
+    mem.sweep();
+    expect(fs.statSync(file()).mtimeMs).toBe(before);
+  });
+
+  test('an entry that was left out stays on disk if it cannot be rewritten, and it is tried again', () => {
+    write([good(), { ...good(), id: 'abcdef02', kind: 'secret' }]);
+    const mem = make();
+    expect(mem.list(G)).toHaveLength(1);                 // read, with the other entry left out
+    const original = fs.readFileSync(file(), 'utf8');
+    fs.rmSync(file());
+    fs.mkdirSync(file());                                // the file cannot be replaced
+    expect(mem.sweep()).toEqual({ checked: 1, failed: 1, listFailed: false });
+    fs.rmSync(file(), { recursive: true });
+    fs.writeFileSync(file(), original);
+    expect(mem.sweep()).toEqual({ checked: 1, failed: 0, listFailed: false });
+    expect(JSON.parse(fs.readFileSync(file(), 'utf8')).entries.map((e) => e.id)).toEqual(['abcdef01']);
+  });
+
+  test('a file larger than any memory file should be is not read, and one at the limit is', () => {
+    const json = JSON.stringify({ version: 1, on: true, entries: [good()] });
+    const limit = 2 * 1024 * 1024;
+    fs.writeFileSync(file(), json + ' '.repeat(limit - json.length));
+    expect(make().list(G)).toHaveLength(1);
+    fs.writeFileSync(file(), json + ' '.repeat(limit - json.length + 1));
+    const mem = make();
+    expect(mem.list(G)).toBeNull();
+    expect(mem.health().unreadable).toEqual([G]);
+  });
+
+  test('a temporary file left by a crash is deleted by a sweep, by forgetting, and by dropping the server, and only that kind of file', () => {
+    const mem = on();
+    mem.add(G, note('Kept.'));
+    const stray = path.join(dir, `${G}.json.tmp`);
+    const other = path.join(dir, 'notes.txt.tmp');
+    fs.writeFileSync(other, 'not ours');
+    for (const act of [() => mem.sweep(), () => mem.forgetMember(BO), () => mem.drop(G)]) {
+      fs.writeFileSync(stray, 'a copy of the entries');
+      act();
+      expect(fs.existsSync(stray)).toBe(false);
+    }
+    expect(fs.existsSync(other)).toBe(true);
+  });
+});
+
+describe('dropping a server', () => {
+  const file = () => path.join(dir, `${G}.json`);
+
+  test('forgets that its file could not be read, since the file is gone', () => {
+    fs.writeFileSync(file(), 'not json');
+    const mem = make();
+    expect(mem.list(G)).toBeNull();
+    expect(mem.health().unreadable).toEqual([G]);
+    expect(mem.drop(G)).toBe(true);
+    expect(mem.health().unreadable).toEqual([]);
+    expect(mem.list(G)).toEqual([]);
+  });
+
+  test('forgets that a leftover entry was to be erased, so a request that changes nothing writes nothing', () => {
+    fs.writeFileSync(file(), JSON.stringify({ version: 1, on: true, entries: [{ id: 'abcdef01', kind: 'secret', text: 'x', about: [ALEX], at: clock }] }));
+    const mem = make();
+    expect(mem.list(G)).toEqual([]);                   // read, with the bad entry left out (the file still holds it)
+    mem.drop(G);
+    expect(fs.existsSync(file())).toBe(false);
+    expect(mem.clear(G)).toEqual({ ok: true, removed: 0 });
+    expect(fs.existsSync(file())).toBe(false);
+  });
+});
+
+describe('the text of an entry', () => {
+  test('has spoiler and code marks taken out, since they can hide it or break the list it is shown in', () => {
+    const { entry } = on().add(G, note('Likes ||secret|| and `code`.'));
+    expect(entry.text).toBe("Likes secret and 'code'.");
+  });
+
+  test('is kept so that it reads back exactly as it was stored', () => {
+    const mem = on();
+    const texts = [
+      'Plain sentence.', 'Likes tea; dislikes coffee (mostly).', 'Caf\u00e9 \u2014 dashes, \u201cquotes\u201d and emoji \uD83D\uDE42.',
+      'Chester: said hi', '[3] numbered', '# heading', 'a  b\tc', 'Mixed @everyone and @here', 'Trailing spaces   ',
+      'A < B and C > D', '*bold* _italic_ ~strike~',
+    ];
+    const stored = texts.map((text) => mem.add(G, note(text, [ALEX]))).filter((r) => r.ok).map((r) => r.entry.text);
+    expect(stored.length).toBeGreaterThanOrEqual(8);
+    expect(stored).toContain('Mixed @\u200beveryone and @\u200bhere');
+    const readBack = make().list(G).map((e) => e.text).sort();
+    expect(readBack).toEqual([...stored].sort());
   });
 });
 

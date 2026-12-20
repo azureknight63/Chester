@@ -5,22 +5,27 @@
  * and their messages are dropped before anything is sent to an AI model for that purpose.
  * Running it again undoes it. See engagement.js.
  *
+ * It also means "remember nothing about me" (see memoryStore.js): once the opt-out is saved,
+ * everything Chester holds that came from the member is deleted, in every server, and nothing
+ * new is stored. Running it again does not bring any of that back.
+ *
  * What it does not change: when someone mentions Chester, he answers as he always has, and
  * to do that he reads the recent messages in that channel, including yours.
  */
 
-const { SlashCommandBuilder, MessageFlags } = require('discord.js');
+const { SlashCommandBuilder } = require('discord.js');
 const engagement = require('../engagement');
 const memoryStore = require('../memoryStore');
+const view = require('../memoryView');
 
 const OPTED_OUT_START = [
 	'Understood. In every server, Chester will no longer react to you, reply to you or greet you on his own,',
 	'and your messages will not be sent to an AI model for that purpose.',
 ].join(' ');
-const MEMORY_FORGOTTEN = 'He will also remember nothing new about you, and anything he held that mentions you has been deleted.';
+const MEMORY_FORGOTTEN = `He will also remember nothing new about you, and ${view.YOURS} that he held has been deleted.`;
 // Said when the opt-out was saved but the old memories could not all be deleted just now: the opt-out already
-// keeps them from being used, and /forgetme finishes the job.
-const MEMORY_NOT_ALL_FORGOTTEN = 'He will also remember nothing new about you, and will not use what he already held, but I could not delete all of it just now. Please run `/forgetme` in a little while.';
+// keeps them from being used, and /forgetme finishes the job (running /quiet again would undo the opt-out).
+const MEMORY_NOT_ALL_FORGOTTEN = 'He will also remember nothing new about you and will not use what he already held, but I could not delete all of it just now. Please run `/forgetme` in a little while, and leave `/quiet` as it is until then.';
 const OPTED_OUT_END = [
 	'If you mention him he will still answer, since you asked.',
 	'To answer, he reads the recent messages in that channel, as he always has, and that includes anyone\'s,',
@@ -33,9 +38,10 @@ const NOT_SAVED = 'Sorry, I could not save that just now, so nothing was changed
 const NOT_REMEMBERED = 'Note: this bot is not keeping settings on disk right now, so this will be forgotten when it restarts, and you would need to run `/quiet` again.';
 
 /** Deletes what Chester remembers about the member. @returns {boolean} whether all of it is gone */
-function forgetEverything(userId) {
+function forgetMemories(userId) {
 	try {
-		return memoryStore.getMemory().forgetMember(userId).failed === 0;
+		const { failed, listFailed } = memoryStore.getMemory().forgetMember(userId);
+		return failed === 0 && !listFailed;
 	} catch (err) {
 		console.error('[Memory] /quiet could not delete what is remembered:', err);
 		return false;
@@ -53,7 +59,7 @@ module.exports = {
 			const optedOut = store.toggleOptOut(interaction.user.id);
 			if (optedOut) {
 				// After the opt-out is saved, so that nothing new can be stored while the old is deleted.
-				const allGone = forgetEverything(interaction.user.id);
+				const allGone = forgetMemories(interaction.user.id);
 				content = [OPTED_OUT_START, allGone ? MEMORY_FORGOTTEN : MEMORY_NOT_ALL_FORGOTTEN, OPTED_OUT_END].join(' ');
 				if (!store.health().persistent) content += ` ${NOT_REMEMBERED}`;
 			} else {
@@ -64,6 +70,6 @@ module.exports = {
 			content = NOT_SAVED;
 		}
 		// Outside the try: a failure to send the reply must not be reported as a failure to save.
-		return interaction.reply({ content, flags: MessageFlags.Ephemeral, allowedMentions: { parse: [] } });
+		return interaction.reply(view.privateReply(content));
 	},
 };

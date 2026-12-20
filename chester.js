@@ -50,9 +50,10 @@ const userTimers = {
 
 const commandsWithDelays = [
 	// commands which require a delay after execution
-	// (not "engage" or "memory": an admin setting a server up runs several in a row)
-	// ("mymemory" and "forgetme" read and rewrite files, so they are not for spamming)
-	"library", "ping", "quote", "quiet", "mymemory", "forgetme"
+	// (not "engage", "memory" or "mymemory": an admin setting a server up, or a member looking at
+	// their list and then deleting from it, runs several in a row)
+	// ("forgetme" goes through every server's file, so it is not for spamming)
+	"library", "ping", "quote", "quiet", "forgetme"
 ];
 
 function updateTimers() {
@@ -218,7 +219,17 @@ if (engagementRun) {
 discordClient.on('clientReady', () => {
 	console.log(`Logged in to Discord as ${discordClient.user.tag}!`);
 	engagementRun?.start();
-	memoryStore.startSweeping();   // removes expired memories from disk; does nothing unless MEMORY=on
+	memoryStore.startSweeping();   // removes expired memories from disk, whatever MEMORY says: it only ever deletes
+});
+
+// Chester has been removed from a server (not merely lost sight of it in an outage, which is a different
+// event): what he remembered there goes too, whatever MEMORY says.
+discordClient.on(Events.GuildDelete, (guild) => {
+	try {
+		memoryStore.getMemory().drop(guild.id);
+	} catch (err) {
+		console.error('[Memory] Could not delete the memory of a server Chester left:', err);
+	}
 });
 
 discordClient.on('messageCreate', async (message) => {

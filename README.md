@@ -291,7 +291,11 @@ levels, and this version contains only the foundation.**
 > the model when he answers: those are the next stages (the commands say so when an admin turns memory on).
 > Until then, memory stays empty, so there is nothing to see in a live server.
 
-**1. The bot-level switch (the operator).** Nothing is stored or used unless `.env` has `MEMORY=on`.
+**1. The bot-level switch (the operator).** Nothing is stored or used unless `.env` has `MEMORY=on` (`1`,
+`true` and `yes` work too, as for `ENGAGEMENT`). The operator switch only gates what is *kept and used*:
+deleting never needs it, so the commands that delete, the six-hourly clean-up of expired entries and the
+removal of a server's memory when he is removed from it all work whether it is on or not, and an admin can
+still turn a server's memory *off* while it is off.
 
 **2. The server switch (each server's admin).** Every server starts with memory off. People with the
 *Manage Server* permission use `/memory` (replies are private to them):
@@ -300,26 +304,40 @@ levels, and this version contains only the foundation.**
 | --- | --- |
 | `/memory enable enabled:<True\|False>` | Let him keep memories for this server, or stop him (what he holds stays until it expires or is cleared). |
 | `/memory status` | Whether memory is on here, how many notes, facts and summaries he holds, and whether the files are healthy. |
-| `/memory view` | The server notes and summaries he holds. Members' own facts are shown only to them. |
+| `/memory view` | The server notes and summaries he holds, with an id for each. Members' own facts are shown only to them (but `/memory clear` deletes those too). |
+| `/memory remove id:<id>` | Delete one server note or summary by its id. A member's own fact is not picked out this way: it goes with `/memory clear`, or the member deletes it. |
 | `/memory clear` | Delete everything he holds for this server (the on/off setting is kept). |
 
 **Members are in charge of what is about them.** Anyone can use, in any server:
 
 | Command | What it does |
 | --- | --- |
-| `/mymemory list` | Everything he holds in this server that mentions you, with an id for each. |
-| `/mymemory forget id:<id>` | Delete one of them. You cannot delete what does not mention you. |
-| `/forgetme` | Delete everything he holds that mentions you, **in every server**. |
-| `/quiet` | As before, and now also: he stores nothing new about you, and what he held is deleted. |
+| `/mymemory list` | Everything he holds in this server that came from you, or from a chat you were in, with an id for each. |
+| `/mymemory forget id:<id>` | Delete one of them. You cannot delete what is not in your list, and the reply does not say whether it exists. |
+| `/forgetme` | Delete everything he holds that came from you or from chats you were in, **in every server**. |
+| `/quiet` | As before, and now also: he stores nothing new about you, and the same things are deleted, in every server. Running it again turns the opt-out off but does not bring anything back. |
 
 `/mymemory` and `/forgetme` work even when memory is switched off, so nobody is ever locked out of removing
-their own data.
+their own data. `/forgetme` (not `/mymemory`) has the five-second pause between uses that `/quiet` has,
+since it goes through every server's file.
+
+**What "came from you" means, and what it does not.** Every entry carries the ids of the people whose words
+went into it: the one who said a fact, or everyone who took part in a chat that was summarised. Those are
+the entries your commands find. A note or summary written about someone who was *not* in the chat, and so is
+not listed on it, is not found by their `/forgetme`; the commands say so, and an admin can delete such an
+entry with `/memory remove` or `/memory clear`. (The stage that writes summaries is meant to be told not to
+write about people who are not in the chat.)
+
+**Honest answers.** When a file cannot be read or saved, the commands say that, not "nothing is held",
+"Cleared 0" or "no such entry", and `/forgetme` and `/quiet` never claim everything was deleted unless every
+server's file was checked and changed.
 
 **What is kept, and for how long.** Each entry is one plain line (no links, mentions or markup; the same
-rules as a reply), with the ids of everyone whose words went into it. An entry that lists someone who has
-opted out is never stored and never used, and an unreadable opt-out file counts as everybody opted out. Entries
-expire **90 days** after they were written (an identical one written again starts its 90 days afresh). The
-numbers below are first-release proposals, in `memoryStore.js`:
+rules as a reply, and no `||` or backticks, which could hide it or break a list), with the ids of everyone
+whose words went into it. An entry that lists someone who has opted out is never stored and never used, and
+an unreadable opt-out file counts as everybody opted out. Entries expire **90 days** after they were written
+(an identical one written again starts its 90 days afresh). The numbers below are first-release proposals,
+in `memoryStore.js`:
 
 | Kind | Longest | Kept |
 | --- | --- | --- |
@@ -334,7 +352,18 @@ memory, which is for tests (`/memory status` says so, since nothing would outlas
 temporary file, flushes it, then renames it into place, and a change that cannot be saved is undone. A file
 that cannot be understood is never overwritten: that server counts as off until it is mended, and the log says
 so (once an hour). Expired entries are removed from the files every six hours, including those of servers
-nobody writes to.
+nobody writes to, and a server's file is deleted when he is removed from that server (not when Discord
+merely reports an outage).
+
+- **What is read back is not trusted.** An entry in a file that is not valid (a wrong id or kind, text that
+  has links, line breaks or markup, a date in the future, a missing person list) is ignored, and is erased from
+  the file the next time anything changes it, including the six-hourly clean-up. A file over 2 MB is treated
+  as unreadable. Leftover `.tmp` files from a crash are deleted by the same clean-up.
+- **One writer per folder.** Chester keeps what he has read in memory, so run one instance per `MEMORY_DIR`.
+  Two processes sharing a folder would overwrite each other.
+- **The folder is created readable only by the bot's user (mode `0700`) on Linux.** On Windows the folder
+  inherits its parent's permissions, so keep it where only the account running Chester can read it. If
+  `MEMORY_DIR` points inside the repository, make sure it is git-ignored.
 
 **Things to know before turning it on.**
 

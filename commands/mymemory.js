@@ -1,15 +1,16 @@
 /*
  * Command: /mymemory
- * Any member can see what Chester holds that lists them in this server, and delete any of it.
- * It works whatever the switches say: nobody is locked out of their own data.
- * For everything in every server at once, see /forgetme.
+ * Any member can see what Chester holds in this server that came from them or from a chat they were
+ * in, and delete any of it. It works whatever the switches say: nobody is locked out of their own
+ * data. For everything in every server at once, see /forgetme.
  */
 
-const { SlashCommandBuilder, InteractionContextType, MessageFlags } = require('discord.js');
+const { SlashCommandBuilder, InteractionContextType } = require('discord.js');
 const memoryStore = require('../memoryStore');
 const view = require('../memoryView');
 
-const NOT_SAVED = 'Sorry, I could not change that just now. Please try again later.';
+const MAX_ID_INPUT = 32;   // an id is 8 digits; room for stray spaces
+const LIST_FOOTER = '\nDelete one with /mymemory forget (then list again to see more), or everything in every server with /forgetme.';
 
 const data = new SlashCommandBuilder()
 	.setName('mymemory')
@@ -17,33 +18,31 @@ const data = new SlashCommandBuilder()
 	.setContexts(InteractionContextType.Guild)
 	.addSubcommand((s) => s
 		.setName('list')
-		.setDescription('Show what he holds that mentions you in this server.'))
+		.setDescription('Show what he holds in this server that came from you or from chats you were in.'))
 	.addSubcommand((s) => s
 		.setName('forget')
 		.setDescription('Delete one thing he holds about you.')
-		.addStringOption((o) => o.setName('id').setDescription('The id shown by /mymemory list').setRequired(true).setMaxLength(32)));
+		.addStringOption((o) => o.setName('id').setDescription('The id shown by /mymemory list').setRequired(true).setMaxLength(MAX_ID_INPUT)));
 
 const HANDLERS = new Map([
 	['list', ({ memory, guildId, userId }) => {
 		const mine = memory.list(guildId, { userId });
-		if (mine.length === 0) return 'He holds nothing that mentions you in this server.';
-		return `${view.formatEntries(mine)}\nDelete one with /mymemory forget, or everything in every server with /forgetme.`;
+		if (mine === null) return view.CANNOT_READ;
+		if (mine.length === 0) return `He holds nothing in this server that is ${view.YOURS}.`;
+		return view.formatEntries(mine, { reserve: LIST_FOOTER.length }) + LIST_FOOTER;
 	}],
 	['forget', ({ interaction, memory, guildId, userId }) => {
 		const id = interaction.options.getString('id', true).trim().toLowerCase();
-		const gone = memory.removeOwn(guildId, userId, id);
-		return gone ? 'Deleted.' : 'He holds nothing with that id that mentions you. Use the id shown by /mymemory list.';
+		const result = memory.removeOwn(guildId, userId, id);
+		if (!result.ok) return view.CANNOT_CHANGE;
+		return result.removed ? 'Deleted.' : 'He holds nothing with that id that came from you or from a chat you were in. Use the id shown by /mymemory list.';
 	}],
 ]);
 
 module.exports = {
 	data,
 	async execute(interaction) {
-		const reply = (content) => interaction.reply({
-			content: view.fit(content),
-			flags: MessageFlags.Ephemeral,
-			allowedMentions: { parse: [] },
-		});
+		const reply = (content) => interaction.reply(view.privateReply(content));
 
 		if (!interaction.inCachedGuild()) return reply('This works only inside a server, since what he remembers is kept for each server apart.');
 
@@ -55,7 +54,7 @@ module.exports = {
 				: 'I do not know that subcommand.';
 		} catch (err) {
 			console.error('[Memory] /mymemory failed:', err);
-			content = NOT_SAVED;
+			content = view.CANNOT_CHANGE;
 		}
 		return reply(content);
 	},
