@@ -1,7 +1,10 @@
 'use strict';
 
 const { ApplicationFlagsBitField } = require('discord.js');
-const { inspect, decodeIntents, neededBy, render } = require('../tools/check-engagement');
+const engagement = require('../engagement');
+const {
+  STATE, INTENT_NAMES, inspect, decodeIntents, exitCodeFor, render, EXIT_OK, EXIT_NOT_READY, EXIT_COULD_NOT_CHECK,
+} = require('../tools/check-engagement');
 
 const F = ApplicationFlagsBitField.Flags;
 const httpError = (status) => Object.assign(new Error(`HTTP ${status}`), { response: { status } });
@@ -37,15 +40,42 @@ describe('decodeIntents', () => {
   });
 });
 
-describe('neededBy', () => {
-  test('nothing built needs nothing', () => {
-    expect(neededBy(NOTHING)).toEqual({ messageContent: false, guildMembers: false });
+describe('the intents are named once each, wherever they are listed', () => {
+  test('the portal flags, the build\'s needs and the names shown all cover exactly the same intents', () => {
+    const decoded = Object.keys(decodeIntents(0)).sort();
+    expect(decoded.length).toBeGreaterThan(0);
+    expect(Object.keys(engagement.neededIntents({})).sort()).toEqual(decoded);
+    expect(Object.keys(INTENT_NAMES).sort()).toEqual(decoded);
+  });
+});
+
+describe('what this build needs is what the bot itself will ask for', () => {
+  const Bits = { Guilds: 1, GuildMessages: 2, MessageContent: 4, GuildMembers: 8 };
+
+  test('the tool and chester.js use the same rule: a build that needs an intent is a build that requests it', async () => {
+    const behaviours = Object.keys(engagement.AVAILABLE);
+    expect(behaviours.length).toBeGreaterThan(0);
+    const portalWithNothing = fakeHttp(app(0));
+    let someNeedAnIntent = 0;
+    for (const behaviour of behaviours) {
+      const available = { [behaviour]: true };
+      const r = await inspect({ env: { ...ENV, ENGAGEMENT: 'on' }, http: portalWithNothing, available });
+      const requested = engagement.gatewayIntents(Bits, { env: { ENGAGEMENT: 'on' }, available });
+      expect(r.needed.messageContent).toBe(requested.includes(Bits.MessageContent));
+      expect(r.needed.guildMembers).toBe(requested.includes(Bits.GuildMembers));
+      // and a build that requests an intent the portal lacks is exactly a build the tool refuses
+      expect(r.ok).toBe(!(r.needed.messageContent || r.needed.guildMembers));
+      if (!r.ok) someNeedAnIntent += 1;
+    }
+    expect(someNeedAnIntent).toBeGreaterThan(0);   // not vacuous
   });
 
-  test('reading messages needs Message Content; greeting needs Server Members', () => {
-    for (const b of ['react', 'chime', 'start']) expect(neededBy({ [b]: true })).toEqual({ messageContent: true, guildMembers: false });
-    expect(neededBy({ greet: true })).toEqual({ messageContent: false, guildMembers: true });
-    expect(neededBy(EVERYTHING)).toEqual({ messageContent: true, guildMembers: true });
+  test('"the finished feature" is every behaviour this build knows about, not a list kept here', async () => {
+    const r = await inspect({ env: ENV, http: fakeHttp(app(0)), available: NOTHING });
+    expect(r.eventually).toEqual(engagement.neededIntents(
+      Object.fromEntries(Object.keys(engagement.AVAILABLE).map((b) => [b, true])),
+    ));
+    expect(Object.values(r.eventually).some(Boolean)).toBe(true);
   });
 });
 
@@ -67,9 +97,56 @@ describe('inspect', () => {
     expect(http.get.mock.calls[1][0]).toBe('https://discord.com/api/v10/applications/@me');
   });
 
-  test('gate off: fine whatever the portal says, and reports what is missing for later', async () => {
+  test('the token is sent exactly as the bot would send it, so a stray space cannot make the check pass when login would fail', async () => {
+    const http = fakeHttp(app(0));
+    await inspect({ env: { ...ENV, PROD_DISCORD_TOKEN: ' padded-token ' }, http, available: NOTHING });
+    expect(http.get.mock.calls[0][1].headers.Authorization).toBe('Bot  padded-token ');
+    const blank = await inspect({ env: { ...ENV, PROD_DISCORD_TOKEN: '   ' }, http, available: NOTHING });
+    expect(blank.state).toBe('no-token');
+  });
+
+  test('the token is sent the way discord.js sends it: a leading "Bot " or "Bearer " is dropped, nothing else', async () => {
+    const sent = async (token) => {
+      const http = fakeHttp(app(0));
+      await inspect({ env: { ...ENV, PROD_DISCORD_TOKEN: token }, http, available: NOTHING });
+      return http.get.mock.calls[0][1].headers.Authorization;
+    };
+    expect(await sent('abc.def')).toBe('Bot abc.def');
+    expect(await sent('Bot abc.def')).toBe('Bot abc.def');          // a .env that says PROD_DISCORD_TOKEN=Bot ... logs in fine, so it checks fine
+    expect(await sent('bot abc.def')).toBe('Bot abc.def');
+    expect(await sent('Bearer abc.def')).toBe('Bot abc.def');
+    expect(await sent('Botabc.def')).toBe('Bot abc.def');           // discord.js's rule drops the word, even with no space
+    expect(await sent('abc.Bot def')).toBe('Bot abc.Bot def');      // only at the start
+  });
+
+  test('a token that is nothing but the prefix is no token', async () => {
+    const http = fakeHttp(app(0));
+    for (const token of ['Bot', 'Bot ', 'Bearer   ']) {
+      const r = await inspect({ env: { ...ENV, PROD_DISCORD_TOKEN: token }, http, available: NOTHING });
+      expect(r.state).toBe('no-token');
+    }
+    expect(http.get).not.toHaveBeenCalled();
+  });
+
+  test('gate off, build needs an intent the portal lacks: NOT ready, because turning it on would make login fail', async () => {
     const r = await inspect({ env: ENV, http: fakeHttp(app(0)), available: EVERYTHING });
-    expect(r).toMatchObject({ ok: true, state: 'ok', enabled: false });
+    expect(r).toMatchObject({ ok: false, state: STATE.MISSING_INTENT, enabled: false });
+    expect(r.detail).toMatch(/ENGAGEMENT is off, but Message Content intent and Server Members intent are not enabled/);
+    expect(r.detail).toMatch(/turning it on would make login fail/);
+    expect(r.missing).toEqual(['messageContent', 'guildMembers']);
+    expect(exitCodeFor(r)).toBe(EXIT_NOT_READY);
+  });
+
+  test('gate off, build needs an intent and the portal has it: safe to turn on', async () => {
+    const r = await inspect({ env: ENV, http: fakeHttp(app(F.GatewayMessageContentLimited)), available: { react: true } });
+    expect(r).toMatchObject({ ok: true, state: STATE.OK, enabled: false, missing: [] });
+    expect(r.detail).toMatch(/safe to turn on/);
+  });
+
+  test('gate off, build needs nothing: fine whatever the portal says, and what is missing for later is reported', async () => {
+    const r = await inspect({ env: ENV, http: fakeHttp(app(0)), available: NOTHING });
+    expect(r).toMatchObject({ ok: true, state: STATE.OK, enabled: false });
+    expect(r.detail).toMatch(/nothing extra is requested/);
     expect(r.portal).toEqual({ messageContent: false, guildMembers: false });
   });
 
@@ -105,8 +182,18 @@ describe('inspect', () => {
     expect(odd.detail).toContain('503');
   });
 
-  test('a response without flags counts as nothing enabled', async () => {
-    const r = await inspect({ env: ENV, http: fakeHttp(async () => ({ data: {} })), available: NOTHING });
+  test.each([[{}], [undefined], ['<html>gateway error</html>'], [{ flags: 'lots' }], [{ flags: null }]])(
+    'an answer without usable flags (%j) is not read as "nothing enabled": it could not be checked',
+    async (data) => {
+      const r = await inspect({ env: { ...ENV, ENGAGEMENT: 'on' }, http: fakeHttp(async () => ({ data })), available: EVERYTHING });
+      expect(r).toMatchObject({ ok: false, state: 'unexpected-response' });
+      expect(r.portal).toBeUndefined();
+      expect(exitCodeFor(r)).toBe(EXIT_COULD_NOT_CHECK);
+    },
+  );
+
+  test('flags of 0 are a real answer: nothing is enabled', async () => {
+    const r = await inspect({ env: ENV, http: fakeHttp(app(0)), available: NOTHING });
     expect(r.portal).toEqual({ messageContent: false, guildMembers: false });
   });
 
@@ -134,14 +221,62 @@ describe('render', () => {
     expect(text).toMatch(/Before the finished feature: enable Server Members intent in the Developer Portal/);
   });
 
-  test('a failure says FAIL and what to do', async () => {
+  test('a failure says FAIL and what to do about it', async () => {
     const text = render(await inspect({ env: { ...ENV, ENGAGEMENT: 'on' }, http: fakeHttp(app(0)), available: { react: true } }));
     expect(text).toContain('FAIL:');
     expect(text).toContain('ENGAGEMENT: on');
+    expect(text).toMatch(/To fix: enable Message Content intent in the Developer Portal \(Bot > Privileged Gateway Intents\), or leave ENGAGEMENT off/);
+    const toFix = text.split('\n').find((line) => line.startsWith('To fix'));
+    expect(toFix).not.toMatch(/Server Members/);                                  // only what is actually missing now
+    expect(text).toMatch(/Before the finished feature: enable Server Members intent/);   // what a later version will need
+  });
+
+  test('with ENGAGEMENT off, a missing intent is something to do BEFORE switching it on, not something that can wait', async () => {
+    const text = render(await inspect({ env: ENV, http: fakeHttp(app(0)), available: { react: true } }));
+    expect(text).toContain('FAIL:');
+    expect(text).toMatch(/Before setting ENGAGEMENT=on: enable Message Content intent in the Developer Portal/);
+    expect(text).not.toMatch(/leave ENGAGEMENT off/);                               // it is off already
+    expect(text).not.toMatch(/Before the finished feature: enable Message Content/); // not filed under "later"
+    expect(text).toMatch(/Before the finished feature: enable Server Members intent/);
+  });
+
+  test('when this build asks for no intent, a green result says that it proves nothing yet', async () => {
+    const text = render(await inspect({ env: { ...ENV, ENGAGEMENT: 'on' }, http: fakeHttp(app(0)), available: NOTHING }));
+    expect(text).toContain('OK:');
+    expect(text).toMatch(/requests no privileged intents/);
+    const needy = render(await inspect({ env: ENV, http: fakeHttp(app(0)), available: { react: true } }));
+    expect(needy).not.toMatch(/requests no privileged intents/);
   });
 
   test('without a portal result it still renders the verdict', async () => {
     const text = render(await inspect({ env: {}, http: fakeHttp(app(0)) }));
     expect(text).toMatch(/FAIL: .*TEST_DISCORD_TOKEN is not set/);
+  });
+});
+
+describe('exit status', () => {
+  const ok = { env: ENV, available: NOTHING };
+
+  test('0 when ready, 1 when an intent is missing, 2 when it could not be checked', async () => {
+    expect([EXIT_OK, EXIT_NOT_READY, EXIT_COULD_NOT_CHECK]).toEqual([0, 1, 2]);
+    expect(exitCodeFor(await inspect({ ...ok, http: fakeHttp(app(0)) }))).toBe(EXIT_OK);
+    expect(exitCodeFor(await inspect({ env: { ...ENV, ENGAGEMENT: 'on' }, http: fakeHttp(app(0)), available: { react: true } }))).toBe(EXIT_NOT_READY);
+    expect(exitCodeFor(await inspect({ env: { APP_ENV: 'prod' }, http: fakeHttp(app(0)) }))).toBe(EXIT_COULD_NOT_CHECK);
+    expect(exitCodeFor(await inspect({ env: ENV, http: fakeHttp(async () => { throw httpError(401); }) }))).toBe(EXIT_COULD_NOT_CHECK);
+    expect(exitCodeFor(await inspect({ env: ENV, http: fakeHttp(async () => { throw httpError(503); }) }))).toBe(EXIT_COULD_NOT_CHECK);
+  });
+
+  test('every state inspect can return has an exit code of its own kind (none is quietly OK)', async () => {
+    const results = [
+      await inspect({ ...ok, http: fakeHttp(app(0)) }),
+      await inspect({ env: { ...ENV, ENGAGEMENT: 'on' }, http: fakeHttp(app(0)), available: { react: true } }),
+      await inspect({ env: ENV, http: fakeHttp(app(0)), available: { react: true } }),          // gate off: just as not ready
+      await inspect({ env: {}, http: fakeHttp(app(0)) }),
+      await inspect({ env: ENV, http: fakeHttp(async () => { throw httpError(401); }) }),
+      await inspect({ env: ENV, http: fakeHttp(async () => { throw httpError(500); }) }),
+      await inspect({ env: ENV, http: fakeHttp(async () => ({ data: {} })) }),
+    ];
+    expect(new Set(results.map((r) => r.state))).toEqual(new Set(Object.values(STATE)));   // every state there is, none missed
+    for (const r of results) expect(exitCodeFor(r) === EXIT_OK).toBe(r.ok);
   });
 });

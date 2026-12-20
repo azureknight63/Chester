@@ -969,6 +969,96 @@ describe('multiple providers', () => {
             expect(hostsTried(post)).toContain('groq');
         });
 
+        test('skipResting passes a resting provider over before looking up its models (no OpenRouter list fetch)', async () => {
+            process.env.LLM_PROVIDERS = 'openrouter';
+            byProvider({ openrouter: fail('bad key', 401) });
+            const { chat } = load();
+            const only = { providers: ['openrouter'], skipResting: true };
+            await expect(chat([{ role: 'user', content: 'hi' }], only)).rejects.toThrow('All models exhausted');   // OpenRouter now rests
+            expect(modelManager.getFreeModels).toHaveBeenCalledTimes(1);                                         // the first call did need the list
+            const err = await chat([{ role: 'user', content: 'hi' }], only).catch((e) => e);
+            expect(err.code).toBe('LLM_UNAVAILABLE');
+            expect(modelManager.getFreeModels).toHaveBeenCalledTimes(1);                                         // the second did not
+        });
+
+        test('a restriction that is not a list is a mistake, not "no restriction": it never quietly includes OpenRouter', async () => {
+            const post = byProvider({ groq: ok('g'), cerebras: ok('c'), openrouter: ok('or') });
+            const { chat, isAvailable } = load();
+            for (const providers of ['groq', new Set(['groq']), { groq: true }, 5, true]) {
+                await expect(chat([{ role: 'user', content: 'hi' }], { providers })).rejects.toThrow(TypeError);
+                expect(() => isAvailable({ providers })).toThrow(TypeError);
+            }
+            expect(post).not.toHaveBeenCalled();
+        });
+
+        test('no restriction at all (absent, undefined or null) means the whole chain; an empty list means nothing is allowed', async () => {
+            const post = byProvider({ groq: ok('g'), cerebras: ok('c'), openrouter: ok('or') });
+            const { chat, isAvailable } = load();
+            for (const opts of [{}, { providers: undefined }, { providers: null }]) {
+                expect((await chat([{ role: 'user', content: 'hi' }], opts)).provider).toBe('groq');
+                expect(isAvailable(opts)).toBe(true);
+            }
+            post.mockClear();
+            const err = await chat([{ role: 'user', content: 'hi' }], { providers: [] }).catch((e) => e);
+            expect(err.code).toBe('LLM_NO_PROVIDER');
+            expect(err.message).toMatch(/None of the allowed providers \(none\)/);
+            expect(isAvailable({ providers: [] })).toBe(false);
+            expect(post).not.toHaveBeenCalled();
+        });
+
+        test('skipResting must be true or false: "true" or 1 is a mistake, not a switch', async () => {
+            const post = byProvider({ groq: ok('g'), cerebras: ok('c'), openrouter: ok('or') });
+            const { chat } = load();
+            for (const skipResting of ['true', 1, 'yes', {}, null]) {
+                await expect(chat([{ role: 'user', content: 'hi' }], { skipResting })).rejects.toThrow(/skipResting/);
+            }
+            expect(post).not.toHaveBeenCalled();
+            for (const skipResting of [true, false, undefined]) {
+                expect((await chat([{ role: 'user', content: 'hi' }], { skipResting })).provider).toBe('groq');
+            }
+        });
+
+        test('the error codes are exported, are what chat() throws, and cannot be changed', async () => {
+            const { LLM_ERROR_CODES, chat } = load();
+            expect(Object.isFrozen(LLM_ERROR_CODES)).toBe(true);
+            expect(Object.values(LLM_ERROR_CODES).sort()).toEqual(['LLM_NO_PROVIDER', 'LLM_UNAVAILABLE']);
+            process.env.LLM_PROVIDERS = 'openrouter';
+            const noProvider = await chat([{ role: 'user', content: 'hi' }], restricted).catch((e) => e);
+            expect(noProvider.code).toBe(LLM_ERROR_CODES.NO_PROVIDER);
+            byProvider({ groq: fail('bad key', 401), cerebras: fail('no credit', 402), openrouter: ok() });
+            delete process.env.LLM_PROVIDERS;
+            const again = load();
+            await again.chat([{ role: 'user', content: 'hi' }], restricted).catch(() => { });
+            const unavailable = await again.chat([{ role: 'user', content: 'hi' }], restricted).catch((e) => e);
+            expect(unavailable.code).toBe(again.LLM_ERROR_CODES.UNAVAILABLE);
+        });
+
+        test('"nothing to try" is only reported as LLM_UNAVAILABLE for skipResting; otherwise it is an ordinary failure', async () => {
+            process.env.GROQ_API_KEY = 'k';
+            process.env.LLM_PROVIDERS = 'groq';
+            jest.resetModules();
+            jest.doMock('../providers', () => ({ ...jest.requireActual('../providers'), configuredModels: () => [] }));
+            try {
+                const { chat } = load();
+                const plain = await chat([{ role: 'user', content: 'hi' }]).catch((e) => e);
+                expect(plain.message).toMatch(/All models exhausted/);
+                expect(plain.code).toBeUndefined();
+                const optional = await chat([{ role: 'user', content: 'hi' }], { skipResting: true }).catch((e) => e);
+                expect(optional.code).toBe('LLM_UNAVAILABLE');
+            } finally {
+                jest.dontMock('../providers');
+            }
+        });
+
+        test('a restricted call does not log the "Providers in use" note, which describes the whole chain', async () => {
+            process.env.LLM_PROVIDERS = 'groq,cerebras,openrouter';
+            byProvider({ groq: ok('g') });
+            jest.spyOn(console, 'log').mockImplementation(() => { });
+            await load().chat([{ role: 'user', content: 'hi' }], restricted);
+            const notes = console.log.mock.calls.map((c) => c.join(' ')).filter((m) => m.includes('Providers in use'));
+            expect(notes).toEqual([]);
+        });
+
         test('skipResting does not change anything while providers are healthy', async () => {
             const post = byProvider({ groq: ok('fast'), cerebras: ok('c'), openrouter: ok('or') });
             const result = await load().chat([{ role: 'user', content: 'hi' }], restricted);
@@ -1025,6 +1115,17 @@ describe('multiple providers', () => {
 
             test('OpenRouter counts as available while it is not resting, since it always has a fallback model', () => {
                 expect(load().isAvailable({ providers: ['openrouter'] })).toBe(true);
+            });
+
+            test('OpenRouter stops counting once its daily cap has rested it as a whole', async () => {
+                process.env.LLM_PROVIDERS = 'openrouter,groq';
+                byProvider({ openrouter: fail('Rate limit exceeded: free-models-per-day', 429), groq: ok('g') });
+                const { chat, isAvailable } = load();
+                expect(isAvailable({ providers: ['openrouter'] })).toBe(true);    // nothing has gone wrong yet
+                await chat([{ role: 'user', content: 'hi' }]);                   // the daily cap rests OpenRouter
+                expect(isAvailable({ providers: ['openrouter'] })).toBe(false);
+                expect(isAvailable({ providers: ['groq'] })).toBe(true);          // the others are unaffected
+                expect(isAvailable()).toBe(true);
             });
         });
     });

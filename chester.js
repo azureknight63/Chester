@@ -31,11 +31,11 @@ const discordClientId = APP_ENV === 'prod'
 
 console.log(`[INFO] Environment: ${APP_ENV}`);
 console.log(`[INFO] Using bot: ${APP_ENV === 'prod' ? 'PRODUCTION' : 'TEST'}`);
+console.log(`[INFO] Proactive engagement: ${engagement.isEnabled() ? 'ENABLED (servers still start at level off)' : 'disabled'}`);
 
 // Proactive engagement (reacting, joining in, greeting) is off unless ENGAGEMENT=on; only then,
 // and only for behaviours that exist in this build, are the extra privileged intents requested.
 const discordClient = new Client({ intents: engagement.gatewayIntents(GatewayIntentBits) });
-console.log(`[INFO] Proactive engagement: ${engagement.isEnabled() ? 'ENABLED (servers still start at level off)' : 'disabled'}`);
 const cron = require('node-cron');
 const filePath = 'daily_list.json';
 
@@ -47,7 +47,8 @@ const userTimers = {
 
 const commandsWithDelays = [
 	// commands which require a delay after execution
-	"library", "ping", "quote", "engage", "quiet"
+	// (not "engage": an admin setting a server up runs several in a row)
+	"library", "ping", "quote", "quiet"
 ];
 
 function updateTimers() {
@@ -148,7 +149,10 @@ for (const file of commandFiles) {
 })();
 
 discordClient.on(Events.InteractionCreate, async interaction => {
-	console.log(`${interaction.user.tag} in #${interaction.channel.name} triggered an interaction.`);
+	// A command run in a DM has no named channel, and a channel the bot has not cached has none either.
+	const unnamed = interaction.inGuild?.() ? 'an uncached channel' : 'a direct message';
+	const where = interaction.channel?.name ? `#${interaction.channel.name}` : unnamed;
+	console.log(`${interaction.user.tag} in ${where} triggered an interaction.`);
 	if (interaction.isChatInputCommand()) {
 		const command = interaction.client.commands.get(interaction.commandName);
 		if (!command) {
@@ -188,11 +192,7 @@ discordClient.on(Events.InteractionCreate, async interaction => {
 });
 
 discordClient.login(discordToken).catch((err) => {
-	console.error(`[FATAL] Discord login failed: ${err.code ?? ''} ${err.message}`);
-	if (err.code === 'DisallowedIntents') {
-		console.error('[FATAL] ENGAGEMENT=on asks for an intent that is not enabled in the Discord Developer Portal. '
-			+ 'Enable it there (Bot > Privileged Gateway Intents) or unset ENGAGEMENT, then restart. `npm run check:engagement` shows what is enabled.');
-	}
+	engagement.explainLoginFailure(err).forEach((line) => console.error(line));
 	process.exit(1);
 });
 

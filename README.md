@@ -122,8 +122,10 @@ and *Server Members* intents in the Discord Developer Portal (Bot > Privileged G
 
     npm run check:engagement
 
-which makes one read-only request and tells you what the portal allows. If `ENGAGEMENT=on` asks for an
-intent the portal has not enabled, Discord refuses the login and the bot stays down (the log says why).
+which makes one read-only request and tells you what the portal allows. Run it **before** turning the
+switch on: if this version needs an intent the portal has not enabled, it says so (and exits with status 1)
+even while `ENGAGEMENT` is still off. If `ENGAGEMENT=on` asks for an intent the portal has not enabled,
+Discord refuses the login and the bot stays down (the log says why).
 
 **2. The server switch (each server's admin).** Every server starts at level `off`. People with the
 *Manage Server* permission use `/engage` (replies are private to them):
@@ -144,15 +146,37 @@ intent the portal has not enabled, Discord refuses the login and the bot stays d
 | `lively` | Also opens a conversation, with a fitting Chesterton quote, in a channel that has gone quiet |
 
 Each level is also rate-limited (for example, at `friendly`: at most one reply per channel per 30 minutes
-and 8 a day per server). The numbers are in `engagementPolicy.js`. During quiet hours he does nothing,
-except that greetings still happen.
+and 8 a day per server). The numbers are in `engagementPolicy.js`; they are first-release proposals, so
+adjust them there. The counters live in memory, so a restart starts them again from zero. During quiet
+hours he does nothing, except that greetings still happen.
 
 **Members can opt out.** Anyone can run `/quiet`: from then on, in every server, Chester will not react
-to, reply to or greet them unless they mention him, and their messages are dropped before anything is
-sent to an AI model for that purpose. Running it again undoes it.
+to, reply to or greet them on his own, and their messages are dropped before anything is sent to an AI
+model for that purpose. Running it again undoes it. It does not change what happens when someone
+mentions him: to answer, he reads the recent messages in that channel, as he always has, and `/quiet`
+says so.
 
-**What is stored.** `engagement.json` (git-ignored) holds each server's level, channel ids, greeting
-channel and quiet hours, plus the user ids of members who ran `/quiet`. It never holds message text.
+**What is stored.** `engagement.json` (git-ignored, in the app folder; the `ENGAGEMENT_FILE` variable
+moves it, and `ENGAGEMENT_FILE=off` keeps everything in memory, which is for tests; `/engage` and `/quiet`
+both say so when that is the case, since nothing would outlast a restart) holds each server's
+level, channel ids, greeting channel and quiet hours, plus the user ids of members who ran `/quiet`. It
+never holds message text. A blank `ENGAGEMENT_FILE` means the default file, not "off".
+
+**If the file goes wrong.** Settings, above all opt-outs, are never silently overwritten:
+
+- A file that is not valid JSON (a write cut short, say) is moved aside as `engagement.json.corrupt-<time>`.
+  He then starts with the `/quiet` opt-outs that can still be read out of it and no other settings, so
+  servers are back at level `off`. The log says how many opt-outs were recovered, and `/engage status`
+  carries a note. If you restore the original, do it while the bot is stopped, or it is overwritten.
+- A file that is valid JSON but only partly understood (a hand edit with a wrong type, an opt-out id that is
+  not a string) is used as far as it can be, and a copy of the original is kept as
+  `engagement.json.corrupt-<time>`, with a log line saying what was left out. A byte-order mark added by a
+  Windows editor is not a problem.
+- A file that cannot be read (or a damaged one that cannot be moved or copied aside) is left alone: every
+  change is refused, every member counts as opted out, and nothing is written, until it can be read again.
+  It is looked at again every few seconds, not on every message.
+- A change that cannot be saved is undone and the admin is told nothing changed. Saving writes a temporary
+  file, flushes it to disk, then renames it into place, so a crash cannot leave half a file.
 
 **Which AI providers it may use** (for the stages that talk): only the fast ones, Groq and Cerebras, never
 OpenRouter, and never one that is resting after a recent failure, so unprompted chatter cannot take

@@ -10,18 +10,23 @@
  *   - decide(), which combines all of that into one answer: may he do X here, now?
  *
  * Caps use rolling windows (an hour, 24 hours), so they need no time zone. Nothing here is
- * persisted: after a restart the counters start again from zero, which can only make him
- * quieter than the caps allow for a short while, never louder.
+ * persisted: after a restart the counters start again from zero, so for a while he may do
+ * more than the caps would otherwise allow (every allowance is full again, and every channel
+ * is due a look at once). Callers should spread that out rather than rely on these counters
+ * across a restart.
+ *
+ * Everything that cannot be made sense of is a refusal: an unknown level, a channel described
+ * only in part, a time that is not a time. When he cannot tell, he stays silent.
  *
  * The numbers are proposals for the first release; adjust them here.
  */
 
 'use strict';
 
-const { isValidTimeZone } = require('./engagement');
+const { isValidTimeZone, isHour, DEFAULT_HOURS } = require('./engagement');
 
-const MIN = 60_000;
-const HOUR = 60 * MIN;
+const MINUTE = 60_000;
+const HOUR = 60 * MINUTE;
 const DAY = 24 * HOUR;
 
 /** The behaviours a level can allow. */
@@ -34,21 +39,23 @@ const BEHAVIOURS = Object.freeze(['react', 'chime', 'start']);
  *   chimeCooldownMs          minimum gap between replies in one channel
  *   chimesPerDay             per server, rolling 24 hours
  *   starterSilenceMs         how long a channel must have been silent before he opens a topic
+ *                            (enforced by whoever starts conversations: decide() does not know
+ *                            when a channel last had a message)
  *   startersPerChannelPerDay, startersPerDay
  */
 const RULES = Object.freeze({
   off: Object.freeze({ react: false, chime: false, start: false }),
   quiet: Object.freeze({
     react: true, chime: false, start: false,
-    evalEveryMs: 15 * MIN, reactionsPerHour: 6,
+    evalEveryMs: 15 * MINUTE, reactionsPerHour: 6,
   }),
   friendly: Object.freeze({
     react: true, chime: true, start: false,
-    evalEveryMs: 10 * MIN, reactionsPerHour: 8, chimeCooldownMs: 30 * MIN, chimesPerDay: 8,
+    evalEveryMs: 10 * MINUTE, reactionsPerHour: 8, chimeCooldownMs: 30 * MINUTE, chimesPerDay: 8,
   }),
   lively: Object.freeze({
     react: true, chime: true, start: true,
-    evalEveryMs: 5 * MIN, reactionsPerHour: 12, chimeCooldownMs: 15 * MIN, chimesPerDay: 20,
+    evalEveryMs: 5 * MINUTE, reactionsPerHour: 12, chimeCooldownMs: 15 * MINUTE, chimesPerDay: 20,
     starterSilenceMs: 6 * HOUR, startersPerChannelPerDay: 1, startersPerDay: 3,
   }),
 });
@@ -61,63 +68,121 @@ const LEVEL_BLURB = Object.freeze({
   lively: 'also opens a conversation in a channel that has gone quiet',
 });
 
-const rulesFor = (level) => RULES[level] ?? RULES.off;
+/** A level's rules. An unknown level gets the rules of "off": nothing allowed. */
+const rulesFor = (level) => (typeof level === 'string' && Object.hasOwn(RULES, level) ? RULES[level] : RULES.off);
 const levelAllows = (level, behaviour) => rulesFor(level)[behaviour] === true;
+
+/** A cap from a level's rules. A missing one is a mistake in RULES: fail loudly rather than let everything through. */
+function capOf(rules, field) {
+  const value = rules[field];
+  if (!Number.isFinite(value) || value < 0) throw new Error(`engagementPolicy: this level has no valid "${field}" cap`);
+  return value;
+}
+
+/** "1 reaction", "2 reactions", "1 reply", "2 replies". */
+const plural = (n, noun, pluralNoun = `${noun}s`) => `${n} ${n === 1 ? noun : pluralNoun}`;
+
+/** An id as a string, or null if there is none (so that `undefined` never becomes a server called "undefined"). */
+const idOf = (value) => (value === undefined || value === null || value === '' ? null : String(value));
+
+/** A time (epoch milliseconds) that can be counted with. */
+const isTime = (t) => typeof t === 'number' && Number.isFinite(t);
 
 // ---------------------------------------------------------------------------
 // Quiet hours
 // ---------------------------------------------------------------------------
 
+const hourFormats = new Map();   // time zone -> its formatter (a handful of zones, built once each)
+
 /** The hour of day (0-23) in a time zone; an invalid zone falls back to UTC. */
 function localHour(date, tz) {
-  const timeZone = isValidTimeZone(tz) ? tz : 'UTC';
-  const parts = new Intl.DateTimeFormat('en-GB', { timeZone, hour: '2-digit', hourCycle: 'h23' }).formatToParts(date);
+  const timeZone = isValidTimeZone(tz) ? tz : DEFAULT_HOURS.tz;
+  if (!hourFormats.has(timeZone)) {
+    hourFormats.set(timeZone, new Intl.DateTimeFormat('en-GB', { timeZone, hour: '2-digit', hourCycle: 'h23' }));
+  }
+  const parts = hourFormats.get(timeZone).formatToParts(date);
   return Number(parts.find((p) => p.type === 'hour').value);
 }
 
+/** Whether the server has quiet hours at all: start === end means it has none. */
+const hasQuietHours = ({ start, end }) => start !== end;
+
 /**
  * Whether `date` falls inside the server's quiet hours: from `start` up to (not including)
- * `end`, in its time zone, wrapping past midnight when start > end. start === end means the
- * server has no quiet hours.
+ * `end`, in its time zone, wrapping past midnight when start > end. Hours, a time zone or a
+ * date that make no sense count as quiet: when he cannot tell, he stays silent.
  */
-function inQuietHours({ tz, start, end }, date = new Date()) {
-  if (start === end) return false;
-  const h = localHour(date, tz);
-  return start < end ? h >= start && h < end : h >= start || h < end;
+function inQuietHours(hours, date = new Date()) {
+  const { tz, start, end } = hours ?? {};
+  if (!(date instanceof Date) || !isTime(date.getTime())) return true;
+  if (!isHour(start) || !isHour(end) || !isValidTimeZone(tz)) return true;
+  if (!hasQuietHours({ start, end })) return false;
+  const hour = localHour(date, tz);
+  if (start < end) return hour >= start && hour < end;
+  return hour >= start || hour < end;
 }
 
 const pad = (n) => String(n).padStart(2, '0');
 
 /** "22:00-08:00 UTC", or "none". */
 function describeQuietHours({ tz, start, end }) {
-  return start === end ? 'none' : `${pad(start)}:00-${pad(end)}:00 ${tz}`;
+  return hasQuietHours({ start, end }) ? `${pad(start)}:00-${pad(end)}:00 ${tz}` : 'none';
 }
 
 // ---------------------------------------------------------------------------
 // Channels
 // ---------------------------------------------------------------------------
 
-/** The few facts about a discord.js channel that the rules need. */
+/**
+ * The few facts about a discord.js channel that the rules need. Anything it cannot tell is
+ * taken to be the restricted answer: a channel without an age-restriction flag is treated as
+ * age-restricted, and so is a thread whose parent cannot be seen.
+ *
+ * @typedef {object} ChannelInfo
+ * @property {string}      id
+ * @property {boolean}     isThread
+ * @property {string|null} parentId
+ * @property {boolean}     nsfw         age-restricted (a thread has no flag of its own: see parentNsfw)
+ * @property {boolean}     parentNsfw   a thread's parent is age-restricted; false for anything else
+ *
+ * @returns {ChannelInfo}
+ */
 function channelInfo(channel) {
-  const isThread = typeof channel.isThread === 'function' ? channel.isThread() : false;
+  const isThread = channel.isThread?.() === true;
   return {
     id: String(channel.id),
     isThread,
     parentId: channel.parentId ? String(channel.parentId) : null,
-    nsfw: channel.nsfw === true,
-    parentNsfw: channel.parent?.nsfw === true,
+    nsfw: typeof channel.nsfw === 'boolean' ? channel.nsfw : !isThread,
+    parentNsfw: isThread && (typeof channel.parent?.nsfw === 'boolean' ? channel.parent.nsfw : true),
   };
 }
 
+/** A channelInfo() result in full (and not, say, a raw discord.js channel, whose isThread is a function). */
+const isChannelInfo = (c) => typeof c?.id === 'string' && typeof c.isThread === 'boolean'
+  && typeof c.nsfw === 'boolean' && typeof c.parentNsfw === 'boolean'
+  && (c.parentId === null || typeof c.parentId === 'string');
+
+/**
+ * The channel the allowlist and the caps are about: a thread counts as its parent. Anything
+ * that records or schedules for a channel (Governor.record, markEvaluated, evaluationDue)
+ * must use this id, or the per-channel caps would not apply in threads.
+ * @param {ChannelInfo} info
+ */
+const governedChannelId = (info) => (info.isThread ? info.parentId : info.id);
+
 /**
  * Why a channel is not eligible, or null when it is. A thread counts as its parent channel;
- * age-restricted channels are never eligible, even if someone put them on the list.
+ * age-restricted channels are never eligible, even if someone put them on the list. Only an
+ * explicit "not age-restricted" passes.
+ * @param {{ channels?: string[] }} guild
+ * @param {ChannelInfo} info
  * @returns {null|'channel'|'nsfw'}
  */
 function channelVerdict(guild, info) {
-  const target = info.isThread ? info.parentId : info.id;
-  if (!target || !guild.channels.includes(target)) return 'channel';
-  if (info.nsfw || (info.isThread && info.parentNsfw)) return 'nsfw';
+  const target = governedChannelId(info);
+  if (!target || !Array.isArray(guild?.channels) || !guild.channels.includes(target)) return 'channel';
+  if (info.nsfw !== false || (info.isThread && info.parentNsfw !== false)) return 'nsfw';
   return null;
 }
 
@@ -125,85 +190,123 @@ function channelVerdict(guild, info) {
 // The Governor: rate caps over rolling windows
 // ---------------------------------------------------------------------------
 
+/**
+ * Remembers what he did and when, and says whether doing more would break a cap.
+ * Times are epoch milliseconds, ids are compared as strings. The protocol is: ask with
+ * allow() (or decide()), act, then record(): asking does not use up any allowance. A caller
+ * that acts asynchronously must not let two asks overlap before the first has recorded, or
+ * both pass.
+ *
+ * Asking is forgiving (anything it cannot make sense of is "no", or "not due"); recording is
+ * strict (a mistake in what is recorded would silently stop a cap from ever filling, so it
+ * throws).
+ */
 class Governor {
   constructor() {
     this.events = [];             // { t, kind, guildId, channelId }
     this.evaluated = new Map();   // channelId -> time of its last evaluation
   }
 
+  /** Forgets what is older than the longest window, so memory stays bounded. Runs on every write. */
   prune(now) {
     this.events = this.events.filter((e) => now - e.t < DAY);
-    for (const [channelId, t] of this.evaluated) if (now - t >= DAY) this.evaluated.delete(channelId);
+    for (const [channelId, t] of this.evaluated) {
+      if (now - t >= DAY) this.evaluated.delete(channelId);
+    }
   }
 
-  count(kind, now, window, where) {
-    return this.events.filter((e) => e.kind === kind && now - e.t < window
-      && (where.channelId === undefined || e.channelId === where.channelId)
-      && (where.guildId === undefined || e.guildId === where.guildId)).length;
+  /** How many `kind` events in the last `windowMs`, optionally for one channel and/or one server. */
+  count(kind, now, windowMs, scope) {
+    const inWindow = (e) => e.kind === kind && now - e.t < windowMs;
+    const inScope = (e) => (scope.channelId === undefined || e.channelId === scope.channelId)
+      && (scope.guildId === undefined || e.guildId === scope.guildId);
+    return this.events.filter((e) => inWindow(e) && inScope(e)).length;
   }
 
   /** Is an active channel due another look (one LLM call) under this level's schedule? */
   evaluationDue({ channelId, level }, now = Date.now()) {
     const { evalEveryMs } = rulesFor(level);
-    if (!evalEveryMs) return false;
-    const last = this.evaluated.get(String(channelId));
+    const channel = idOf(channelId);
+    if (!evalEveryMs || channel === null || !isTime(now)) return false;
+    const last = this.evaluated.get(channel);
     return last === undefined || now - last >= evalEveryMs;
   }
 
+  /** Notes that a channel has just been looked at, so it is not due again until its level's pause has passed. */
   markEvaluated({ channelId }, now = Date.now()) {
-    this.evaluated.set(String(channelId), now);
+    const channel = idOf(channelId);
+    if (channel === null || !isTime(now)) throw new TypeError('markEvaluated needs a channel id and a time');
+    this.evaluated.set(channel, now);
+    this.prune(now);
   }
 
   /**
-   * Would doing `behaviour` stay within this level's caps?
+   * Would doing `behaviour` stay within this level's caps? Does not record anything.
+   * @param {string} behaviour  'react' | 'chime' | 'start'
+   * @param {{ guildId: string|number, channelId: string|number, level: string }} scope
+   *        channelId is the governed channel (see governedChannelId)
    * @returns {{ ok: true } | { ok: false, why: string }}
    */
   allow(behaviour, { guildId, channelId, level }, now = Date.now()) {
-    this.prune(now);
-    const r = rulesFor(level);
-    const where = { guildId: String(guildId), channelId: String(channelId) };
-    if (!levelAllows(level, behaviour)) return { ok: false, why: 'level' };
+    if (!levelAllows(level, behaviour)) return { ok: false, why: 'not allowed at this level' };
+    const guild = idOf(guildId);
+    const channel = idOf(channelId);
+    if (guild === null || channel === null) return { ok: false, why: 'no server or channel to count against' };
+    if (!isTime(now)) return { ok: false, why: 'the time is unreadable' };
+    const rules = rulesFor(level);
+    const inChannel = { channelId: channel };
+    const inGuild = { guildId: guild };
 
     switch (behaviour) {
-      case 'react':
-        if (this.count('react', now, HOUR, { channelId: where.channelId }) >= r.reactionsPerHour) {
-          return { ok: false, why: `${r.reactionsPerHour} reactions an hour in this channel` };
+      case 'react': {
+        const perHour = capOf(rules, 'reactionsPerHour');
+        if (this.count('react', now, HOUR, inChannel) >= perHour) {
+          return { ok: false, why: `${plural(perHour, 'reaction')} an hour in this channel` };
         }
         return { ok: true };
-      case 'chime':
-        if (this.count('chime', now, r.chimeCooldownMs, { channelId: where.channelId }) > 0) {
-          return { ok: false, why: `one reply per ${Math.round(r.chimeCooldownMs / MIN)} minutes in this channel` };
+      }
+      case 'chime': {
+        const cooldown = capOf(rules, 'chimeCooldownMs');
+        const perDay = capOf(rules, 'chimesPerDay');
+        if (this.count('chime', now, cooldown, inChannel) > 0) {
+          return { ok: false, why: `one reply per ${plural(Math.round(cooldown / MINUTE), 'minute')} in this channel` };
         }
-        if (this.count('chime', now, DAY, { guildId: where.guildId }) >= r.chimesPerDay) {
-          return { ok: false, why: `${r.chimesPerDay} replies a day in this server` };
-        }
-        return { ok: true };
-      case 'start':
-        if (this.count('start', now, DAY, { channelId: where.channelId }) >= r.startersPerChannelPerDay) {
-          return { ok: false, why: `${r.startersPerChannelPerDay} conversation-starter a day in this channel` };
-        }
-        if (this.count('start', now, DAY, { guildId: where.guildId }) >= r.startersPerDay) {
-          return { ok: false, why: `${r.startersPerDay} conversation-starters a day in this server` };
+        if (this.count('chime', now, DAY, inGuild) >= perDay) {
+          return { ok: false, why: `${plural(perDay, 'reply', 'replies')} a day in this server` };
         }
         return { ok: true };
-      default:
+      }
+      case 'start': {
+        const perChannel = capOf(rules, 'startersPerChannelPerDay');
+        const perServer = capOf(rules, 'startersPerDay');
+        if (this.count('start', now, DAY, inChannel) >= perChannel) {
+          return { ok: false, why: `${plural(perChannel, 'conversation-starter')} a day in this channel` };
+        }
+        if (this.count('start', now, DAY, inGuild) >= perServer) {
+          return { ok: false, why: `${plural(perServer, 'conversation-starter')} a day in this server` };
+        }
+        return { ok: true };
+      }
+      default:   // defensive: levelAllows() above only passes the behaviours handled here
         return { ok: false, why: `unknown behaviour "${behaviour}"` };
     }
   }
 
+  /** Counts something he did. Call it after acting (and before the next allow()). Throws on anything it cannot count. */
   record(behaviour, { guildId, channelId }, now = Date.now()) {
-    this.events.push({ t: now, kind: behaviour, guildId: String(guildId), channelId: String(channelId) });
+    const guild = idOf(guildId);
+    const channel = idOf(channelId);
+    if (!BEHAVIOURS.includes(behaviour) || guild === null || channel === null || !isTime(now)) {
+      throw new TypeError('record needs a known behaviour, a server id, a channel id and a time');
+    }
+    this.events.push({ t: now, kind: behaviour, guildId: guild, channelId: channel });
+    this.prune(now);
   }
 
   /** What he has done in a server over the last 24 hours (for /engage status). */
   usage(guildId, now = Date.now()) {
-    this.prune(now);
     const where = { guildId: String(guildId) };
-    return {
-      react: this.count('react', now, DAY, where),
-      chime: this.count('chime', now, DAY, where),
-      start: this.count('start', now, DAY, where),
-    };
+    return Object.fromEntries(BEHAVIOURS.map((behaviour) => [behaviour, this.count(behaviour, now, DAY, where)]));
   }
 }
 
@@ -215,6 +318,7 @@ function getGovernor() {
   return sharedGovernor;
 }
 
+/** For tests: forget the shared governor. */
 function _resetGovernor() {
   sharedGovernor = null;
 }
@@ -226,32 +330,37 @@ function _resetGovernor() {
 /**
  * May Chester do `behaviour` in this channel right now? Checks, in order: the global gate,
  * the server's level, the channel allowlist (and age restriction), quiet hours, then the
- * rate caps. The first failure wins and is returned as the reason.
+ * rate caps. The first failure wins and is returned as the reason. Anything it cannot make
+ * sense of is a refusal; a date that is not a real time counts as quiet hours.
  *
- * It does not check member opt-outs: those belong to whoever the action is aimed at, so the
- * caller applies them per message.
+ * It does not record anything: after acting, the caller calls
+ * `governor.record(behaviour, { guildId, channelId: governedChannelId(channel) })`, or the
+ * caps never fill. It does not check member opt-outs (those belong to whoever the action is
+ * aimed at, so the caller applies them per message), nor, for 'start', how long the channel
+ * has been silent (see RULES.starterSilenceMs). It may throw if RULES is malformed; treat
+ * that as a refusal too.
  *
- * @param {object}   args
- * @param {boolean}  args.enabled     engagement.isEnabled()
- * @param {object}   args.guild       The server's settings (store.getGuild)
- * @param {string}   args.guildId
- * @param {object}   args.channel     channelInfo(channel)
- * @param {string}   args.behaviour   'react' | 'chime' | 'start'
- * @param {Governor} [args.governor]
- * @param {Date}     [args.date]
+ * @param {object}      args
+ * @param {boolean}     args.enabled     engagement.isEnabled()
+ * @param {object}      args.guild       The server's settings (store.getGuild)
+ * @param {string}      args.guildId
+ * @param {ChannelInfo} args.channel     channelInfo(channel)
+ * @param {string}      args.behaviour   'react' | 'chime' | 'start' (anything else is refused as 'level')
+ * @param {Governor}    [args.governor]
+ * @param {Date}        [args.date]
  * @returns {{ ok: true } | { ok: false, reason: 'disabled'|'level'|'channel'|'nsfw'|'quiet-hours'|'cap', detail?: string }}
  */
 function decide({ enabled, guild, guildId, channel, behaviour, governor = getGovernor(), date = new Date() }) {
   if (!enabled) return { ok: false, reason: 'disabled' };
-  if (!BEHAVIOURS.includes(behaviour) || !levelAllows(guild.level, behaviour)) return { ok: false, reason: 'level' };
+  if (!guild || idOf(guildId) === null || !levelAllows(guild.level, behaviour)) return { ok: false, reason: 'level' };
+  if (!isChannelInfo(channel)) return { ok: false, reason: 'channel' };
 
   const verdict = channelVerdict(guild, channel);
   if (verdict) return { ok: false, reason: verdict };
 
-  if (inQuietHours(guild.hours, date)) return { ok: false, reason: 'quiet-hours' };
+  if (inQuietHours(guild.hours, date)) return { ok: false, reason: 'quiet-hours' };   // also: a date that is not a time
 
-  const target = channel.isThread ? channel.parentId : channel.id;
-  const cap = governor.allow(behaviour, { guildId, channelId: target, level: guild.level }, date.getTime());
+  const cap = governor.allow(behaviour, { guildId, channelId: governedChannelId(channel), level: guild.level }, date.getTime());
   if (!cap.ok) return { ok: false, reason: 'cap', detail: cap.why };
   return { ok: true };
 }
@@ -262,10 +371,14 @@ module.exports = {
   LEVEL_BLURB,
   rulesFor,
   levelAllows,
+  plural,
   localHour,
+  hasQuietHours,
   inQuietHours,
   describeQuietHours,
   channelInfo,
+  isChannelInfo,
+  governedChannelId,
   channelVerdict,
   Governor,
   getGovernor,
