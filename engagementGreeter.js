@@ -27,9 +27,24 @@
  *     counted), and at most MAX_WELCOMES_PER_HOUR welcome messages are attempted per server, a
  *     failed attempt included. Newcomers who arrive while that limit is reached wait, and are
  *     welcomed together when it lifts.
- *   - What is remembered about a member is their id and the time of their welcome, in memory and
- *     for a day, so that leaving and rejoining does not earn another welcome. Nothing about a
- *     member is logged.
+ *   - What is remembered about a member is their id and the time of their welcome, so that leaving and
+ *     rejoining within a day does not earn another welcome (engagementWelcomed.js keeps the record, on
+ *     disk too when the settings are, so that it outlasts a restart). Everyone who is present when a
+ *     welcome is posted is recorded, named or only counted ("and 5 more"); only those past MAX_WAITING,
+ *     who are counted and never held, cannot be. It is written down just before the post, and taken back
+ *     only when Discord plainly refused the post (a 4xx): after a timeout or a network error the
+ *     message may have been posted, and a second welcome is the worse outcome. Nothing about a member
+ *     is logged.
+ *   - After a restart discord.js has no record of who was still in the membership screening, so a
+ *     member who passes it then is reported without anything known of before (as "available", or
+ *     an update from a partial member). Such a member is welcomed (through onMemberAdd, so every
+ *     rule above applies) only if they joined recently (the privacy notice's window and join-time
+ *     check, engagementJoins.joinedRecently), joined after the record of welcomes began to be kept
+ *     (an earlier run, or an older version, may have welcomed them without writing it down), and are
+ *     not in that record. Someone who joined in that window and was not welcomed then (greetings were
+ *     off, say) can be welcomed on a later change of role or nickname after a restart. While the
+ *     record is not on disk, or cannot be read or written, there is no late path at all: a missed
+ *     welcome is better than a second one.
  *   - Everything is checked again after the model has answered, because settings, opt-outs and
  *     membership change while joins are gathered and while the model thinks.
  *
@@ -38,17 +53,23 @@
 
 'use strict';
 
-const { PermissionFlagsBits: Permission, ChannelType, GuildMemberFlags, MessageFlags } = require('discord.js');
+const { PermissionFlagsBits: Permission, ChannelType, GuildMemberFlags, MessageFlags, DiscordAPIError } = require('discord.js');
 const engagement = require('./engagement');
+const { RECENT_JOIN_MS, CLOCK_SKEW_MS, joinedRecently, screeningChange, guildIdOf } = require('./engagementJoins');
 const judge = require('./engagementJudge');
+const { DAY_MS } = require('./engagementLimits');
 const { firstLine, createComplainer, HOUR_MS } = require('./engagementLog');
+const { createWelcomedRecord, welcomedFileFor } = require('./engagementWelcomed');
 
 const GATHER_MS = 2 * 60_000;           // joins are gathered this long, then welcomed together
 const MAX_WAITING = 50;                 // newcomers kept waiting per server
 const MAX_NAMED = 8;                    // newcomers mentioned in one welcome
 const MAX_WELCOMES_PER_HOUR = 10;       // welcome messages attempted per server
-const REMEMBER_WELCOMED_MS = 24 * HOUR_MS;   // someone welcomed this recently is not welcomed again
+const REMEMBER_WELCOMED_MS = DAY_MS;         // someone welcomed this recently is not welcomed again
 const WELCOME_CHANNEL_TYPES = [ChannelType.GuildText, ChannelType.GuildAnnouncement];
+// How long a welcome is remembered: long enough to stop a second one for a rejoin, and for anyone a late
+// path could still find (they joined at most RECENT_JOIN_MS ago, so they were welcomed since then).
+const KEEP_WELCOMED_MS = Math.max(REMEMBER_WELCOMED_MS, RECENT_JOIN_MS + CLOCK_SKEW_MS);
 
 /** Members whose name or profile AutoMod has quarantined: not people to name in a message everyone sees. */
 const QUARANTINE_FLAGS = [
@@ -96,6 +117,12 @@ const isWelcomeChannel = (channel, guildId) =>
   Boolean(channel) && String(channel.guildId) === guildId && WELCOME_CHANNEL_TYPES.includes(channel.type) && channel.nsfw === false;
 
 /**
+ * Whether the send failed because Discord refused it (an HTTP 4xx: no permission, an unknown channel), so that nothing was
+ * posted. A timeout, an abort or a network error says nothing either way: Discord may have posted the message already.
+ */
+const wasRefused = (err) => err instanceof DiscordAPIError && err.status >= 400 && err.status < 500;
+
+/**
  * "<@1>", "<@1> and <@2>", "<@1>, <@2> and 3 more".
  * @param {string[]} ids      the newcomers who are named; may be empty only if `unnamed` is not
  * @param {number}   unnamed  how many more there are
@@ -115,7 +142,12 @@ function listOf(ids, unnamed) {
  * @param {Function} [options.now]       () => epoch milliseconds
  * @param {object}   [options.log]       console-like: log, warn, error
  * @param {Function} [options.random]    () => a number from 0 up to 1 (Math.random by default)
- * @returns {{onMemberAdd: Function, onMemberUpdate: Function, tick: Function, status: Function}}
+ * @param {string|null} [options.welcomedFile]  where the record of welcomes is kept; by default beside the store's
+ *        settings file (the store is asked where it keeps them: that reads the file if it has not been read yet), and
+ *        nowhere when the store keeps them in memory only (and then there is no late path). The record begins when the
+ *        greeter is made, if it has a file.
+ * @param {number} [options.maxWelcomed]  how many welcomes to remember (the tests make it small)
+ * @returns {{onMemberAdd: Function, onMemberUpdate: Function, tick: Function, status: Function, welcomedStatus: Function}}
  */
 function createGreeter({
   client,
@@ -125,34 +157,36 @@ function createGreeter({
   now = Date.now,
   log = console,
   random = Math.random,
+  welcomedFile,
+  maxWelcomed,
 } = {}) {
   /** @type {Map<string, Waiting>} server id -> its newcomers */
   const waiting = new Map();
   const attemptedAt = new Map();   // server id -> when each of its welcome attempts of the last hour was made
-  // server id -> (member id -> when welcomed), cut to the last day whenever it is added to. That is at most
-  // MAX_NAMED ids for each of MAX_WELCOMES_PER_HOUR welcomes an hour, so it stays small.
-  const welcomedAt = new Map();
   const complain = createComplainer({ log });
+  const welcomed = createWelcomedRecord({
+    file: welcomedFile === undefined ? welcomedFileFor(store.health?.()?.file) : welcomedFile,
+    now, log, keepMs: KEEP_WELCOMED_MS, maxKept: maxWelcomed,
+  });
 
   const attemptsInLastHour = (guildId, t) => (attemptedAt.get(guildId) ?? []).filter((at) => t - at < HOUR_MS);
   const noteAttempt = (guildId, t) => attemptedAt.set(guildId, [...attemptsInLastHour(guildId, t), t]);
-  const wasWelcomedRecently = (guildId, id, t) => {
-    const at = welcomedAt.get(guildId)?.get(id);
-    return at !== undefined && t - at < REMEMBER_WELCOMED_MS;
-  };
-  function rememberWelcomed(guildId, ids, t) {
-    const kept = [...(welcomedAt.get(guildId) ?? [])].filter(([, at]) => t - at < REMEMBER_WELCOMED_MS);
-    welcomedAt.set(guildId, new Map([...kept, ...ids.map((id) => [id, t])]));
-  }
+  const wasWelcomedRecently = (guildId, id, t) => welcomed.within(guildId, id, t, REMEMBER_WELCOMED_MS);
 
-  /** A member joined, or finished the server's membership screening. Marks the server; does nothing else. */
-  function onMemberAdd(member) {
+  /**
+   * A member joined, or finished the server's membership screening. Marks the server; does nothing else.
+   * `late`: they were seen without anything known of before (see onMemberUpdate), so they must also have joined recently,
+   * after the record of welcomes began, and not be in it for as long as it keeps them (not only for the day a rejoin counts).
+   */
+  function onMemberAdd(member, { late = false } = {}) {
     try {
       if (!enabled() || !member?.id || member.user?.bot || member.pending || heldBack(member)) return;
-      const guildId = String(member.guild?.id ?? member.guildId ?? '');
+      const t = now();
+      if (late && !(joinedRecently(member, t) && welcomed.coversJoin(member.joinedTimestamp))) return;
+      const guildId = guildIdOf(member);
       const id = String(member.id);
       const { greet } = store.getGuild(guildId);   // an unknown or empty id has the defaults: greetings off
-      if (!greet.on || !greet.channel || store.isOptedOut(id) || wasWelcomedRecently(guildId, id, now())) return;
+      if (!greet.on || !greet.channel || store.isOptedOut(id) || welcomed.within(guildId, id, t, late ? KEEP_WELCOMED_MS : REMEMBER_WELCOMED_MS)) return;
       const entry = waiting.get(guildId) ?? { ids: new Set(), overflow: 0, firstAt: now() };
       if (entry.ids.has(id)) return;
       if (entry.ids.size < MAX_WAITING) entry.ids.add(id);
@@ -164,12 +198,16 @@ function createGreeter({
   }
 
   /**
-   * Someone who was held back by membership screening has passed it: that is when they join in.
-   * discord.js only reports this for a member it had cached while they were pending, so someone
-   * who passes screening after a restart, before ever being seen again, is not welcomed.
+   * A member changed. Discord reports every role and nickname change here, so the cheap test comes first
+   * (engagementJoins.screeningChange says what the change means):
+   *   - they have just passed the screening: they join in now (the normal case);
+   *   - nothing is known of them before (after a restart): the late path, see the header;
+   *   - anything else: nothing to do.
    */
   function onMemberUpdate(before, after) {
-    if (before?.pending === true && after?.pending === false) onMemberAdd(after);
+    const change = screeningChange(before, after);
+    if (change === 'passed') onMemberAdd(after);
+    else if (change === 'unknown') onMemberAdd(after, { late: true });
   }
 
   /** The welcome channel, if he may use it: an ordinary channel of this server where he can speak. */
@@ -244,6 +282,10 @@ function createGreeter({
     const last = prepare(guildId, entry, now());
     if (last.result) return last.result;
     const named = last.present.slice(0, MAX_NAMED);
+    // Everyone present is written down, named or only counted ("and 4 more"), before the post: if the bot stops in
+    // between, a second welcome is the worse outcome. A post that Discord refused is not a welcome, so it is taken back.
+    const notedAt = now();
+    welcomed.add(guildId, last.present, notedAt);
     try {
       await last.channel.send({
         content: `Welcome ${listOf(named, last.total - named.length)}! ${words}`,
@@ -252,9 +294,11 @@ function createGreeter({
       });
     } catch (err) {
       complain(`send:${guildId}`, `[Engagement] The welcome in channel ${last.channel.id} could not be sent: ${firstLine(err)}`, now());
+      // Only for a refusal. After a timeout or a network error the message may be up already, and welcoming them
+      // again is worse than not welcoming them: the record is kept.
+      if (wasRefused(err)) welcomed.forget(guildId, last.present, notedAt);
       return 'send-failed';
     }
-    rememberWelcomed(guildId, named, now());
     log.log(`[Engagement] Server ${guildId}: welcomed ${last.total} new member${last.total === 1 ? '' : 's'} in channel ${last.channel.id}.`);
     return 'greeted';
   }
@@ -266,6 +310,7 @@ function createGreeter({
    */
   async function tick(t) {
     if (!enabled()) return null;
+    welcomed.sweep(t);   // once an hour, so that a welcome does not stay on disk for want of a new one to rewrite it
     let due = null;
     for (const [guildId, entry] of waiting) {
       if (t - entry.firstAt < GATHER_MS || attemptsInLastHour(guildId, t).length >= MAX_WELCOMES_PER_HOUR) continue;
@@ -276,12 +321,16 @@ function createGreeter({
     return welcome(due.guildId, due.entry, t);
   }
 
+  welcomed.begin();   // the record begins now, not when it is first asked something: `since` is when the greeter started
+
   return {
     onMemberAdd,
     onMemberUpdate,
     tick,
     /** For the tests: how many servers have newcomers waiting. */
     status: () => ({ servers: waiting.size }),
+    /** For the tests: the record of welcomes. */
+    welcomedStatus: () => welcomed.status(),
   };
 }
 
@@ -292,6 +341,7 @@ module.exports = {
   MAX_NAMED,
   MAX_WELCOMES_PER_HOUR,
   REMEMBER_WELCOMED_MS,
+  KEEP_WELCOMED_MS,
   FIXED_WELCOMES,
   createGreeter,
 };

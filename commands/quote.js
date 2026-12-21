@@ -1,7 +1,12 @@
-const { SlashCommandBuilder } = require('discord.js');
+const { SlashCommandBuilder, MessageFlags } = require('discord.js');
 const axios = require('axios');
 const { JSDOM } = require('jsdom');
+const { firstLine } = require('../engagementLog');
 let ready = false;
+let preparing = null;   // the gathering under way, if any
+
+const MAX_MESSAGE_CHARS = 2000;   // Discord refuses a longer message outright
+const NOT_READY = 'Forgive me, I am still gathering my quotations. Pray ask again in a moment.';
 
 const urlsToSearch = [
   "https://www.chesterton.org/quotations/essential-chesterton/",
@@ -47,23 +52,42 @@ async function prepareQuotes() {
 	console.log("Ready to quote!");
 	const randomQuote = allQuotes[Math.floor(Math.random() * allQuotes.length)];
 	console.log(randomQuote);
-	ready = true;
+	ready = allQuotes.length > 0;
 }
 
-prepareQuotes();
+/**
+ * Starts gathering the quotations unless they are ready or already being gathered. A failure (the site
+ * cannot be reached) is logged, not thrown: an unhandled rejection would end the process. The next /quote
+ * tries again.
+ */
+function ensureQuotes() {
+	if (ready || preparing) return preparing;
+	preparing = prepareQuotes()
+		.catch((err) => console.error('[Quote] The quotations could not be gathered:', firstLine(err)))
+		.finally(() => { preparing = null; });
+	return preparing;
+}
+
+ensureQuotes();
+
+/** A quotation cut to fit in one message. */
+const fit = (text) => (text.length <= MAX_MESSAGE_CHARS ? text : `${text.slice(0, MAX_MESSAGE_CHARS - 1).trimEnd()}…`);
 
 module.exports = {
 	data: new SlashCommandBuilder()
 		.setName('quote')
-		.setDescription('Replies with a random Chesterton quote!'),
+		.setDescription('Hear a random quotation from G. K. Chesterton.'),
 	async execute(interaction) {
 		if (ready) {
       const randomQuote = allQuotes[Math.floor(Math.random() * allQuotes.length)];
       console.log("quote selected...");
-      await interaction.reply(randomQuote);
+      // What a web page says is not trusted to ping anyone.
+      await interaction.reply({ content: fit(randomQuote), allowedMentions: { parse: [] } });
 		} else {
-			await interaction.reply({ content: "Hold on, I am still thinking.", ephemeral: true});
+			ensureQuotes();
+			await interaction.reply({ content: NOT_READY, flags: MessageFlags.Ephemeral });
 		}
 	},
-	allQuotes
+	allQuotes,
+	_internal: { NOT_READY, MAX_MESSAGE_CHARS, ensureQuotes, isReady: () => ready },
 };

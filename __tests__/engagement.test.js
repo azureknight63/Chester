@@ -310,6 +310,38 @@ describe('the store: member opt-out', () => {
     expect(s.isOptedOut(U1)).toBe(false);
   });
 
+  test('setOptOut sets it the way asked, whatever it was: a second call the same way changes nothing', () => {
+    const s = store();
+    expect(s.setOptOut(U1, false)).toBe(false);
+    expect(s.isOptedOut(U1)).toBe(false);
+    expect(s.setOptOut(U1, true)).toBe(true);
+    expect(s.setOptOut(U1, true)).toBe(true);
+    expect(s.isOptedOut(U1)).toBe(true);
+    expect(s.optOutCount()).toBe(1);                                  // not listed twice
+    expect(store().isOptedOut(U1)).toBe(true);                         // saved
+    expect(s.setOptOut(U1, false)).toBe(false);
+    expect(s.setOptOut(U1, false)).toBe(false);
+    expect(s.isOptedOut(U1)).toBe(false);
+    expect(store().isOptedOut(U1)).toBe(false);
+    expect(s.setOptOut(U2, true)).toBe(true);
+    expect(s.isOptedOut(U1)).toBe(false);                              // for that member only
+  });
+
+  test('setOptOut refuses what is not a member id, or not true or false, and changes nothing', () => {
+    const s = store();
+    expect(() => s.setOptOut('someone', true)).toThrow(TypeError);
+    for (const junk of [undefined, 'yes', 1, null]) {
+      expect(() => s.setOptOut(U1, junk)).toThrow(expect.objectContaining({ name: 'TypeError', code: ERROR_CODES.INPUT }));
+    }
+    expect(s.optOutCount()).toBe(0);
+  });
+
+  test('setOptOut that cannot be saved is undone and thrown', () => {
+    const s = createStore({ file: path.join(dir, 'no-such-folder', 'engagement.json'), log });
+    expect(() => s.setOptOut(U1, true)).toThrow(expect.objectContaining({ code: ERROR_CODES.SAVE }));
+    expect(s.isOptedOut(U1)).toBe(false);
+  });
+
   test('is remembered across a restart, for that member only', () => {
     store().toggleOptOut(U1);
     const again = store();
@@ -611,12 +643,13 @@ describe('the store: a file that cannot be read (settings must never be overwrit
   });
 
   test('a healthy store reports no trouble', () => {
-    expect(store().health()).toEqual({ problem: null, recoveredFrom: null, persistent: true });
+    expect(store().health()).toEqual({ problem: null, recoveredFrom: null, persistent: true, file });
   });
 
   test('a store that is kept in memory only says so, so nobody is told a setting will outlast a restart', () => {
     const s = createStore({ file: null, log });
-    expect(s.health()).toEqual({ problem: null, recoveredFrom: null, persistent: false });
+    expect(s.health()).toEqual({ problem: null, recoveredFrom: null, persistent: false, file: null });
+    expect(createStore({ file: '', log }).health().file).toBeNull();     // a blank name keeps nothing either, so it names no file
     s.toggleOptOut(U1);
     expect(s.isOptedOut(U1)).toBe(true);
     expect(createStore({ file: null, log }).isOptedOut(U1)).toBe(false);     // and indeed a new one has forgotten it

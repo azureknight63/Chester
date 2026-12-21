@@ -7,12 +7,18 @@
  *   - It is a direct message, because Discord lets a bot send a message that only one person can see
  *     as the answer to something they did (a command, a button), never out of the blue. So the people
  *     who are not reached are those whose messages are closed to bots (and people already in the
- *     server when memory was switched on: they are told by `/memory enable`'s admin, not by him).
+ *     server when memory was switched on: they are told by `/memory enable`'s admin, not by him, except one who
+ *     joined in the last RECENT_JOIN_DAYS days and is first seen after a restart: see the third point).
  *   - Who: a member who joins (or passes the server's membership screening) while the operator's
  *     switch and the server's own are both on, who is not a bot and has not opted out with `/quiet`;
  *     once, and then again every REMIND_DAYS days unless they pressed the button. The time of each is
  *     recorded in the server's memory file (memoryStore.js), which also keeps it private, deletes it
  *     with the person (`/forgetme`, `/quiet`) and with the server.
+ *   - A member who is seen passing the screening without knowing what came before (the bot restarted, so
+ *     discord.js had no record of them being held back) is told only if they have no record yet, are not a
+ *     bot, and joined at most RECENT_JOIN_DAYS days ago: a long-standing member who gets a role or a new
+ *     nickname is never told, and one whose join time is not known is not told either. That goes through
+ *     the same queue and the same checks as every other notice (`queueIfDue`), not a copy of them.
  *   - How fast: one notice every SEND_GAP_MS at most, from one queue, whatever the number of joins:
  *     Discord treats a burst of direct messages from a bot as spam. A queue that is full drops the
  *     newest (and says so in the log); reminders are looked for every REMIND_CHECK_MS, a few at a time.
@@ -33,6 +39,8 @@ const { ActionRowBuilder, ButtonBuilder, ButtonStyle, MessageFlags } = require('
 const engagement = require('./engagement');
 const memoryStore = require('./memoryStore');
 const { firstLine, createComplainer } = require('./engagementLog');
+const { RECENT_JOIN_DAYS, joinedRecently, screeningChange, guildIdOf } = require('./engagementJoins');
+const { DAY_MS } = require('./engagementLimits');
 
 const { TTL_DAYS, REMIND_DAYS, REMIND_MS } = memoryStore;
 
@@ -45,7 +53,7 @@ const MAX_QUEUE = 200;                   // how many notices may wait; more are 
 const MAX_NAME_CHARS = 50;               // the longest server name shown in a notice
 const MAX_MESSAGE_CHARS = 2000;          // Discord's limit for a message
 const MAX_ATTEMPTS_KEPT = 5000;          // how many attempts this process remembers (the oldest are forgotten first)
-const SKIP_MS = 24 * 60 * 60_000;        // how long a reminder that could not be sent is left alone
+const SKIP_MS = DAY_MS;                  // how long a reminder that could not be sent is left alone
 const SKIPPED_OUTCOMES = new Set(['no-server', 'not-needed', 'unavailable']);   // what makes a reminder wait: nothing changes by looking again soon
 const DM_CLOSED = 50007;                 // Discord: "Cannot send messages to this user"
 const UNKNOWN_MEMBER = 10007;            // Discord: "Unknown Member" (they have left)
@@ -56,7 +64,7 @@ const UNKNOWN_MEMBER = 10007;            // Discord: "Unknown Member" (they have
  * cannot drift apart.
  */
 const ADMIN_NOTE = `Every member who joins from now on is sent a private message (a direct message) that explains this and offers \`/mymemory\`, \`/forgetme\` and \`/quiet\`, and again every ${REMIND_DAYS} days unless they press its "${STOP_LABEL}" button. `
-  + 'People whose messages are closed to bots do not get it, and nor do the people who are already in the server, so tell them yourself. '
+  + `People whose messages are closed to bots do not get it, and nor do the people already in the server (except someone who joined in the last ${RECENT_JOIN_DAYS} days and is first seen after a restart without having had it), so tell them yourself. `
   + 'Members can opt out at any time: `/quiet` (he remembers nothing about them, and never reacts to, replies to or welcomes them on his own), `/forgetme` (deletes everything he holds from them) and `/mymemory` (to see what he holds and delete it piece by piece).';
 const ADMIN_STATUS_NOTE = `New members are sent a private message about this, and a reminder every ${REMIND_DAYS} days.`;
 
@@ -217,22 +225,45 @@ function createNotifier({
   /** Whether notices are wanted for this member now: both switches are on and they have not opted out. */
   const wanted = (guildId, userId) => enabled() && memory.isOn(guildId) && !isOptedOut(userId);
 
-  /** A member joined, or passed the server's membership screening: queue their notice if one is due. */
-  function onMemberAdd(member) {
+  /**
+   * Queues a member's notice if one is due. The one way in for every kind of member (a join, a pass of the screening, a member seen
+   * late), so they are all held to the same rules, here and again in `deliver`.
+   * `seenLate`: they were seen without knowing what came before, so they must also have joined recently and have no record at all
+   * (a reminder is for someone who rejoins, and for `remindDue`, not for whoever Discord reports a change of role for).
+   */
+  function queueIfDue(member, { seenLate = false } = {}) {
     try {
       if (!enabled() || !member?.id || member.user?.bot || member.pending) return;
-      const guildId = String(member.guild?.id ?? member.guildId ?? '');
+      if (seenLate && !joinedRecently(member, now())) return;
+      const guildId = guildIdOf(member);
       const userId = String(member.id);
-      if (!memory.isOn(guildId) || isOptedOut(userId) || !dueFor(guildId, userId)) return;
+      if (!wanted(guildId, userId)) return;
+      const due = dueFor(guildId, userId);
+      if (!due || (seenLate && due.reminder)) return;
       enqueue({ guildId, userId, member });
     } catch (err) {
-      log.error('[Memory] Could not take note of a new member:', firstLine(err));
+      log.error('[Memory] Could not take note of a member:', firstLine(err));
     }
   }
 
-  /** Someone who was held back by membership screening has passed it. */
+  /** A member joined, or passed the server's membership screening: queue their notice if one is due. */
+  function onMemberAdd(member) {
+    queueIfDue(member);
+  }
+
+  /**
+   * A member changed. Discord reports every role and nickname change of every member here, so the test that rules most of them out
+   * comes first and costs a property read, and nothing is logged for the ones that are passed over (engagementJoins.screeningChange
+   * says what a change means):
+   *   - they have just passed the screening: they are a newcomer (the normal case);
+   *   - nothing is known of them before (after a restart discord.js has no record of the member): they may have passed the screening
+   *     while the bot was away, or be anyone at all, so only a member who joined recently and has no record is told;
+   *   - anything else: nothing to do.
+   */
   function onMemberUpdate(before, after) {
-    if (before?.pending === true && after?.pending === false) onMemberAdd(after);
+    const change = screeningChange(before, after);
+    if (change === 'passed') onMemberAdd(after);
+    else if (change === 'unknown') queueIfDue(after, { seenLate: true });
   }
 
   /** Queues the reminders that are due (a few at a time, the longest overdue first). @returns {number} how many were queued */

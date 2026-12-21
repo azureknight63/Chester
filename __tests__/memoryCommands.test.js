@@ -7,6 +7,7 @@ const { MessageFlags, PermissionFlagsBits } = require('discord.js');
 const engagement = require('../engagement');
 const memoryStore = require('../memoryStore');
 const privacyNotice = require('../memoryNotice');
+const { RECENT_JOIN_DAYS } = require('../engagementJoins');
 const view = require('../memoryView');
 const memoryCommand = require('../commands/memory');
 const myMemory = require('../commands/mymemory');
@@ -72,6 +73,31 @@ async function run(command, { sub, options = {}, user = ALEX, guildId = G, perms
   };
   await command.execute(interaction);
   return replies[0];
+}
+
+let pressed = 0;
+/**
+ * Presses a control (the one labelled `label`, or the first) on `reply`, as `user`, and gives back what the
+ * message became (or, if it was left alone, the private reply sent instead). `value` is a menu's choice.
+ */
+async function press(command, reply, { label, value, user = ALEX, perms = true, sentAt = Date.now() } = {}) {
+  const controls = reply.components.flatMap((row) => row.toJSON().components);
+  const control = label ? controls.find((c) => c.label === label) : controls[0];
+  const answers = [];
+  pressed += 1;
+  const interaction = {
+    customId: control.custom_id,
+    guildId: G,
+    inCachedGuild: () => true,
+    memberPermissions: { has: (flag) => perms && flag === PermissionFlagsBits.ManageGuild },
+    user: { id: user },
+    message: { id: `message-${pressed}`, createdTimestamp: sentAt },
+    values: value === undefined ? undefined : [value],
+    update: jest.fn(async (u) => { answers.push(u); }),
+    reply: jest.fn(async (r) => { answers.push(r); }),
+  };
+  await command.handleComponent(interaction);
+  return answers[0];
 }
 
 const admin = (sub, options, over) => run(memoryCommand, { sub, options, ...over });
@@ -157,7 +183,7 @@ describe('/memory', () => {
     expect(text).toContain(`again every ${memoryStore.REMIND_DAYS} days`);
     expect(text).toMatch(/Don't remind me again/);
     expect(text).toMatch(/closed to bots/);
-    expect(text).toMatch(/already in the server, so tell them yourself/);
+    expect(text).toContain(`already in the server (except someone who joined in the last ${RECENT_JOIN_DAYS} days and is first seen after a restart without having had it), so tell them yourself`);
     expect(text).toMatch(/Members can opt out at any time/);
     expect(text.length).toBeLessThanOrEqual(view.MAX_MESSAGE_CHARS);
   });
@@ -298,15 +324,25 @@ describe('/memory', () => {
     expect(memoryStore.ADMIN_KINDS.length).toBeLessThan(memoryStore.KINDS.length);
   });
 
-  test('view shows whole entries that fit, and says how many it left out', async () => {
+  test('view shows whole entries a page at a time, says which page, and Next and Previous show the others', async () => {
     await admin('enable', { enabled: true });
     for (let i = 0; i < 20; i++) mem.add(G, longSummary(i));
-    const text = (await admin('view')).content;
-    expect(text.length).toBeLessThanOrEqual(view.MAX_MESSAGE_CHARS);
-    const shown = (text.match(/`[0-9a-f]{8}` \(summary/g) ?? []).length;
-    expect(shown).toBeGreaterThan(0);
-    expect(shown).toBeLessThan(20);
-    expect(text).toContain(`...and ${20 - shown} more not shown here.`);
+    const ids = (text) => [...text.matchAll(/`([0-9a-f]{8})` \(summary/g)].map((m) => m[1]);
+    let reply = await admin('view');
+    const seen = [];
+    for (let page = 1; ; page++) {
+      expect(reply.content.length).toBeLessThanOrEqual(view.MAX_MESSAGE_CHARS);
+      const pages = Number(/Page \d+ of (\d+)\./.exec(reply.content)[1]);
+      expect(reply.content).toContain(`Page ${page} of ${pages}.`);
+      expect(ids(reply.content).length).toBeGreaterThan(0);
+      seen.push(...ids(reply.content));
+      if (page === pages) break;
+      reply = await press(memoryCommand, reply, { label: 'Next' });
+    }
+    expect(new Set(seen).size).toBe(20);                                   // every one, once
+    const back = await press(memoryCommand, reply, { label: 'Previous' });
+    expect(back.content).toMatch(/Page \d+ of/);
+    expect(ids(back.content)[0]).not.toBe(ids(reply.content)[0]);
   });
 
   test('view says when there is nothing to show, and does not say it of a file it cannot read', async () => {
@@ -335,10 +371,35 @@ describe('/memory', () => {
     await admin('enable', { enabled: true });
     const { entry } = mem.add(G, fact('Alex secret fact.'));
     const reply = await admin('remove', { id: entry.id });
+    expect(reply.content).toBe(view.ADMIN_CANNOT_REMOVE);
     expect(reply.content).toMatch(/member's own fact/);
     expect(reply.content).toMatch(/\/mymemory forget/);
     expect(reply.content).toMatch(/\/memory clear/);
     expect(mem.list(G)).toHaveLength(1);
+  });
+
+  test.each(memoryStore.KINDS)('remove of a %s: deleted if an admin may see that kind, refused and kept if not', async (kind) => {
+    await admin('enable', { enabled: true });
+    const { entry } = mem.add(G, { kind, text: `An entry of kind ${kind}.`, about: [ALEX] });
+    const allowed = memoryStore.ADMIN_KINDS.includes(kind);
+    expect((await admin('remove', { id: entry.id })).content).toBe(allowed ? 'Deleted.' : view.ADMIN_CANNOT_REMOVE);
+    expect(mem.list(G).map((e) => e.id)).toEqual(allowed ? [] : [entry.id]);
+  });
+
+  test('remove puts into words what the store answers: its refusal of a kind, and anything else that went wrong', async () => {
+    const seen = [];
+    const answer = (result) => { mem.remove = (...args) => { seen.push(args); return result; }; };
+    answer({ ok: false, reason: memoryStore.REASONS.NOT_ALLOWED });
+    expect((await admin('remove', { id: ' ABCDEF01 ' })).content).toBe(view.ADMIN_CANNOT_REMOVE);
+    expect(seen).toEqual([[G, 'abcdef01']]);                                   // the store is asked for the id as typed by the admin, tidied
+    for (const reason of [memoryStore.REASONS.UNAVAILABLE, memoryStore.REASONS.INVALID, memoryStore.REASONS.OFF]) {
+      answer({ ok: false, reason });
+      expect((await admin('remove', { id: 'abcdef01' })).content).toBe(view.CANNOT_CHANGE);
+    }
+    answer({ ok: true, removed: true });
+    expect((await admin('remove', { id: 'abcdef01' })).content).toBe('Deleted.');
+    answer({ ok: true, removed: false });
+    expect((await admin('remove', { id: 'abcdef01' })).content).toMatch(/no note or summary with that id/);
   });
 
   test('remove says when there is no such note or summary, and cannot reach another server', async () => {
@@ -362,23 +423,38 @@ describe('/memory', () => {
     mem.add(G, fact('Likes tea.'));
     mem.add(G, note('A note.'));
     mem.add(G2, note('Kept.'));
-    expect((await admin('clear')).content).toMatch(/Cleared 2 entries/);
+    const asked = await admin('clear');
+    expect(asked.content).toMatch(/\(2 entries\).*cannot be undone.*Clear them all\?/);
+    expect(mem.list(G)).toHaveLength(2);                                   // nothing yet
+    expect((await press(memoryCommand, asked, { label: 'Clear everything' })).content).toMatch(/Cleared 2 entries/);
     expect(mem.list(G)).toEqual([]);
     expect(mem.isOn(G)).toBe(true);
     expect(mem.list(G2)).toHaveLength(1);
-    expect((await admin('clear')).content).toMatch(/Cleared 0 entries/);
+    expect((await admin('clear')).content).toMatch(/nothing to clear/);
+  });
+
+  test('clear, and then "Keep it", deletes nothing', async () => {
+    await admin('enable', { enabled: true });
+    mem.add(G, note('A note.'));
+    const answer = await press(memoryCommand, await admin('clear'), { label: 'Keep it' });
+    expect(answer.content).toMatch(/nothing was cleared/);
+    expect(answer.components).toEqual([]);
+    expect(mem.list(G)).toHaveLength(1);
   });
 
   test('clear says "1 entry", not "1 entrys"', async () => {
     await admin('enable', { enabled: true });
     mem.add(G, fact('Likes tea.'));
-    expect((await admin('clear')).content).toMatch(/Cleared 1 entry\./);
+    expect((await admin('clear')).content).toMatch(/\(1 entry\)/);
+    expect((await press(memoryCommand, await admin('clear'), { label: 'Clear everything' })).content).toMatch(/Cleared 1 entry\./);
   });
 
   test('clear does not say it cleared when the file could not be read or saved', async () => {
     useFolder();
     breakFile(G);
-    const reply = await admin('clear');
+    const asked = await admin('clear');
+    expect(asked.content).not.toMatch(/\d entr/);                         // it cannot say how many
+    const reply = await press(memoryCommand, asked, { label: 'Clear everything' });
     expect(reply.content).toBe(view.CANNOT_CHANGE);
     expect(reply.content).not.toMatch(/Cleared/);
   });
@@ -400,8 +476,12 @@ describe('/memory', () => {
 
   test('and of changing, for one that changes', async () => {
     const err = new Error('secret internals');
+    await admin('enable', { enabled: true });
+    mem.add(G, note('A note.'));
     mem.clear = () => { throw err; };
     mem.remove = () => { throw err; };
+    expect((await press(memoryCommand, await admin('clear'), { label: 'Clear everything' })).content).toBe(view.CANNOT_CHANGE);
+    mem.counts = () => { throw err; };
     expect((await admin('clear')).content).toBe(view.CANNOT_CHANGE);
     expect((await admin('remove', { id: 'abcdef01' })).content).toBe(view.CANNOT_CHANGE);
     mem.setOn = () => { throw err; };
@@ -440,7 +520,7 @@ describe('/mymemory', () => {
   test('shows each entry\'s id, kind and date', async () => {
     await admin('enable', { enabled: true });
     const { entry } = mem.add(G, fact('Alex likes tea.'));
-    expect((await member('list')).content).toContain(`\`${entry.id}\` (fact, ${new Date(entry.at).toISOString().slice(0, 10)}) Alex likes tea.`);
+    expect((await member('list')).content).toContain(`\`${entry.id}\` (fact, <t:${Math.floor(entry.at / 1000)}:d>) Alex likes tea.`);
   });
 
   test('a long list keeps whole entries and the way to delete them, and says how many it left out', async () => {
@@ -454,7 +534,7 @@ describe('/mymemory', () => {
     expect(shown.length).toBeLessThan(20);
     expect(shown.every((l) => l.endsWith('word '.repeat(95).trimEnd()))).toBe(true);      // none is cut short
     expect(text).toContain(`...and ${20 - shown.length} more not shown here.`);
-    expect(text).toMatch(/Delete one with \/mymemory forget \(then list again to see more\)/);   // the footer is never the part that is cut
+    expect(text).toMatch(/Delete one with the menu below or with \/mymemory forget \(then list again to see more\)/);   // the footer is never the part that is cut
     expect(text.trimEnd().endsWith('with /forgetme.')).toBe(true);
   });
 
@@ -499,6 +579,13 @@ describe('/mymemory', () => {
     mem.add(G, fact('Alex likes cake.'));
     expect((await member('forget', { id: ` ${entry.id.toUpperCase()} ` })).content).toBe('Deleted.');
     expect(mem.list(G).map((e) => e.text)).toEqual(['Alex likes cake.']);
+  });
+
+  test.each(memoryStore.KINDS)('forget deletes the member\'s own %s, whatever the kind', async (kind) => {
+    await admin('enable', { enabled: true });
+    const { entry } = mem.add(G, { kind, text: `An entry of kind ${kind}.`, about: [ALEX] });
+    expect((await member('forget', { id: entry.id })).content).toBe('Deleted.');
+    expect(mem.list(G)).toEqual([]);
   });
 
   test('forget cannot delete what belongs to someone else, and does not say whether it exists', async () => {
@@ -670,7 +757,7 @@ describe('/quiet and memory', () => {
     await admin('enable', { enabled: true });
     mem.add(G, fact('Alex likes tea.'));
     await run(quiet, {});
-    const reply = await run(quiet, {});
+    const reply = await press(quiet, await run(quiet, {}), { label: 'Yes, undo /quiet' });
     expect(reply.content).toMatch(/remember things about you/);
     expect(mem.list(G)).toEqual([]);
     expect(mem.add(G, fact('Alex likes cake.')).ok).toBe(true);
@@ -787,7 +874,43 @@ describe('the view helpers', () => {
     expect(view.formatEntries([])).toBe('');
   });
 
+  test('firstPage gives the entries that are in the text, and formatEntries is its text', () => {
+    const entries = Array.from({ length: 40 }, (_, i) => entry(i, `Entry ${i}. ${'x'.repeat(200)}`));
+    for (const reserve of [0, 300, 900]) {
+      const page = view.firstPage(entries, { reserve });
+      expect(page.text).toBe(view.formatEntries(entries, { reserve }));
+      expect(page.shown).toEqual(entries.slice(0, page.shown.length));
+      expect(page.shown.length).toBeGreaterThan(0);
+      expect(page.shown.length).toBeLessThan(40);
+      expect(page.text.split('\n').slice(0, page.shown.length)).toEqual(page.shown.map(view.entryLine));
+      expect(page.text.endsWith(`...and ${40 - page.shown.length} more not shown here.`)).toBe(true);
+      expect(page.text.length + reserve).toBeLessThanOrEqual(view.MAX_MESSAGE_CHARS);
+    }
+    expect(view.firstPage([entry(1), entry(2)])).toEqual({ shown: [entry(1), entry(2)], text: [entry(1), entry(2)].map(view.entryLine).join('\n') });
+    expect(view.firstPage([])).toEqual({ shown: [], text: '' });
+  });
+
+  test('an entry starts the same way wherever it is shown: its id, then its kind and day in brackets', () => {
+    const at = Date.UTC(2026, 11, 20, 23, 59);
+    const e = { id: 'abcdef01', kind: 'fact', text: 'Likes tea.', at };
+    expect(view.entryHead(e)).toBe(`\`abcdef01\` (fact, <t:${at / 1000}:d>)`);
+    expect(view.entryHead(e, { plain: true })).toBe('abcdef01 (fact, 2026-12-20)');
+    expect(view.entryHead(e, { dated: false })).toBe('`abcdef01` (fact)');
+    expect(view.entryHead(e, { plain: true, dated: false })).toBe('abcdef01 (fact)');
+    expect(view.entryHead({ ...e, at: undefined })).toBe('`abcdef01` (fact)');
+    expect(view.entryHead({ ...e, at: NaN }, { plain: true })).toBe('abcdef01 (fact)');
+    // and the line and the label are that head and the text
+    expect(view.entryLine(e)).toBe(`${view.entryHead(e)} Likes tea.`);
+    expect(view.entryLabel(e)).toBe(`${view.entryHead(e, { plain: true })} Likes tea.`);
+  });
+
   test('an entry line is the id, the kind, the day and the text', () => {
-    expect(view.entryLine({ id: 'abcdef01', kind: 'fact', text: 'Likes tea.', at: Date.UTC(2026, 11, 20, 23, 59) })).toBe('`abcdef01` (fact, 2026-12-20) Likes tea.');
+    const at = Date.UTC(2026, 11, 20, 23, 59);
+    expect(view.entryLine({ id: 'abcdef01', kind: 'fact', text: 'Likes tea.', at })).toBe(`\`abcdef01\` (fact, <t:${at / 1000}:d>) Likes tea.`);
+    expect(view.entryLine({ id: 'abcdef01', kind: 'fact', text: 'Likes tea.', at: at + 999 })).toBe(`\`abcdef01\` (fact, <t:${at / 1000}:d>) Likes tea.`);
+    expect(view.entryLine({ id: 'abcdef01', kind: 'fact', text: 'Likes tea.', at: undefined })).toBe('`abcdef01` (fact) Likes tea.');
+    // where Discord shows no markup (a suggestion, a menu), the plain day
+    expect(view.entryLabel({ id: 'abcdef01', kind: 'fact', text: 'Likes tea.', at })).toBe('abcdef01 (fact, 2026-12-20) Likes tea.');
+    expect(view.entryLabel({ id: 'abcdef01', kind: 'fact', text: 'Likes tea.', at: NaN })).toBe('abcdef01 (fact) Likes tea.');
   });
 });

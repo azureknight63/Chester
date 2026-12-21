@@ -502,9 +502,9 @@ describe('listing, showing and deleting', () => {
     expect(make().counts(G)).toEqual({ readable: true, on: false, notes: 0, facts: 0, summaries: 0, total: 0 });
   });
 
-  test('an admin can remove any entry, a member only their own', () => {
+  test('an admin can remove any note or summary, a member only their own entries', () => {
     const mem = on();
-    const bo = mem.add(G, fact('Bo fact.', BO)).entry;
+    const bo = mem.add(G, note('Bo note.', [BO])).entry;
     const alex = mem.add(G, fact('Alex fact.', ALEX)).entry;
     expect(mem.removeOwn(G, ALEX, bo.id)).toEqual({ ok: true, removed: false });
     expect(mem.list(G)).toHaveLength(2);
@@ -521,6 +521,113 @@ describe('listing, showing and deleting', () => {
     const s = mem.add(G, summary('Alex and Bo talked.', [ALEX, BO])).entry;
     expect(mem.removeOwn(G, CY, s.id)).toEqual({ ok: true, removed: false });
     expect(mem.removeOwn(G, BO, s.id)).toEqual({ ok: true, removed: true });
+  });
+
+  describe('an admin removing one entry (remove) is held to ADMIN_KINDS by the store itself', () => {
+    test('what an admin may remove one at a time is notes and summaries, and not a member\'s own fact', () => {
+      expect(memoryStore.ADMIN_KINDS).toEqual(['note', 'summary']);
+      expect(KINDS.filter((kind) => !memoryStore.ADMIN_KINDS.includes(kind))).toEqual(['fact']);
+    });
+
+    test('a member\'s own fact is refused, with a typed result, and nothing is changed or written', () => {
+      const mem = on();
+      const { entry } = mem.add(G, fact('Alex secret fact.'));
+      const file = path.join(dir, `${G}.json`);
+      const before = fs.readFileSync(file, 'utf8');
+      expect(mem.remove(G, entry.id)).toEqual({ ok: false, reason: 'not-allowed' });
+      expect(memoryStore.REASONS.NOT_ALLOWED).toBe('not-allowed');
+      expect(mem.list(G).map((e) => e.id)).toEqual([entry.id]);
+      expect(fs.readFileSync(file, 'utf8')).toBe(before);                      // not even rewritten
+      expect(make().list(G).map((e) => e.id)).toEqual([entry.id]);             // and a restart still finds it
+    });
+
+    test('a note and a summary are removed, whoever they list', () => {
+      const mem = on();
+      const n = mem.add(G, note('A note.', [BO])).entry;
+      const s = mem.add(G, summary('A summary.', [ALEX, BO])).entry;
+      expect(mem.remove(G, n.id)).toEqual({ ok: true, removed: true });
+      expect(mem.remove(G, s.id)).toEqual({ ok: true, removed: true });
+      expect(mem.list(G)).toEqual([]);
+    });
+
+    test.each(KINDS)('a %s: removed if it is a kind an admin may see, and refused (and kept) if not, whatever kinds there are', (kind) => {
+      const mem = on();
+      const { entry } = mem.add(G, { kind, text: `An entry of kind ${kind}.`, about: [ALEX] });
+      const allowed = memoryStore.ADMIN_KINDS.includes(kind);
+      expect(mem.remove(G, entry.id)).toEqual(allowed ? { ok: true, removed: true } : { ok: false, reason: memoryStore.REASONS.NOT_ALLOWED });
+      expect(mem.list(G).map((e) => e.id)).toEqual(allowed ? [] : [entry.id]);
+    });
+
+    test('refusing one fact leaves every other entry alone, and an id that is held by nobody is still just "not held"', () => {
+      const mem = on();
+      const f = mem.add(G, fact('Alex fact.')).entry;
+      const n = mem.add(G, note('A note.')).entry;
+      expect(mem.remove(G, f.id)).toEqual({ ok: false, reason: 'not-allowed' });
+      expect(mem.remove(G, 'ffffffff')).toEqual({ ok: true, removed: false });
+      expect(mem.list(G).map((e) => e.id).sort()).toEqual([f.id, n.id].sort());
+    });
+
+    test('the operator switch being off changes neither the refusal nor the removal', () => {
+      const mem = on();
+      const f = mem.add(G, fact('Alex fact.')).entry;
+      const n = mem.add(G, note('A note.')).entry;
+      gateOn = false;
+      expect(mem.remove(G, f.id)).toEqual({ ok: false, reason: 'not-allowed' });
+      expect(mem.remove(G, n.id)).toEqual({ ok: true, removed: true });
+      expect(mem.list(G).map((e) => e.id)).toEqual([f.id]);
+    });
+
+    test('a fact is refused in the server that holds it, and the same id in another server is not touched', () => {
+      const mem = on();
+      mem.setOn(G2, true);
+      const f = mem.add(G, fact('Alex fact.')).entry;
+      expect(mem.remove(G2, f.id)).toEqual({ ok: true, removed: false });
+      expect(mem.remove(G, f.id)).toEqual({ ok: false, reason: 'not-allowed' });
+    });
+
+    test('the id of a member\'s fact that has expired is just "not held": the refusal does not outlive the fact', () => {
+      const mem = on();
+      const { entry } = mem.add(G, fact('Alex old fact.'));
+      clock += TTL_MS + 1;
+      expect(mem.remove(G, entry.id)).toEqual({ ok: true, removed: false });
+    });
+
+    test('only the entry named goes: every other entry is kept as it was, in the order it was stored', () => {
+      const mem = on();
+      const first = mem.add(G, note('First.')).entry;
+      const aFact = mem.add(G, fact('A fact.')).entry;
+      const second = mem.add(G, note('Second.')).entry;
+      const aSummary = mem.add(G, summary('A summary.')).entry;
+      const stored = () => JSON.parse(fs.readFileSync(path.join(dir, `${G}.json`), 'utf8')).entries;
+      expect(mem.remove(G, second.id)).toEqual({ ok: true, removed: true });
+      expect(stored()).toEqual([first, aFact, aSummary]);
+      expect(mem.remove(G, aSummary.id)).toEqual({ ok: true, removed: true });
+      expect(stored()).toEqual([first, aFact]);
+    });
+  });
+
+  describe('the other ways to delete are not held to ADMIN_KINDS', () => {
+    test.each(KINDS)('a member can delete their own %s (removeOwn)', (kind) => {
+      const mem = on();
+      const { entry } = mem.add(G, { kind, text: `An entry of kind ${kind}.`, about: [ALEX] });
+      expect(mem.removeOwn(G, ALEX, entry.id)).toEqual({ ok: true, removed: true });
+      expect(mem.list(G)).toEqual([]);
+    });
+
+    test('clear empties a server of every kind, a member\'s own facts too', () => {
+      const mem = on();
+      for (const kind of KINDS) mem.add(G, { kind, text: `An entry of kind ${kind}.`, about: [ALEX] });
+      expect(mem.list(G)).toHaveLength(KINDS.length);
+      expect(mem.clear(G)).toEqual({ ok: true, removed: KINDS.length });
+      expect(mem.list(G)).toEqual([]);
+    });
+
+    test('forgetMember deletes a person\'s entries of every kind', () => {
+      const mem = on();
+      for (const kind of KINDS) mem.add(G, { kind, text: `An entry of kind ${kind}.`, about: [ALEX] });
+      expect(mem.forgetMember(ALEX)).toEqual({ removed: KINDS.length, failed: 0, listFailed: false });
+      expect(mem.list(G)).toEqual([]);
+    });
   });
 
   test('removing in one server does not remove the same id in another', () => {

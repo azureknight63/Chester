@@ -8,15 +8,16 @@
  */
 
 const {
-	SlashCommandBuilder, PermissionFlagsBits, ChannelType, InteractionContextType, MessageFlags, channelMention,
+	SlashCommandBuilder, PermissionFlagsBits, ChannelType, InteractionContextType, channelMention,
 } = require('discord.js');
 const engagement = require('../engagement');
 const policy = require('../engagementPolicy');
+const { zoneChoices, canonicalZone } = require('../timeZones');
+const { replyPrivately, answerPrivately, dispatch, mayManageServer, offerChoices } = require('../commandReply');
 
 const TEXT_CHANNELS = [ChannelType.GuildText, ChannelType.GuildAnnouncement];
 const MAX_TIMEZONE_LENGTH = 64;   // the longest IANA names are about 30 characters
-const MAX_REPLY_LENGTH = 2000;    // Discord refuses a longer message outright
-const MAX_CHANNELS_LISTED = 25;   // keeps a full list (50) plus every note inside MAX_REPLY_LENGTH
+const MAX_CHANNELS_LISTED = 25;   // keeps a full list (50) plus every note inside a Discord message (see commandReply.js)
 
 const BEHAVIOUR_NAMES = {
 	react: 'emoji reactions',
@@ -68,8 +69,9 @@ const data = new SlashCommandBuilder()
 		.setDescription('Set the quiet hours, when he stays silent. With no options, shows them.')
 		.addStringOption((o) => o
 			.setName('timezone')
-			.setDescription('For example Europe/London or America/New_York')
-			.setMaxLength(MAX_TIMEZONE_LENGTH))
+			.setDescription('For example Europe/London or America/New_York (suggested as you type)')
+			.setMaxLength(MAX_TIMEZONE_LENGTH)
+			.setAutocomplete(true))
 		.addIntegerOption((o) => o.setName('start').setDescription('Hour the quiet period begins (0-23)').setMinValue(0).setMaxValue(23))
 		.addIntegerOption((o) => o.setName('end').setDescription('Hour it ends (0-23). Same as start means no quiet hours').setMinValue(0).setMaxValue(23)))
 	.addSubcommand((s) => s
@@ -159,14 +161,6 @@ const usageText = (usage) => [
 	policy.plural(usage.start, 'conversation-starter'),
 ].join(', ');
 
-/** A reply that fits in a Discord message: cut at a line break, never mid-way through a channel link. */
-function fitReply(text) {
-	if (text.length <= MAX_REPLY_LENGTH) return text;
-	const room = text.slice(0, MAX_REPLY_LENGTH - 2);
-	const lineBreak = room.lastIndexOf('\n');
-	return `${(lineBreak > 0 ? room.slice(0, lineBreak) : room).trimEnd()}\n…`;
-}
-
 const greetingText = ({ on, channel }) => (on ? `on, in ${channel ? channelMention(channel) : 'no channel yet'}` : 'off');
 
 /**
@@ -234,14 +228,17 @@ function setGreeting(ctx) {
 function setHours(ctx) {
 	const { interaction, store, guildId } = ctx;
 	// Discord gives null for an option that was left out; the store takes undefined to mean "leave it".
-	const tz = interaction.options.getString('timezone') ?? undefined;
+	const typedZone = interaction.options.getString('timezone') ?? undefined;
+	// Stored as the zone is spelt in the list, as /daily does ("europe/london" is "Europe/London"); a name that is not a
+	// zone is passed on as it was typed, and the store refuses it in its own words.
+	const tz = typedZone === undefined ? undefined : (canonicalZone(typedZone) ?? typedZone.trim());
 	const start = interaction.options.getInteger('start') ?? undefined;
 	const end = interaction.options.getInteger('end') ?? undefined;
 	if (tz === undefined && start === undefined && end === undefined) {
 		const text = `Quiet hours: ${policy.describeQuietHours(store.getGuild(guildId).hours)}. Change them with the timezone, start and end options.`;
 		return withNotes(ctx, text);
 	}
-	const settings = store.setHours(guildId, { tz: tz?.trim(), start, end });
+	const settings = store.setHours(guildId, { tz, start, end });
 	const text = policy.hasQuietHours(settings.hours)
 		? `Done. He will stay silent from ${policy.describeQuietHours(settings.hours)} (greetings still happen).`
 		: 'Done. There are no quiet hours now: only the rate limits hold him back.';
@@ -286,32 +283,29 @@ function failureText(err) {
 module.exports = {
 	data,
 	async execute(interaction) {
-		const reply = (content) => interaction.reply({
-			content: fitReply(content),
-			flags: MessageFlags.Ephemeral,
-			allowedMentions: { parse: [] },   // channel links render, nobody is pinged
-		});
-
-		if (!interaction.inCachedGuild()) return reply('This works only inside a server.');
+		if (!interaction.inCachedGuild()) return replyPrivately(interaction, 'This works only inside a server.');
 		// The command is hidden from people without Manage Server, but server admins can
 		// change that in Integrations, so check again here.
-		if (!interaction.memberPermissions?.has(PermissionFlagsBits.ManageGuild)) {
-			return reply('You need the Manage Server permission to change how Chester behaves.');
+		if (!mayManageServer(interaction)) {
+			return replyPrivately(interaction, 'You need the Manage Server permission to change how Chester behaves.');
 		}
 
-		let content;
-		try {
+		return answerPrivately(interaction, () => {
 			const group = interaction.options.getSubcommandGroup(false);
 			const sub = interaction.options.getSubcommand();
-			const handler = HANDLERS.get(group ? `${group} ${sub}` : sub);
-			content = handler
-				? await handler({ interaction, store: engagement.getStore(), guildId: interaction.guildId })
-				: 'I do not know that subcommand.';
-		} catch (err) {
+			return dispatch(HANDLERS, group ? `${group} ${sub}` : sub, () => ({ interaction, store: engagement.getStore(), guildId: interaction.guildId }));
+		}, (err) => {
 			if (err?.code !== engagement.ERROR_CODES.INPUT) console.error('[Engagement] /engage failed:', err);   // a bug, or the disk
-			content = failureText(err);
-		}
-		// Outside the try: a failure to send the reply must not be reported as a failure to save.
-		return reply(content);
+			return failureText(err);
+		});
+	},
+
+	/**
+	 * Time zone names as `hours`'s timezone is typed. They are the names every zone has (nothing of this
+	 * server's is shown), so nobody's permission needs checking; what is typed is still checked when it is saved.
+	 */
+	async autocomplete(interaction) {
+		const focused = interaction.options.getFocused(true);
+		return offerChoices(interaction, focused?.name === 'timezone' ? zoneChoices(focused.value) : []);
 	},
 };

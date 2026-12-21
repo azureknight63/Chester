@@ -1,93 +1,93 @@
 /*
  * Command: /daily
- * Registers the current channel to receive a daily random quote at 6 am EST
- *
+ * Registers the current channel to receive a random quotation every morning at SEND_AT_HOUR o'clock, in the
+ * time zone given (DEFAULT_TIME_ZONE if none is). Running it again in the same channel unregisters it, unless
+ * a time zone is given: then the channel stays registered and moves to that zone.
+ * The list and the job that sends the quotations are in dailyQuotes.js.
  */
 
 
 
-const { SlashCommandBuilder, PermissionFlagsBits } = require('discord.js');
-const fs = require('node:fs');
+const { SlashCommandBuilder, PermissionFlagsBits, InteractionContextType, channelMention, time, TimestampStyles } = require('discord.js');
+const daily = require('../dailyQuotes');
+const { MAX_ZONE_NAME_LENGTH, canonicalZone, zoneAutocomplete } = require('../timeZones');
 
-const filePath = 'daily_list.json';
+const { SEND_AT_HOUR, DEFAULT_TIME_ZONE } = daily;
+const MAX_ZONE_SHOWN = 40;   // of a name that was not understood, this much is repeated back
+const NOTHING_VISIBLE = '(nothing visible)';   // what is repeated back of a name that is all invisible characters
 
-// Using fs.access()
-fs.access(filePath, fs.constants.F_OK, (err) => {
-  if (err) {
-    console.log('File daily_list.json does not exist');
-	const baseArray = {
-		668868202721312798: ['668868203195400234']
-	};
-	jsonData = JSON.stringify(baseArray);
-	fs.writeFile('daily_list.json', jsonData, 'utf8', (err) => {
-	  if (err) {
-		console.error(err);
-		return false;
-	  }
-	});
-  } else {
-    console.log('File daily_list.json exists');
-  }
-});
+/**
+ * What was typed, made safe to repeat inside a code span: one line, no backticks, no invisible, combining or
+ * private-use characters, cut short.
+ */
+const shown = (typed) => {
+	const clean = [...String(typed)
+		.replace(/\p{M}/gu, '')
+		.replace(/[\p{Cc}\p{Cf}\p{Co}\p{Zl}\p{Zp}]/gu, ' ')
+		.replace(/`/g, '\'')
+		.trim()];
+	const text = clean.length > MAX_ZONE_SHOWN ? `${clean.slice(0, MAX_ZONE_SHOWN - 1).join('')}…` : clean.join('');
+	return text || NOTHING_VISIBLE;
+};
 
-function registerChannel(guild,channel,daily_array) {
-	/*
-	 * guild = guild array key
-	 * returns "ok" if complete, "rem" if the channel was removed, and "err" if an error occurred.
-	 * TODO: Write the updated daily_list back to the json file
-	 */
-  let output = "ok";
-	if (guild in daily_array == false) { // If this is a new server, register it in the array
-    daily_array[guild] = [];
-  }
-	if (daily_array[guild].includes(channel)) { // if this is NOT a new channel, remove it from the server's list of channels to include in the daily
-		// This channel is already registered!
-    let channelIndex = daily_array[guild].indexOf(channel);
-    daily_array[guild].splice(channelIndex,1);
-    output = "rem";
-  } else { // this is a new channel, so add it to the server's list of channels to include in the daily
-		daily_array[guild].push(channel);
-    output = "ok";
-	}
-  if (daily_array[guild].length === 0) { // if the server no longer has any channels in its list, remove the server from the daily_array
-    delete daily_array[guild];
-  }
-	jsonData = JSON.stringify(daily_array);
-	fs.writeFile('daily_list.json', jsonData, 'utf8', (err) => {
-	  if (err) {
-		console.error(err);
-		output = "err";
-	  }
-	});
-	
-	return output;
-}
+/** "(the first comes in 5 hours)", or nothing when there is no delivery to name. */
+const comes = (next, which) => (next ? ` (the ${which} comes ${time(Math.floor(next / 1000), TimestampStyles.RelativeTime)})` : '');
+
+const TEXT = {
+	added: (channelId, timeZone, next) => `Very good: ${channelMention(channelId)} will receive a quotation from Chesterton every morning at ${SEND_AT_HOUR} o'clock, `
+		+ `${timeZone} time${comes(next, 'first')}. Run \`/daily\` here again to stop them.`,
+	changed: (channelId, timeZone, was, next) => {
+		const zone = was === timeZone ? `${timeZone} time, as before` : `${timeZone} time now, instead of ${was} time`;
+		return `Very good: ${channelMention(channelId)} will go on receiving a quotation from Chesterton every morning at ${SEND_AT_HOUR} o'clock, `
+			+ `${zone}${comes(next, 'next')}. Run \`/daily\` here again to stop them.`;
+	},
+	removed: (channelId) => `As you wish: ${channelMention(channelId)} will receive no more daily quotations. Run \`/daily\` here again to start them afresh.`,
+	failed: 'Dear me, I could not change the daily list just now. Please try again in a moment.',
+	guildOnly: 'The daily quotation goes to a channel of a server, so this works only inside one.',
+	unknownZone: (typed) => `I am afraid I do not know a time zone called \`${shown(typed)}\`. Pray give one of the usual names, `
+		+ 'such as `America/Chicago` or `Europe/London` (I suggest some as you type), and nothing has been changed.',
+};
 
 module.exports = {
 	data: new SlashCommandBuilder()
 		.setName('daily')
-		.setDescription('Registers the current channel to receive a random quote every day at 6 am EST.')
-    .setDefaultMemberPermissions(PermissionFlagsBits.ManageMessages),
-	execute(interaction) {
-		fs.readFile('daily_list.json', 'utf8', (err, data) => {
-			if (err) {
-			  console.error(err);
-			  return;
-			}
-			const daily_array = JSON.parse(data);
-			console.log(daily_array);
-			output = registerChannel(interaction.guildId, interaction.channelId, daily_array); // "ok" | "rem" | "err"
-			if (output == "ok") { // channel registered
-				console.log('Daily list has been updated to include ' + interaction.guild.name + ': ' + interaction.channel.name);
-				interaction.reply('Daily list has been updated to include ' + interaction.guild.name + ': ' + interaction.channel.name);
-			} else if (output == "rem") { // channel unregistered
-				interaction.reply("This channel has been unregistered from the daily list!");
-				console.log('Daily list has been updated, removing ' + interaction.guild.name + ': ' + interaction.channel.name);
-			} else { // error occurred
-				interaction.reply("Oops, something went wrong. Sorry about that.");
-				console.log('Err updating daily for ' + interaction.guild.name + ': ' + interaction.channel.name);
-			}
-		});
-	}
-};
+		.setDescription(`Have a Chesterton quotation sent to this channel every morning at ${SEND_AT_HOUR} (run again to stop).`)
+		.setDefaultMemberPermissions(PermissionFlagsBits.ManageMessages)
+		.setContexts(InteractionContextType.Guild)
+		.addStringOption((o) => o
+			.setName('timezone')
+			.setDescription(`Whose ${SEND_AT_HOUR} o'clock, e.g. America/Chicago (default ${DEFAULT_TIME_ZONE}). Given again, it changes the zone.`)
+			.setMaxLength(MAX_ZONE_NAME_LENGTH)
+			.setAutocomplete(true)),
+	async execute(interaction, { now = Date.now } = {}) {
+		// Nobody is pinged: a channel link does not ping, and nothing else is named.
+		const say = (content) => interaction.reply({ content, allowedMentions: { parse: [] } });
+		if (!interaction.inGuild?.()) return say(TEXT.guildOnly);
+		const typed = interaction.options?.getString?.('timezone')?.trim() || null;
+		const timeZone = typed && canonicalZone(typed);
+		if (typed && !timeZone) return say(TEXT.unknownZone(typed));
 
+		const where = `${interaction.guild?.name ?? interaction.guildId}: ${interaction.channel?.name ?? interaction.channelId}`;
+		let outcome;
+		try {
+			outcome = await daily.toggleChannel({ guildId: interaction.guildId, channelId: interaction.channelId, timeZone, now });
+		} catch (err) {
+			console.error('[Daily] The daily list could not be changed:', err?.message ?? err);
+			console.log('Err updating daily for ' + where);
+			return say(TEXT.failed);
+		}
+		if (outcome.result === 'added') {
+			console.log('Daily list has been updated to include ' + where);
+			return say(TEXT.added(interaction.channelId, outcome.timeZone, daily.nextDelivery(now(), outcome.timeZone)));
+		}
+		if (outcome.result === 'changed') {
+			console.log(`Daily list has been updated, moving ${where} to ${outcome.timeZone}`);
+			return say(TEXT.changed(interaction.channelId, outcome.timeZone, outcome.was, daily.nextDelivery(now(), outcome.timeZone, outcome.lastSent)));
+		}
+		console.log('Daily list has been updated, removing ' + where);
+		return say(TEXT.removed(interaction.channelId));
+	},
+	/** The timezone option's suggestions. */
+	autocomplete: zoneAutocomplete,
+	_internal: { TEXT, MAX_ZONE_INPUT: MAX_ZONE_NAME_LENGTH },
+};

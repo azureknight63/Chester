@@ -60,6 +60,7 @@ beforeEach(() => {
   policy._resetGovernor();
   store = engagement.getStore();
   jest.spyOn(console, 'error').mockImplementation(() => { });
+  jest.spyOn(console, 'warn').mockImplementation(() => { });   // /quiet run twice asks, with buttons, and these replies come back with no message
 });
 
 afterEach(() => {
@@ -462,6 +463,32 @@ describe('/engage hours', () => {
     expect(store.getGuild(G).hours).toEqual({ tz: 'UTC', start: 22, end: 6 });
   });
 
+  test.each([
+    ['europe/london', 'Europe/London'],
+    ['  AMERICA/new_york ', 'America/New_York'],
+    ['utc', 'UTC'],
+    ['Asia/Kolkata', 'Asia/Kolkata'],
+  ])('a time zone typed as %p is stored as it is spelt in the list, %p (as /daily stores it)', async (typed, stored) => {
+    const reply = await invoke({ sub: 'hours', options: { timezone: typed, start: 23, end: 7 } }).run();
+    expect(store.getGuild(G).hours.tz).toBe(stored);
+    expect(reply.content).toContain(`23:00-07:00 ${stored}`);
+    expect(require('../timeZones').canonicalZone(typed)).toBe(stored);        // the one the other command uses
+  });
+
+  test('a name that is not a zone is handed to the store as it was typed (trimmed), which refuses it in its own words', async () => {
+    const setHours = jest.spyOn(store, 'setHours');
+    const reply = await invoke({ sub: 'hours', options: { timezone: '  Mars/Olympus ' } }).run();
+    expect(setHours).toHaveBeenCalledWith(G, { tz: 'Mars/Olympus', start: undefined, end: undefined });
+    expect(reply.content).toMatch(/Unknown time zone "Mars\/Olympus"/);
+    expect(store.getGuild(G).hours).toEqual(engagement.DEFAULT_HOURS);
+  });
+
+  test('with no time zone given, the store is told to leave it', async () => {
+    const setHours = jest.spyOn(store, 'setHours');
+    await invoke({ sub: 'hours', options: { start: 1 } }).run();
+    expect(setHours).toHaveBeenCalledWith(G, { tz: undefined, start: 1, end: undefined });
+  });
+
   test('every answer carries the same heads-ups as the other subcommands', async () => {
     expect((await invoke({ sub: 'hours' }).run()).content).toMatch(/switched off for this bot as a whole/);
     expect((await invoke({ sub: 'hours', options: { end: 6 } }).run()).content).toMatch(/switched off for this bot as a whole/);
@@ -748,16 +775,19 @@ describe('/quiet', () => {
     expect(reply.content).toMatch(/does not hide your messages/);
   });
 
-  test('running it again opts back in', async () => {
+  test('running it again asks before opting back in, and changes nothing until it is answered', async () => {
     await run();
     const reply = await run();
-    expect(store.isOptedOut(USER)).toBe(false);
-    expect(reply.content).toMatch(/Welcome back/);
+    expect(store.isOptedOut(USER)).toBe(true);
+    expect(reply.content).toMatch(/Undo that\?/);
+    expect(reply.content).not.toMatch(/Welcome back/);
+    const ids = reply.components.flatMap((row) => row.toJSON().components).map((c) => c.custom_id);
+    expect(ids).toEqual([`quiet:v1:undo:${USER}`, `quiet:v1:stay:${USER}`]);
   });
 
   test('if it cannot be saved, says so rather than claiming success, and logs the cause', async () => {
     const err = new Error('disk full');
-    store.toggleOptOut = () => { throw err; };
+    store.setOptOut = () => { throw err; };
     const reply = await run();
     expect(reply.content).toMatch(/nothing was changed/);
     expect(reply.content).not.toMatch(/Understood/);
