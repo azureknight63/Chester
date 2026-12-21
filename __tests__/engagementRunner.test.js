@@ -5,6 +5,7 @@ const engagement = require('../engagement');
 const policy = require('../engagementPolicy');
 const judge = require('../engagementJudge');
 const { FIXED_WELCOMES, GATHER_MS } = require('../engagementGreeter');
+const { STARTER_RETRY_MS } = require('../engagementLimits');
 const runnerModule = require('../engagementRunner');
 
 const { createRunner, createTraffic, mentionTraffic, SETTLE_MS, SETTLE_LIMIT_MS, MAX_TARGET_AGE_MS, BACKOFF_START_MS, BACKOFF_MAX_MS, BLOCKED_MS, TICK_MS } = runnerModule;
@@ -1829,7 +1830,7 @@ describe('conversation-starters', () => {
       expect(refused.log.warn).toHaveBeenCalledTimes(1);
     });
 
-    test('a send that Discord refuses is not counted, is said once, and is not tried again for six hours', async () => {
+    test('a send that Discord refuses is not counted, is said once, and the channel is left alone for an hour; then it is tried again', async () => {
       const w = quietWorld();
       w.channel.send.mockRejectedValue(discordError(50013));
       w.answers(starter());
@@ -1838,18 +1839,18 @@ describe('conversation-starters', () => {
       expect(w.log.warn).toHaveBeenCalledWith(expect.stringContaining('code 50013'));
       expect(w.log.log).not.toHaveBeenCalledWith(expect.stringContaining('conversation-starter'));
 
-      w.advance(5 * HOUR);
+      w.advance(BLOCKED_MS - MINUTE);   // the ten minutes of a failed starter are long up, but a refusal holds the channel for an hour
       expect(await w.runner.tick()).toBe('nothing-due');
       expect(w.log.warn).toHaveBeenCalledTimes(1);
-      w.advance(HOUR + MINUTE);
-      expect(await w.runner.tick()).toBe('post-failed');   // tried again once the six hours are up
+      w.advance(2 * MINUTE);
+      expect(await w.runner.tick()).toBe('post-failed');   // tried again once the hour is up, and not six hours later
       expect(w.channel.send).toHaveBeenCalledTimes(2);
     });
 
     test.each([
-      ['a refusal of the channel', discordError(50013)],
-      ['a failure that is no refusal', new Error('socket hang up')],
-    ])('a starter whose send fails (%s) is "post-failed": not counted against the one-every-three-days limit, said once, and not tried again for six hours', async (_why, error) => {
+      ['a refusal of the channel', discordError(50013), BLOCKED_MS],
+      ['a failure that is no refusal', new Error('socket hang up'), STARTER_RETRY_MS],
+    ])('a starter whose send fails (%s) is "post-failed": not counted against the one-every-three-days limit, said once, and tried again when its wait is up, not before', async (_why, error, wait) => {
       const w = quietWorld();
       w.channel.send.mockRejectedValue(error);
       w.answers(starter());
@@ -1860,15 +1861,151 @@ describe('conversation-starters', () => {
       expect(w.log.warn).toHaveBeenCalledTimes(1);
       expect(w.log.log).not.toHaveBeenCalled();
 
-      // Not a tight loop: the next turn, and the hour after, do not ask the model or Discord again.
+      // Not a tight loop: the next turn, and every turn until the wait is up, do not ask the model or Discord again.
       expect(await w.runner.tick()).toBe('nothing-due');
-      w.advance(HOUR);
+      w.advance(wait - MINUTE);
       expect(await w.runner.tick()).toBe('nothing-due');
       expect(w.llm.chat).toHaveBeenCalledTimes(1);
       expect(w.channel.send).toHaveBeenCalledTimes(1);
-      w.advance(5 * HOUR + MINUTE);
+      w.advance(2 * MINUTE);
       expect(await w.runner.tick()).toBe('post-failed');
       expect(w.llm.chat).toHaveBeenCalledTimes(2);
+      expect(w.governor.usage(GUILD_ID, w.t())).toEqual({ react: 0, chime: 0, start: 0 });
+    });
+
+    describe('a starter that fails to post is tried again sooner than a pause he chose, and not at a steady pace', () => {
+      const silenceMs = policy.rulesFor('lively').starterSilenceMs;
+      const NO_QUIET_HOURS = { tz: 'UTC', start: 0, end: 0 };
+      const DAY = 24 * HOUR;
+      /** A silent channel in which every send fails for a passing reason, with no quiet hours to get in the way of the clock. */
+      function failingWorld() {
+        const w = quietWorld({ hours: NO_QUIET_HOURS });
+        w.channel.send.mockRejectedValue(new Error('socket hang up'));
+        w.answers(starter());
+        return w;
+      }
+      /** Waits `wait` (a turn a minute before it is up changes nothing), then expects a try that fails again. */
+      async function expectRetryAfter(w, wait) {
+        const sent = w.channel.send.mock.calls.length;
+        w.advance(wait - MINUTE);
+        expect(await w.runner.tick()).toBe('nothing-due');
+        expect(w.channel.send).toHaveBeenCalledTimes(sent);
+        w.advance(MINUTE);
+        expect(await w.runner.tick()).toBe('post-failed');
+        expect(w.channel.send).toHaveBeenCalledTimes(sent + 1);
+      }
+
+      test('the first failure is tried again after ten minutes, not six hours', async () => {
+        expect(STARTER_RETRY_MS).toBe(10 * MINUTE);
+        const w = failingWorld();
+        expect(await w.runner.tick()).toBe('post-failed');
+        await expectRetryAfter(w, STARTER_RETRY_MS);
+      });
+
+      test('every failure in a row waits twice as long as the one before, up to the pause after any other look', async () => {
+        const waits = [10, 20, 40, 80, 160, 320, 360, 360].map((minutes) => minutes * MINUTE);
+        expect(waits[0]).toBe(STARTER_RETRY_MS);
+        expect(waits[waits.length - 1]).toBe(silenceMs);
+        const w = failingWorld();
+        expect(await w.runner.tick()).toBe('post-failed');
+        for (const wait of waits) await expectRetryAfter(w, wait);
+        expect(w.llm.chat).toHaveBeenCalledTimes(1 + waits.length);   // every try is a model call, and no more than that
+      });
+
+      test('not a tight loop: in a day of failures he tries nine times, says so once an hour, and counts nothing', async () => {
+        const w = failingWorld();
+        const sentAt = [];
+        for (let minutes = 0; minutes <= 24 * 60; minutes += 5) {
+          const before = w.channel.send.mock.calls.length;
+          await w.runner.tick();
+          if (w.channel.send.mock.calls.length > before) sentAt.push(minutes);
+          if (minutes === 60) expect(w.log.warn).toHaveBeenCalledTimes(1);   // three tries in that hour, one complaint
+          w.advance(5 * MINUTE);
+        }
+        expect(sentAt).toEqual([0, 10, 30, 70, 150, 310, 630, 990, 1350]);
+        expect(w.log.warn.mock.calls.length).toBeLessThan(sentAt.length);
+        expect(w.governor.usage(GUILD_ID, w.t())).toEqual({ react: 0, chime: 0, start: 0 });
+      });
+
+      test('the Governor is left alone by every failure: nothing is counted, and he may still start one', async () => {
+        const w = failingWorld();
+        const allowed = () => w.governor.allow('start', { guildId: GUILD_ID, channelId: CHANNEL_ID, level: 'lively' }, w.t());
+        expect(await w.runner.tick()).toBe('post-failed');
+        for (const wait of [10, 20, 40].map((minutes) => minutes * MINUTE)) {
+          await expectRetryAfter(w, wait);
+          expect(w.governor.usage(GUILD_ID, w.t())).toEqual({ react: 0, chime: 0, start: 0 });
+          expect(allowed()).toEqual({ ok: true });
+        }
+      });
+
+      test('a retry that gets through is counted, and then the one-starter-in-three-days limit holds as it always did', async () => {
+        const w = failingWorld();
+        expect(await w.runner.tick()).toBe('post-failed');
+        w.channel.send.mockResolvedValue({});
+        w.advance(STARTER_RETRY_MS);
+        expect(await w.runner.tick()).toBe('started');
+        expect(w.governor.usage(GUILD_ID, w.t()).start).toBe(1);
+        expect(w.governor.allow('start', { guildId: GUILD_ID, channelId: CHANNEL_ID, level: 'lively' }, w.t()).ok).toBe(false);
+        const asked = w.llm.chat.mock.calls.length;
+        w.advance(11 * MINUTE);   // past the ten minutes of a failed one: what went out keeps the pause of any other look
+        expect(await w.runner.tick()).toBe('nothing-due');
+        expect(w.runner.status().starterPauses).toBe(1);
+
+        for (let hours = 1; hours <= 70; hours++) {   // seventy hours on: still inside the three days
+          w.advance(HOUR);
+          expect(await w.runner.tick()).toBe('nothing-due');
+        }
+        expect(w.llm.chat).toHaveBeenCalledTimes(asked);
+        expect(w.channel.send).toHaveBeenCalledTimes(2);
+        w.advance(3 * HOUR);   // now it is past three days since the one that went out
+        expect(await w.runner.tick()).toBe('started');
+        expect(w.channel.send).toHaveBeenCalledTimes(3);
+        expect(w.governor.allow('start', { guildId: GUILD_ID, channelId: CHANNEL_ID, level: 'lively' }, w.t()).ok).toBe(false);   // and that one holds the next three days
+      });
+
+      test('a post that goes out starts the count over: the next failure, days later, waits ten minutes again', async () => {
+        const w = failingWorld();
+        expect(await w.runner.tick()).toBe('post-failed');
+        await expectRetryAfter(w, STARTER_RETRY_MS);          // a second failure in a row: the next wait would be twenty minutes
+        w.channel.send.mockResolvedValue({});
+        w.advance(2 * STARTER_RETRY_MS);
+        expect(await w.runner.tick()).toBe('started');
+
+        w.channel.send.mockRejectedValue(new Error('socket hang up'));
+        w.advance(3 * DAY + MINUTE);   // the limit has lifted, and the channel is still silent
+        expect(await w.runner.tick()).toBe('post-failed');
+        await expectRetryAfter(w, STARTER_RETRY_MS);
+      });
+
+      test('a look that chooses to say nothing keeps its six-hour pause, even for a channel whose last post failed', async () => {
+        const w = failingWorld();
+        expect(await w.runner.tick()).toBe('post-failed');
+        w.answers({ quote: null });   // the model, asked again, has nothing to say
+        w.advance(STARTER_RETRY_MS);
+        expect(await w.runner.tick()).toBe('said-nothing');
+        const asked = w.llm.chat.mock.calls.length;
+        w.advance(silenceMs - MINUTE);
+        expect(await w.runner.tick()).toBe('nothing-due');
+        expect(w.llm.chat).toHaveBeenCalledTimes(asked);
+        w.advance(2 * MINUTE);
+        expect(await w.runner.tick()).toBe('said-nothing');
+        expect(w.llm.chat).toHaveBeenCalledTimes(asked + 1);
+      });
+
+      test('a failure is said once through the usual complaint, and a failed model call keeps its own, unchanged wait', async () => {
+        const w = failingWorld();
+        expect(await w.runner.tick()).toBe('post-failed');
+        expect(w.log.warn).toHaveBeenCalledTimes(1);
+        expect(w.log.warn).toHaveBeenCalledWith(expect.stringContaining(`An action in channel ${CHANNEL_ID} failed`));
+        w.llm.chat.mockRejectedValueOnce(new Error('rate limit'));
+        w.advance(STARTER_RETRY_MS);
+        expect(await w.runner.tick()).toBe('model-failed');
+        expect(await w.runner.tick()).toBe('paused');
+        w.advance(BACKOFF_START_MS + MINUTE);
+        expect(await w.runner.tick()).toBe('nothing-due');   // the channel waits its ten minutes after a failed call, as before
+        w.advance(STARTER_RETRY_MS);
+        expect(await w.runner.tick()).toBe('post-failed');
+      });
     });
 
     test('a starter whose send fails is said in one line of the error\'s message: no stack, no request data, no token, no object', async () => {

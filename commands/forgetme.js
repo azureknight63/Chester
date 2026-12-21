@@ -9,6 +9,7 @@
 const { SlashCommandBuilder } = require('discord.js');
 const memoryStore = require('../memoryStore');
 const view = require('../memoryView');
+const { answerPrivately } = require('../commandReply');
 
 const NOT_DONE = 'Sorry, I could not do that just now, so please try again later.';
 
@@ -29,14 +30,9 @@ module.exports = {
 		.setName('forgetme')
 		.setDescription('Delete everything Chester remembers about you, in every server.'),
 	async execute(interaction) {
-		let content;
-		try {
-			content = describe(memoryStore.getMemory().forgetMember(interaction.user.id));
-		} catch (err) {
+		return answerPrivately(interaction, () => describe(memoryStore.getMemory().forgetMember(interaction.user.id)), (err) => {
 			console.error('[Memory] /forgetme failed:', err);
-			content = NOT_DONE;
-		}
-		// Outside the try: a failure to send the reply must not be reported as a failure to delete.
-		return interaction.reply(view.privateReply(content));
+			return NOT_DONE;
+		});
 	},
 };
