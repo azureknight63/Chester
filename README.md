@@ -362,9 +362,10 @@ told all of this when they run `/memory enable`, and `/memory status` repeats it
   new, and sent the notice through the same queue and the same checks as any other, only if they have no
   notice record in that server, are not a bot, and joined at most 3 days ago (`RECENT_JOIN_DAYS` in
   `memoryNotice.js`: a newcomer is assumed to accept the rules within a few days, and the window is also how
-  far back a mistake can reach). A member whose join time Discord did not give is not told. Discord reports every role and nickname change of every member the same way, so the same test
-  decides those: a long-standing member who is given a role is never told, nothing is logged for them, and
-  nobody is told twice (the record, or failing that what this process has tried, stops it). What remains:
+  far back a mistake can reach). A member whose join time Discord did not give is not told. Discord reports
+  every role and nickname change of every member the same way, so the same test decides those: a
+  long-standing member who is given a role is never told, nothing is logged for them, and nobody is told
+  twice (the record, or failing that what this process has tried, stops it). What remains:
   someone held back for more than 3 days is not told when they pass it after a restart; someone who passed
   it, or joined, while he was offline is told only if Discord later reports a change to a member that
   discord.js had not loaded when it started (for the others it cannot see that they passed it); and a member
