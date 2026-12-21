@@ -236,12 +236,13 @@ discordClient.on(Events.InteractionCreate, async interaction => {
 	// A command run in a DM has no named channel, and a channel the bot has not cached has none either.
 	const unnamed = interaction.inGuild?.() ? 'an uncached channel' : 'a direct message';
 	const where = interaction.channel?.name ? `#${interaction.channel.name}` : unnamed;
-	const who = interaction.isChatInputCommand?.() && commandsThatDoNotNameThePerson.has(interaction.commandName)
-		? 'Someone' : interaction.user.tag;
-	console.log(`${who} in ${where} triggered an interaction.`);
 	// A button or menu on one of Chester's own replies. Its custom id starts with the command's name and a version
 	// ("library:v1:..."), and the command that made it handles it; the handler checks who may use it.
 	const owner = interaction.isMessageComponent?.() ? componentOwner(interaction) : null;
+	// A press of a control of /quiet or /mymemory is about the person's own data just as the command is.
+	const commandName = interaction.isChatInputCommand?.() ? interaction.commandName : owner?.name;
+	const who = commandsThatDoNotNameThePerson.has(commandName) ? 'Someone' : interaction.user.tag;
+	console.log(`${who} in ${where} triggered an interaction.`);
 	if (owner) {
 		try {
 			await owner.command.handleComponent(interaction);

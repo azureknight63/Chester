@@ -151,6 +151,21 @@ function createStore({ file = defaultFile(), log = console, retryMs } = {}) {
       });
     },
 
+    /**
+     * Sets a member's opt-out to `optedOut`, whatever it was: unlike toggleOptOut, a second press of the
+     * same button cannot turn it back. @returns {boolean} true if they are now opted out.
+     */
+    setOptOut(userId, optedOut) {
+      const id = assertSnowflake(userId, 'user');
+      if (typeof optedOut !== 'boolean') throw inputError(TypeError, 'An opt-out must be set on or off (true or false).');
+      return commit((working) => {
+        const i = working.optOut.indexOf(id);
+        if (optedOut && i === -1) working.optOut.push(id);
+        if (!optedOut && i !== -1) working.optOut.splice(i, 1);
+        return optedOut;
+      });
+    },
+
     /** How many members have opted out (0 while the settings cannot be read: check health() first). */
     optOutCount: () => load().optOut.length,
 

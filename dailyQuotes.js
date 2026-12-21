@@ -29,6 +29,7 @@ const fs = require('node:fs');
 const engagement = require('./engagement');
 const { firstLine } = require('./engagementLog');
 const { splitMessageBySentence } = require('./utils');
+const { MAX_SUGGESTIONS, allZones, canonicalZone, suggestZones } = require('./timeZones');
 
 const LIST_FILE = 'daily_list.json';
 const QUOTES_FILE = 'quote_library.json';
@@ -39,42 +40,9 @@ const WINDOW_MS = 60 * 60_000;           // how long after 06:00 a quotation may
 const RUN_EVERY_MINUTES = 15;            // every offset in use is a multiple of 15 minutes
 const STEP_MS = RUN_EVERY_MINUTES * 60_000;
 const MAX_SEARCH_MS = 49 * 60 * 60_000;  // how far ahead to look for the next delivery
-const MAX_SUGGESTIONS = 25;              // Discord's limit for autocomplete
 const SNOWFLAKE_KEY = /^\d{5,25}$/;
 
-// Names people use that Intl accepts but does not list among its own (it lists the older spelling).
-const EXTRA_ZONES = ['UTC', 'Asia/Kolkata', 'Europe/Kyiv', 'America/Nuuk', 'Asia/Yangon', 'Asia/Ho_Chi_Minh', 'Pacific/Kanton'];
-// What is offered before anything is typed: the default first, then zones on several continents.
-const COMMON_ZONES = [
-  DEFAULT_TIME_ZONE, 'America/Chicago', 'America/Denver', 'America/Los_Angeles', 'America/Sao_Paulo', 'UTC',
-  'Europe/London', 'Europe/Paris', 'Europe/Berlin', 'Africa/Lagos', 'Asia/Kolkata', 'Asia/Singapore', 'Asia/Tokyo',
-  'Australia/Sydney', 'Pacific/Auckland',
-];
-
-let zoneNames = null;
-/** Every zone name offered: Intl's own list and the usual modern spellings, each one Intl accepts. */
-function allZones() {
-  if (!zoneNames) {
-    const listed = typeof Intl.supportedValuesOf === 'function' ? Intl.supportedValuesOf('timeZone') : [];
-    zoneNames = [...new Set([...listed, ...EXTRA_ZONES])].filter((z) => engagement.isValidTimeZone(z)).sort();
-  }
-  return zoneNames;
-}
-
-/** A zone as it should be stored: the spelling in the list when it is there (any case), else Intl's own. Null if unknown. */
-function canonicalZone(input) {
-  const typed = String(input ?? '').trim();
-  if (!engagement.isValidTimeZone(typed)) return null;
-  const listed = allZones().find((z) => z.toLowerCase() === typed.toLowerCase());
-  return listed ?? new Intl.DateTimeFormat('en-GB', { timeZone: typed }).resolvedOptions().timeZone;
-}
-
-/** Zone names for the autocomplete: the common ones before anything is typed, else those containing what was typed. */
-function suggestZones(typed) {
-  const q = String(typed ?? '').trim().toLowerCase().replace(/\s+/g, '_');
-  if (!q) return COMMON_ZONES.filter((z) => engagement.isValidTimeZone(z)).slice(0, MAX_SUGGESTIONS);
-  return allZones().filter((z) => z.toLowerCase().includes(q)).slice(0, MAX_SUGGESTIONS);
-}
+// Which zone names are offered, and how a typed one is spelt when stored, is timeZones.js's (shared with /engage).
 
 const formatters = new Map();
 /** The local date ("2026-12-20") and minutes since local midnight, at `t`, in `timeZone`. */
@@ -287,7 +255,7 @@ module.exports = {
   SEND_AT_MINUTES,
   WINDOW_MS,
   RUN_EVERY_MINUTES,
-  MAX_SUGGESTIONS,
+  MAX_SUGGESTIONS,   // these four from timeZones.js
   CRON_SCHEDULE: `*/${RUN_EVERY_MINUTES} * * * *`,
   allZones,
   canonicalZone,

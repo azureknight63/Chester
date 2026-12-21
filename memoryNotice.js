@@ -64,7 +64,7 @@ const UNKNOWN_MEMBER = 10007;            // Discord: "Unknown Member" (they have
  * cannot drift apart.
  */
 const ADMIN_NOTE = `Every member who joins from now on is sent a private message (a direct message) that explains this and offers \`/mymemory\`, \`/forgetme\` and \`/quiet\`, and again every ${REMIND_DAYS} days unless they press its "${STOP_LABEL}" button. `
-  + 'People whose messages are closed to bots do not get it, and nor do the people who are already in the server, so tell them yourself. '
+  + `People whose messages are closed to bots do not get it, and nor do the people already in the server (except someone who joined in the last ${RECENT_JOIN_DAYS} days and is first seen after a restart without having had it), so tell them yourself. `
   + 'Members can opt out at any time: `/quiet` (he remembers nothing about them, and never reacts to, replies to or welcomes them on his own), `/forgetme` (deletes everything he holds from them) and `/mymemory` (to see what he holds and delete it piece by piece).';
 const ADMIN_STATUS_NOTE = `New members are sent a private message about this, and a reminder every ${REMIND_DAYS} days.`;
 

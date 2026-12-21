@@ -12,7 +12,8 @@ const {
 } = require('discord.js');
 const engagement = require('../engagement');
 const policy = require('../engagementPolicy');
-const { replyPrivately, answerPrivately, dispatch } = require('../commandReply');
+const { zoneChoices } = require('../timeZones');
+const { replyPrivately, answerPrivately, dispatch, offerChoices } = require('../commandReply');
 
 const TEXT_CHANNELS = [ChannelType.GuildText, ChannelType.GuildAnnouncement];
 const MAX_TIMEZONE_LENGTH = 64;   // the longest IANA names are about 30 characters
@@ -68,8 +69,9 @@ const data = new SlashCommandBuilder()
 		.setDescription('Set the quiet hours, when he stays silent. With no options, shows them.')
 		.addStringOption((o) => o
 			.setName('timezone')
-			.setDescription('For example Europe/London or America/New_York')
-			.setMaxLength(MAX_TIMEZONE_LENGTH))
+			.setDescription('For example Europe/London or America/New_York (suggested as you type)')
+			.setMaxLength(MAX_TIMEZONE_LENGTH)
+			.setAutocomplete(true))
 		.addIntegerOption((o) => o.setName('start').setDescription('Hour the quiet period begins (0-23)').setMinValue(0).setMaxValue(23))
 		.addIntegerOption((o) => o.setName('end').setDescription('Hour it ends (0-23). Same as start means no quiet hours').setMinValue(0).setMaxValue(23)))
 	.addSubcommand((s) => s
@@ -293,5 +295,14 @@ module.exports = {
 			if (err?.code !== engagement.ERROR_CODES.INPUT) console.error('[Engagement] /engage failed:', err);   // a bug, or the disk
 			return failureText(err);
 		});
+	},
+
+	/**
+	 * Time zone names as `hours`'s timezone is typed. They are the names every zone has (nothing of this
+	 * server's is shown), so nobody's permission needs checking; what is typed is still checked when it is saved.
+	 */
+	async autocomplete(interaction) {
+		const focused = interaction.options.getFocused(true);
+		return offerChoices(interaction, focused?.name === 'timezone' ? zoneChoices(focused.value) : []);
 	},
 };

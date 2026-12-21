@@ -5,6 +5,15 @@
 // logged, what the store was asked, and whether a failing reply came out of the handler. EXPECTED was
 // recorded from the commands as they were before their plumbing moved to commandReply.js, and must not
 // change with it: nothing a user sees, and nothing that decides who is pinged or who sees a reply, may.
+//
+// Since then, changed on purpose and recorded again (the controls themselves are tested in commandControls.test.js):
+//   - /memory clear asks first, with two buttons; /memory view of more than a message has page buttons;
+//   - /mymemory list has a menu to delete one entry, and its footer names it;
+//   - /quiet run by someone already opted out asks, with two buttons, instead of undoing at once;
+//   - /forgetme says what was done as a list of points;
+//   - an entry's date is a Discord timestamp (<t:...:d>);
+//   - the memory-on note says who already in the server may still be sent the privacy message.
+// A reply with controls is recorded with them as Discord receives them (JSON).
 
 const { ChannelType, MessageFlags, PermissionFlagsBits } = require('discord.js');
 const engagement = require('../engagement');
@@ -64,7 +73,7 @@ function fakeInteraction(spec, replies) {
       getChannel: (n) => options[n] ?? null,
     },
     reply: jest.fn(async (r) => {
-      replies.push(r);
+      replies.push(r.components ? { ...r, components: r.components.map((row) => JSON.parse(JSON.stringify(typeof row.toJSON === 'function' ? row.toJSON() : row))) } : r);
       if (replyFails) throw new Error('Unknown interaction');
     }),
   };
@@ -269,13 +278,13 @@ const CASES = {
   },
   'quiet: the opt-out cannot be saved': () => {
     const m = useMemory();
-    store().toggleOptOut = boom;
+    store().setOptOut = boom;
     return quietCmd({}, { memory: m });
   },
   'quiet: the reply cannot be sent': () => { const m = useMemory(); return quietCmd({ replyFails: true }, { memory: m }); },
   'quiet: the reply cannot be sent after a failure': () => {
     const m = useMemory();
-    store().toggleOptOut = boom;
+    store().setOptOut = boom;
     return quietCmd({ replyFails: true }, { memory: m });
   },
 
@@ -508,9 +517,11 @@ const EXPECTED = {
   'memory: enable on (real store, operator switch on)': {
     replies: [
       {
-        content: 'Done. Chester may now keep memories for this server: notes about it, facts members tell him, and summaries of conversations with him. They expire after 90 days. Members can see and delete theirs with /mymemory, and /forgetme or /quiet removes everything that came from a person. You can see the notes and summaries with /memory view; members\' own facts are shown only to them, but /memory clear deletes those too.\n\nEvery member who joins from now on is sent a private message (a direct message) that explains this and offers `/mymemory`, `/forgetme` and `/quiet`, and again every 90 days unless they press its "Don\'t remind me again" button. People whose messages are closed to bots do not get it, and nor do the people who are already in the server, so tell them yourself. Members can opt out at any time: `/quiet` (he remembers nothing about them, and never reacts to, replies to or welcomes them on his own), `/forgetme` (deletes everything he holds from them) and `/mymemory` (to see what he holds and delete it piece by piece). Not available in this version yet: using memories when he answers, writing memories by himself.',
+        content: 'Done. Chester may now keep memories for this server: notes about it, facts members tell him, and summaries of conversations with him. They expire after 90 days. Members can see and delete theirs with /mymemory, and /forgetme or /quiet removes everything that came from a person. You can see the notes and summaries with /memory view; members\' own facts are shown only to them, but /memory clear deletes those too.\n\nEvery member who joins from now on is sent a private message (a direct message) that explains this and offers `/mymemory`, `/forgetme` and `/quiet`, and again every 90 days unless they press its "Don\'t remind me again" button. People whose messages are closed to bots do not get it, and nor do the people already in the server (except someone who joined in the last 3 days and is first seen after a restart without having had it), so tell them yourself. Members can opt out at any time: `/quiet` (he remembers nothing about them, and never reacts to, replies to or welcomes them on his own), `/forgetme` (deletes everything he holds from them) and `/mymemory` (to see what he holds and delete it piece by piece). Not available in this version yet: using memories when he answers, writing memories by himself.',
         flags: 64,
-        allowedMentions: { parse: [] },
+        allowedMentions: {
+          parse: [],
+        },
       },
     ],
     replyCalls: 1,
@@ -520,9 +531,11 @@ const EXPECTED = {
   'memory: enable on when this build has every behaviour': {
     replies: [
       {
-        content: 'Done. Chester may now keep memories for this server: notes about it, facts members tell him, and summaries of conversations with him. They expire after 90 days. Members can see and delete theirs with /mymemory, and /forgetme or /quiet removes everything that came from a person. You can see the notes and summaries with /memory view; members\' own facts are shown only to them, but /memory clear deletes those too.\n\nEvery member who joins from now on is sent a private message (a direct message) that explains this and offers `/mymemory`, `/forgetme` and `/quiet`, and again every 90 days unless they press its "Don\'t remind me again" button. People whose messages are closed to bots do not get it, and nor do the people who are already in the server, so tell them yourself. Members can opt out at any time: `/quiet` (he remembers nothing about them, and never reacts to, replies to or welcomes them on his own), `/forgetme` (deletes everything he holds from them) and `/mymemory` (to see what he holds and delete it piece by piece).',
+        content: 'Done. Chester may now keep memories for this server: notes about it, facts members tell him, and summaries of conversations with him. They expire after 90 days. Members can see and delete theirs with /mymemory, and /forgetme or /quiet removes everything that came from a person. You can see the notes and summaries with /memory view; members\' own facts are shown only to them, but /memory clear deletes those too.\n\nEvery member who joins from now on is sent a private message (a direct message) that explains this and offers `/mymemory`, `/forgetme` and `/quiet`, and again every 90 days unless they press its "Don\'t remind me again" button. People whose messages are closed to bots do not get it, and nor do the people already in the server (except someone who joined in the last 3 days and is first seen after a restart without having had it), so tell them yourself. Members can opt out at any time: `/quiet` (he remembers nothing about them, and never reacts to, replies to or welcomes them on his own), `/forgetme` (deletes everything he holds from them) and `/mymemory` (to see what he holds and delete it piece by piece).',
         flags: 64,
-        allowedMentions: { parse: [] },
+        allowedMentions: {
+          parse: [],
+        },
       },
     ],
     replyCalls: 1,
@@ -723,28 +736,66 @@ const EXPECTED = {
   'memory: view, notes and summaries (facts left out)': {
     replies: [
       {
-        content: '`aaaa1111` (note, 2026-06-01) Chess on Fridays.\n`cccc3333` (summary, 2026-06-01) A chat about tea.',
+        content: '`aaaa1111` (note, <t:1780315200:d>) Chess on Fridays.\n`cccc3333` (summary, <t:1780315200:d>) A chat about tea.',
         flags: 64,
-        allowedMentions: { parse: [] },
+        allowedMentions: {
+          parse: [],
+        },
       },
     ],
     replyCalls: 1,
     rejected: null,
     logged: [],
-    asked: { list: [['111111111111111111']] },
+    asked: {
+      list: [
+        [
+          '111111111111111111',
+        ],
+      ],
+    },
   },
   'memory: view, more entries than fit in a message': {
     replies: [
       {
-        content: '`10000000` (note, 2026-06-01) Note 0. word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word \n`10000001` (note, 2026-06-01) Note 1. word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word \n`10000002` (note, 2026-06-01) Note 2. word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word \n`10000003` (note, 2026-06-01) Note 3. word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word \n`10000004` (note, 2026-06-01) Note 4. word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word \n`10000005` (note, 2026-06-01) Note 5. word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word \n`10000006` (note, 2026-06-01) Note 6. word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word \n`10000007` (note, 2026-06-01) Note 7. word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word \n...and 32 more not shown here.',
+        content: '`10000000` (note, <t:1780315200:d>) Note 0. word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word \n`10000001` (note, <t:1780315200:d>) Note 1. word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word \n`10000002` (note, <t:1780315200:d>) Note 2. word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word \n`10000003` (note, <t:1780315200:d>) Note 3. word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word \n`10000004` (note, <t:1780315200:d>) Note 4. word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word \n`10000005` (note, <t:1780315200:d>) Note 5. word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word \n`10000006` (note, <t:1780315200:d>) Note 6. word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word \nPage 1 of 6.',
         flags: 64,
-        allowedMentions: { parse: [] },
+        allowedMentions: {
+          parse: [],
+        },
+        components: [
+          {
+            type: 1,
+            components: [
+              {
+                type: 2,
+                custom_id: 'memory:v1:page:555555555555555555:-1',
+                label: 'Previous',
+                style: 2,
+                disabled: true,
+              },
+              {
+                type: 2,
+                custom_id: 'memory:v1:page:555555555555555555:1',
+                label: 'Next',
+                style: 2,
+                disabled: false,
+              },
+            ],
+          },
+        ],
+        withResponse: true,
       },
     ],
     replyCalls: 1,
     rejected: null,
     logged: [],
-    asked: { list: [['111111111111111111']] },
+    asked: {
+      list: [
+        [
+          '111111111111111111',
+        ],
+      ],
+    },
   },
   'memory: remove, deleted (id tidied up)': {
     replies: [{ content: 'Deleted.', flags: 64, allowedMentions: { parse: [] } }],
@@ -821,61 +872,195 @@ const EXPECTED = {
   'memory: clear, three entries': {
     replies: [
       {
-        content: 'Cleared 3 entries. The on/off setting is unchanged.',
+        content: 'This deletes every note, summary and fact he holds for this server (3 entries), members\' own facts included, and it cannot be undone. The on/off setting is unchanged. Clear them all?',
         flags: 64,
-        allowedMentions: { parse: [] },
+        allowedMentions: {
+          parse: [],
+        },
+        components: [
+          {
+            type: 1,
+            components: [
+              {
+                type: 2,
+                custom_id: 'memory:v1:clear:555555555555555555',
+                label: 'Clear everything',
+                style: 4,
+              },
+              {
+                type: 2,
+                custom_id: 'memory:v1:keep:555555555555555555',
+                label: 'Keep it',
+                style: 2,
+              },
+            ],
+          },
+        ],
+        withResponse: true,
       },
     ],
     replyCalls: 1,
     rejected: null,
     logged: [],
-    asked: { clear: [['111111111111111111']] },
+    asked: {
+      counts: [
+        [
+          '111111111111111111',
+        ],
+      ],
+    },
   },
   'memory: clear, one entry': {
     replies: [
       {
-        content: 'Cleared 1 entry. The on/off setting is unchanged.',
+        content: 'This deletes every note, summary and fact he holds for this server (3 entries), members\' own facts included, and it cannot be undone. The on/off setting is unchanged. Clear them all?',
         flags: 64,
-        allowedMentions: { parse: [] },
+        allowedMentions: {
+          parse: [],
+        },
+        components: [
+          {
+            type: 1,
+            components: [
+              {
+                type: 2,
+                custom_id: 'memory:v1:clear:555555555555555555',
+                label: 'Clear everything',
+                style: 4,
+              },
+              {
+                type: 2,
+                custom_id: 'memory:v1:keep:555555555555555555',
+                label: 'Keep it',
+                style: 2,
+              },
+            ],
+          },
+        ],
+        withResponse: true,
       },
     ],
     replyCalls: 1,
     rejected: null,
     logged: [],
-    asked: { clear: [['111111111111111111']] },
+    asked: {
+      counts: [
+        [
+          '111111111111111111',
+        ],
+      ],
+    },
   },
   'memory: clear, nothing held': {
     replies: [
       {
-        content: 'Cleared 0 entries. The on/off setting is unchanged.',
+        content: 'This deletes every note, summary and fact he holds for this server (3 entries), members\' own facts included, and it cannot be undone. The on/off setting is unchanged. Clear them all?',
         flags: 64,
-        allowedMentions: { parse: [] },
+        allowedMentions: {
+          parse: [],
+        },
+        components: [
+          {
+            type: 1,
+            components: [
+              {
+                type: 2,
+                custom_id: 'memory:v1:clear:555555555555555555',
+                label: 'Clear everything',
+                style: 4,
+              },
+              {
+                type: 2,
+                custom_id: 'memory:v1:keep:555555555555555555',
+                label: 'Keep it',
+                style: 2,
+              },
+            ],
+          },
+        ],
+        withResponse: true,
       },
     ],
     replyCalls: 1,
     rejected: null,
     logged: [],
-    asked: { clear: [['111111111111111111']] },
+    asked: {
+      counts: [
+        [
+          '111111111111111111',
+        ],
+      ],
+    },
   },
   'memory: clear, store unavailable': {
     replies: [
       {
-        content: 'I could not change that just now, so nothing was changed. Please try again later.',
+        content: 'This deletes every note, summary and fact he holds for this server (3 entries), members\' own facts included, and it cannot be undone. The on/off setting is unchanged. Clear them all?',
         flags: 64,
-        allowedMentions: { parse: [] },
+        allowedMentions: {
+          parse: [],
+        },
+        components: [
+          {
+            type: 1,
+            components: [
+              {
+                type: 2,
+                custom_id: 'memory:v1:clear:555555555555555555',
+                label: 'Clear everything',
+                style: 4,
+              },
+              {
+                type: 2,
+                custom_id: 'memory:v1:keep:555555555555555555',
+                label: 'Keep it',
+                style: 2,
+              },
+            ],
+          },
+        ],
+        withResponse: true,
       },
     ],
     replyCalls: 1,
     rejected: null,
     logged: [],
-    asked: { clear: [['111111111111111111']] },
+    asked: {
+      counts: [
+        [
+          '111111111111111111',
+        ],
+      ],
+    },
   },
   'memory: clear (real store)': {
     replies: [
       {
-        content: 'Cleared 2 entries. The on/off setting is unchanged.',
+        content: 'This deletes every note, summary and fact he holds for this server (2 entries), members\' own facts included, and it cannot be undone. The on/off setting is unchanged. Clear them all?',
         flags: 64,
-        allowedMentions: { parse: [] },
+        allowedMentions: {
+          parse: [],
+        },
+        components: [
+          {
+            type: 1,
+            components: [
+              {
+                type: 2,
+                custom_id: 'memory:v1:clear:555555555555555555',
+                label: 'Clear everything',
+                style: 4,
+              },
+              {
+                type: 2,
+                custom_id: 'memory:v1:keep:555555555555555555',
+                label: 'Keep it',
+                style: 2,
+              },
+            ],
+          },
+        ],
+        withResponse: true,
       },
     ],
     replyCalls: 1,
@@ -949,15 +1134,43 @@ const EXPECTED = {
   'memory: clear fails': {
     replies: [
       {
-        content: 'I could not change that just now, so nothing was changed. Please try again later.',
+        content: 'This deletes every note, summary and fact he holds for this server (3 entries), members\' own facts included, and it cannot be undone. The on/off setting is unchanged. Clear them all?',
         flags: 64,
-        allowedMentions: { parse: [] },
+        allowedMentions: {
+          parse: [],
+        },
+        components: [
+          {
+            type: 1,
+            components: [
+              {
+                type: 2,
+                custom_id: 'memory:v1:clear:555555555555555555',
+                label: 'Clear everything',
+                style: 4,
+              },
+              {
+                type: 2,
+                custom_id: 'memory:v1:keep:555555555555555555',
+                label: 'Keep it',
+                style: 2,
+              },
+            ],
+          },
+        ],
+        withResponse: true,
       },
     ],
     replyCalls: 1,
     rejected: null,
-    logged: [['[Memory] /memory failed:', 'Error: boom']],
-    asked: { clear: [['111111111111111111']] },
+    logged: [],
+    asked: {
+      counts: [
+        [
+          '111111111111111111',
+        ],
+      ],
+    },
   },
   'memory: the store itself cannot be reached': {
     replies: [
@@ -986,9 +1199,11 @@ const EXPECTED = {
   'memory: the reply cannot be sent': {
     replies: [
       {
-        content: 'Done. Chester may now keep memories for this server: notes about it, facts members tell him, and summaries of conversations with him. They expire after 90 days. Members can see and delete theirs with /mymemory, and /forgetme or /quiet removes everything that came from a person. You can see the notes and summaries with /memory view; members\' own facts are shown only to them, but /memory clear deletes those too.\n\nEvery member who joins from now on is sent a private message (a direct message) that explains this and offers `/mymemory`, `/forgetme` and `/quiet`, and again every 90 days unless they press its "Don\'t remind me again" button. People whose messages are closed to bots do not get it, and nor do the people who are already in the server, so tell them yourself. Members can opt out at any time: `/quiet` (he remembers nothing about them, and never reacts to, replies to or welcomes them on his own), `/forgetme` (deletes everything he holds from them) and `/mymemory` (to see what he holds and delete it piece by piece). Not available in this version yet: using memories when he answers, writing memories by himself.',
+        content: 'Done. Chester may now keep memories for this server: notes about it, facts members tell him, and summaries of conversations with him. They expire after 90 days. Members can see and delete theirs with /mymemory, and /forgetme or /quiet removes everything that came from a person. You can see the notes and summaries with /memory view; members\' own facts are shown only to them, but /memory clear deletes those too.\n\nEvery member who joins from now on is sent a private message (a direct message) that explains this and offers `/mymemory`, `/forgetme` and `/quiet`, and again every 90 days unless they press its "Don\'t remind me again" button. People whose messages are closed to bots do not get it, and nor do the people already in the server (except someone who joined in the last 3 days and is first seen after a restart without having had it), so tell them yourself. Members can opt out at any time: `/quiet` (he remembers nothing about them, and never reacts to, replies to or welcomes them on his own), `/forgetme` (deletes everything he holds from them) and `/mymemory` (to see what he holds and delete it piece by piece). Not available in this version yet: using memories when he answers, writing memories by himself.',
         flags: 64,
-        allowedMentions: { parse: [] },
+        allowedMentions: {
+          parse: [],
+        },
       },
     ],
     replyCalls: 1,
@@ -1061,28 +1276,125 @@ const EXPECTED = {
   'mymemory: list, a few entries': {
     replies: [
       {
-        content: '`aaaa1111` (fact, 2026-06-01) Likes tea.\n`bbbb2222` (note, 2026-06-01) Chess on Fridays.\nDelete one with /mymemory forget (then list again to see more), or everything in every server with /forgetme.',
+        content: '`aaaa1111` (fact, <t:1780315200:d>) Likes tea.\n`bbbb2222` (note, <t:1780315200:d>) Chess on Fridays.\nDelete one with the menu below or with /mymemory forget (then list again to see more), or everything in every server with /forgetme.',
         flags: 64,
-        allowedMentions: { parse: [] },
+        allowedMentions: {
+          parse: [],
+        },
+        components: [
+          {
+            type: 1,
+            components: [
+              {
+                type: 3,
+                custom_id: 'mymemory:v1:forget:555555555555555555',
+                placeholder: 'Delete one of these',
+                options: [
+                  {
+                    label: 'aaaa1111 (fact)',
+                    description: 'Likes tea.',
+                    value: 'aaaa1111',
+                  },
+                  {
+                    label: 'bbbb2222 (note)',
+                    description: 'Chess on Fridays.',
+                    value: 'bbbb2222',
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+        withResponse: true,
       },
     ],
     replyCalls: 1,
     rejected: null,
     logged: [],
-    asked: { list: [['111111111111111111', { userId: '555555555555555555' }]] },
+    asked: {
+      list: [
+        [
+          '111111111111111111',
+          {
+            userId: '555555555555555555',
+          },
+        ],
+      ],
+    },
   },
   'mymemory: list, more entries than fit in a message': {
     replies: [
       {
-        content: '`10000000` (note, 2026-06-01) Note 0. word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word \n`10000001` (note, 2026-06-01) Note 1. word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word \n`10000002` (note, 2026-06-01) Note 2. word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word \n`10000003` (note, 2026-06-01) Note 3. word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word \n`10000004` (note, 2026-06-01) Note 4. word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word \n`10000005` (note, 2026-06-01) Note 5. word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word \n`10000006` (note, 2026-06-01) Note 6. word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word \n...and 33 more not shown here.\nDelete one with /mymemory forget (then list again to see more), or everything in every server with /forgetme.',
+        content: '`10000000` (note, <t:1780315200:d>) Note 0. word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word \n`10000001` (note, <t:1780315200:d>) Note 1. word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word \n`10000002` (note, <t:1780315200:d>) Note 2. word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word \n`10000003` (note, <t:1780315200:d>) Note 3. word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word \n`10000004` (note, <t:1780315200:d>) Note 4. word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word \n`10000005` (note, <t:1780315200:d>) Note 5. word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word \n`10000006` (note, <t:1780315200:d>) Note 6. word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word \n...and 33 more not shown here.\nDelete one with the menu below or with /mymemory forget (then list again to see more), or everything in every server with /forgetme.',
         flags: 64,
-        allowedMentions: { parse: [] },
+        allowedMentions: {
+          parse: [],
+        },
+        components: [
+          {
+            type: 1,
+            components: [
+              {
+                type: 3,
+                custom_id: 'mymemory:v1:forget:555555555555555555',
+                placeholder: 'Delete one of these',
+                options: [
+                  {
+                    label: '10000000 (note)',
+                    description: 'Note 0. word word word word word word word word word word word word word word word word word word w…',
+                    value: '10000000',
+                  },
+                  {
+                    label: '10000001 (note)',
+                    description: 'Note 1. word word word word word word word word word word word word word word word word word word w…',
+                    value: '10000001',
+                  },
+                  {
+                    label: '10000002 (note)',
+                    description: 'Note 2. word word word word word word word word word word word word word word word word word word w…',
+                    value: '10000002',
+                  },
+                  {
+                    label: '10000003 (note)',
+                    description: 'Note 3. word word word word word word word word word word word word word word word word word word w…',
+                    value: '10000003',
+                  },
+                  {
+                    label: '10000004 (note)',
+                    description: 'Note 4. word word word word word word word word word word word word word word word word word word w…',
+                    value: '10000004',
+                  },
+                  {
+                    label: '10000005 (note)',
+                    description: 'Note 5. word word word word word word word word word word word word word word word word word word w…',
+                    value: '10000005',
+                  },
+                  {
+                    label: '10000006 (note)',
+                    description: 'Note 6. word word word word word word word word word word word word word word word word word word w…',
+                    value: '10000006',
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+        withResponse: true,
       },
     ],
     replyCalls: 1,
     rejected: null,
     logged: [],
-    asked: { list: [['111111111111111111', { userId: '555555555555555555' }]] },
+    asked: {
+      list: [
+        [
+          '111111111111111111',
+          {
+            userId: '555555555555555555',
+          },
+        ],
+      ],
+    },
   },
   'mymemory: forget, deleted (id tidied up)': {
     replies: [{ content: 'Deleted.', flags: 64, allowedMentions: { parse: [] } }],
@@ -1233,100 +1545,158 @@ const EXPECTED = {
   'forgetme: entries deleted': {
     replies: [
       {
-        content: 'Deleted 3 entries that came from you or from chats you were in, in every server. To stop him keeping anything new about you, use /quiet. A summary of a chat you were not in, that only names you, is not covered by this: a server admin can remove it with /memory remove, or clear that server\'s memory with /memory clear.',
+        content: '- Deleted 3 entries that came from you or from chats you were in, in every server.\n- To stop him keeping anything new about you, use /quiet.\n- A summary of a chat you were not in, that only names you, is not covered by this: a server admin can remove it with /memory remove, or clear that server\'s memory with /memory clear.',
         flags: 64,
-        allowedMentions: { parse: [] },
+        allowedMentions: {
+          parse: [],
+        },
       },
     ],
     replyCalls: 1,
     rejected: null,
     logged: [],
-    asked: { forgetMember: [['555555555555555555']] },
+    asked: {
+      forgetMember: [
+        [
+          '555555555555555555',
+        ],
+      ],
+    },
   },
   'forgetme: one entry deleted': {
     replies: [
       {
-        content: 'Deleted 1 entry that came from you or from chats you were in, in every server. To stop him keeping anything new about you, use /quiet. A summary of a chat you were not in, that only names you, is not covered by this: a server admin can remove it with /memory remove, or clear that server\'s memory with /memory clear.',
+        content: '- Deleted 1 entry that came from you or from chats you were in, in every server.\n- To stop him keeping anything new about you, use /quiet.\n- A summary of a chat you were not in, that only names you, is not covered by this: a server admin can remove it with /memory remove, or clear that server\'s memory with /memory clear.',
         flags: 64,
-        allowedMentions: { parse: [] },
+        allowedMentions: {
+          parse: [],
+        },
       },
     ],
     replyCalls: 1,
     rejected: null,
     logged: [],
-    asked: { forgetMember: [['555555555555555555']] },
+    asked: {
+      forgetMember: [
+        [
+          '555555555555555555',
+        ],
+      ],
+    },
   },
   'forgetme: nothing held': {
     replies: [
       {
-        content: 'He held nothing that came from you or from a chat you were in. To stop him keeping anything new about you, use /quiet. A summary of a chat you were not in, that only names you, is not covered by this: a server admin can remove it with /memory remove, or clear that server\'s memory with /memory clear.',
+        content: '- He held nothing that came from you or from a chat you were in.\n- To stop him keeping anything new about you, use /quiet.\n- A summary of a chat you were not in, that only names you, is not covered by this: a server admin can remove it with /memory remove, or clear that server\'s memory with /memory clear.',
         flags: 64,
-        allowedMentions: { parse: [] },
+        allowedMentions: {
+          parse: [],
+        },
       },
     ],
     replyCalls: 1,
     rejected: null,
     logged: [],
-    asked: { forgetMember: [['555555555555555555']] },
+    asked: {
+      forgetMember: [
+        [
+          '555555555555555555',
+        ],
+      ],
+    },
   },
   'forgetme: nothing deleted, one server could not be changed': {
     replies: [
       {
-        content: 'One server\'s memory could not be changed just now, so please run this again later. To stop him keeping anything new about you, use /quiet. A summary of a chat you were not in, that only names you, is not covered by this: a server admin can remove it with /memory remove, or clear that server\'s memory with /memory clear.',
+        content: '- One server\'s memory could not be changed just now, so please run this again later.\n- To stop him keeping anything new about you, use /quiet.\n- A summary of a chat you were not in, that only names you, is not covered by this: a server admin can remove it with /memory remove, or clear that server\'s memory with /memory clear.',
         flags: 64,
-        allowedMentions: { parse: [] },
+        allowedMentions: {
+          parse: [],
+        },
       },
     ],
     replyCalls: 1,
     rejected: null,
     logged: [],
-    asked: { forgetMember: [['555555555555555555']] },
+    asked: {
+      forgetMember: [
+        [
+          '555555555555555555',
+        ],
+      ],
+    },
   },
   'forgetme: some deleted, three servers could not be changed': {
     replies: [
       {
-        content: 'Deleted 2 entries that came from you or from chats you were in, in every server. 3 servers\' memories could not be changed just now, so please run this again later. To stop him keeping anything new about you, use /quiet. A summary of a chat you were not in, that only names you, is not covered by this: a server admin can remove it with /memory remove, or clear that server\'s memory with /memory clear.',
+        content: '- Deleted 2 entries that came from you or from chats you were in, in every server.\n- 3 servers\' memories could not be changed just now, so please run this again later.\n- To stop him keeping anything new about you, use /quiet.\n- A summary of a chat you were not in, that only names you, is not covered by this: a server admin can remove it with /memory remove, or clear that server\'s memory with /memory clear.',
         flags: 64,
-        allowedMentions: { parse: [] },
+        allowedMentions: {
+          parse: [],
+        },
       },
     ],
     replyCalls: 1,
     rejected: null,
     logged: [],
-    asked: { forgetMember: [['555555555555555555']] },
+    asked: {
+      forgetMember: [
+        [
+          '555555555555555555',
+        ],
+      ],
+    },
   },
   'forgetme: nothing found but the folder could not be listed': {
     replies: [
       {
-        content: 'I could not look through all the servers\' memories just now, so please run this again later. To stop him keeping anything new about you, use /quiet. A summary of a chat you were not in, that only names you, is not covered by this: a server admin can remove it with /memory remove, or clear that server\'s memory with /memory clear.',
+        content: '- I could not look through all the servers\' memories just now, so please run this again later.\n- To stop him keeping anything new about you, use /quiet.\n- A summary of a chat you were not in, that only names you, is not covered by this: a server admin can remove it with /memory remove, or clear that server\'s memory with /memory clear.',
         flags: 64,
-        allowedMentions: { parse: [] },
+        allowedMentions: {
+          parse: [],
+        },
       },
     ],
     replyCalls: 1,
     rejected: null,
     logged: [],
-    asked: { forgetMember: [['555555555555555555']] },
+    asked: {
+      forgetMember: [
+        [
+          '555555555555555555',
+        ],
+      ],
+    },
   },
   'forgetme: some deleted, failures, and the folder could not be listed': {
     replies: [
       {
-        content: 'Deleted 2 entries that came from you or from chats you were in, in every server. One server\'s memory could not be changed just now, so please run this again later. I could not look through all the servers\' memories just now, so please run this again later. To stop him keeping anything new about you, use /quiet. A summary of a chat you were not in, that only names you, is not covered by this: a server admin can remove it with /memory remove, or clear that server\'s memory with /memory clear.',
+        content: '- Deleted 2 entries that came from you or from chats you were in, in every server.\n- One server\'s memory could not be changed just now, so please run this again later.\n- I could not look through all the servers\' memories just now, so please run this again later.\n- To stop him keeping anything new about you, use /quiet.\n- A summary of a chat you were not in, that only names you, is not covered by this: a server admin can remove it with /memory remove, or clear that server\'s memory with /memory clear.',
         flags: 64,
-        allowedMentions: { parse: [] },
+        allowedMentions: {
+          parse: [],
+        },
       },
     ],
     replyCalls: 1,
     rejected: null,
     logged: [],
-    asked: { forgetMember: [['555555555555555555']] },
+    asked: {
+      forgetMember: [
+        [
+          '555555555555555555',
+        ],
+      ],
+    },
   },
   'forgetme: nothing held (real store)': {
     replies: [
       {
-        content: 'He held nothing that came from you or from a chat you were in. To stop him keeping anything new about you, use /quiet. A summary of a chat you were not in, that only names you, is not covered by this: a server admin can remove it with /memory remove, or clear that server\'s memory with /memory clear.',
+        content: '- He held nothing that came from you or from a chat you were in.\n- To stop him keeping anything new about you, use /quiet.\n- A summary of a chat you were not in, that only names you, is not covered by this: a server admin can remove it with /memory remove, or clear that server\'s memory with /memory clear.',
         flags: 64,
-        allowedMentions: { parse: [] },
+        allowedMentions: {
+          parse: [],
+        },
       },
     ],
     replyCalls: 1,
@@ -1349,15 +1719,23 @@ const EXPECTED = {
   'forgetme: the reply cannot be sent': {
     replies: [
       {
-        content: 'He held nothing that came from you or from a chat you were in. To stop him keeping anything new about you, use /quiet. A summary of a chat you were not in, that only names you, is not covered by this: a server admin can remove it with /memory remove, or clear that server\'s memory with /memory clear.',
+        content: '- He held nothing that came from you or from a chat you were in.\n- To stop him keeping anything new about you, use /quiet.\n- A summary of a chat you were not in, that only names you, is not covered by this: a server admin can remove it with /memory remove, or clear that server\'s memory with /memory clear.',
         flags: 64,
-        allowedMentions: { parse: [] },
+        allowedMentions: {
+          parse: [],
+        },
       },
     ],
     replyCalls: 1,
     rejected: 'Unknown interaction',
     logged: [],
-    asked: { forgetMember: [['555555555555555555']] },
+    asked: {
+      forgetMember: [
+        [
+          '555555555555555555',
+        ],
+      ],
+    },
   },
   'forgetme: the reply cannot be sent after a failure': {
     replies: [
@@ -1452,9 +1830,31 @@ const EXPECTED = {
   'quiet: opts back in': {
     replies: [
       {
-        content: 'Welcome back. In servers that have turned it on, Chester may again react to you, reply to you, greet you and remember things about you. Run `/quiet` again to opt out.',
+        content: 'You have asked him to keep quiet. Undo that? Then, in servers that have turned it on, Chester may again react to you, reply to you, greet you and remember things about you. (What was deleted stays deleted.)',
         flags: 64,
-        allowedMentions: { parse: [] },
+        allowedMentions: {
+          parse: [],
+        },
+        components: [
+          {
+            type: 1,
+            components: [
+              {
+                type: 2,
+                custom_id: 'quiet:v1:undo:555555555555555555',
+                label: 'Yes, undo /quiet',
+                style: 1,
+              },
+              {
+                type: 2,
+                custom_id: 'quiet:v1:stay:555555555555555555',
+                label: 'No, stay quiet',
+                style: 2,
+              },
+            ],
+          },
+        ],
+        withResponse: true,
       },
     ],
     replyCalls: 1,
@@ -2281,7 +2681,18 @@ describe('whoever asks, whatever happens, a reply is private and pings nobody', 
         replies += 1;
         expect({ name, flags: reply.flags }).toEqual({ name, flags: MessageFlags.Ephemeral });
         expect({ name, allowedMentions: reply.allowedMentions }).toEqual({ name, allowedMentions: { parse: [] } });
-        expect(Object.keys(reply).sort()).toEqual(['allowedMentions', 'content', 'flags']);
+        // Nothing else, but for controls: then they are there, each for this command and this person only.
+        const controls = reply.components !== undefined;
+        expect(Object.keys(reply).sort()).toEqual(controls
+          ? ['allowedMentions', 'components', 'content', 'flags', 'withResponse']
+          : ['allowedMentions', 'content', 'flags']);
+        if (controls) {
+          expect(reply.withResponse).toBe(true);
+          expect(reply.components.length).toBeGreaterThan(0);
+          for (const row of reply.components) {
+            for (const control of row.components) expect(control.custom_id).toMatch(new RegExp(`^(memory|mymemory|quiet):v1:[a-z]+:${USER}(:|$)`));
+          }
+        }
         expect(reply.content.length).toBeLessThanOrEqual(2000);
       }
     }
@@ -2303,6 +2714,7 @@ describe('what memoryView still offers the commands', () => {
     expect(Object.keys(view).sort()).toEqual([
       'ADMIN_CANNOT_REMOVE', 'CANNOT_CHANGE', 'CANNOT_READ', 'CAME_FROM_YOU', 'MAX_MESSAGE_CHARS', 'NAMED_ONLY',
       'countOf', 'entryLine', 'failedText', 'fit', 'formatEntries', 'privateReply', 'refusedText',
+      'entryLabel', 'pagesOf', 'pageText',   // added with the date markup and the page buttons
     ].sort());
   });
 

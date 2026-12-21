@@ -34,7 +34,7 @@ const EXPORTS = {
 
 const STORE_METHODS = [
   'getGuild', 'setLevel', 'addChannel', 'removeChannel', 'setGreet', 'setHours',
-  'isOptedOut', 'toggleOptOut', 'optOutCount', 'health',
+  'isOptedOut', 'toggleOptOut', 'setOptOut', 'optOutCount', 'health',
 ];
 
 const G1 = '111111111111111111';

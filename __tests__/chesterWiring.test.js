@@ -307,6 +307,27 @@ describe('chester.js: buttons and menus on Chester\'s own replies', () => {
     expect(handleComponent).toHaveBeenCalledWith(interaction);
   });
 
+  test.each(['quiet', 'mymemory'])('a press of a control of /%s does not name the person in the log, as the command does not', async (name) => {
+    const handleComponent = jest.fn().mockResolvedValue(undefined);
+    const interaction = press(`${name}:v1:undo:1`, handleComponent, { client: { commands: new Map([[name, { execute: jest.fn(), handleComponent }]]) } });
+    await handler(interaction);
+    expect(handleComponent).toHaveBeenCalledWith(interaction);
+    expect(everythingLogged()).toMatch(/Someone in #general triggered an interaction/);
+    expect(everythingLogged()).not.toContain(interaction.user.tag);
+  });
+
+  test('a press of a control of a command about nobody\'s own data names the person, as before', async () => {
+    const interaction = press('library:v1:pick:pdf:1', jest.fn().mockResolvedValue(undefined));
+    await handler(interaction);
+    expect(everythingLogged()).toContain(`${interaction.user.tag} in #general triggered an interaction`);
+  });
+
+  test('the controls of /memory, /mymemory and /quiet are handled by the commands that made them', () => {
+    for (const name of ['memory', 'mymemory', 'quiet']) {
+      expect(typeof require(`../commands/${name}`).handleComponent).toBe('function');
+    }
+  });
+
   test('one without the version, or of a command that has no controls, is not handed to anything', async () => {
     const handleComponent = jest.fn();
     await handler(press('library:pick', handleComponent));

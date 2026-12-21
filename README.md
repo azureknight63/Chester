@@ -155,7 +155,7 @@ Any other option is refused rather than ignored, so a mistyped `--dry-run` canno
 | `/engage level <off\|quiet\|friendly\|lively>` | How much he joins in (below) |
 | `/engage channel add [channel]` / `remove [channel]` | The channels where he may join in. **Nowhere else**, and age-restricted channels never. A thread counts as its channel. Default: the current channel |
 | `/engage greet enabled:<True\|False> [channel]` | Welcome new members (its own switch, independent of the level), in the channel named, else the one chosen before, else the system channel |
-| `/engage hours [timezone] [start] [end]` | Quiet hours in the server's time zone (default 22:00-08:00 UTC). Same start and end means none |
+| `/engage hours [timezone] [start] [end]` | Quiet hours in the server's time zone (default 22:00-08:00 UTC; zone names are suggested as you type). Same start and end means none |
 | `/engage status` | Current settings and what he has done in the last 24 hours |
 
 | Level | What he does |
@@ -277,7 +277,7 @@ still happen.
 
 **Members can opt out.** Anyone can run `/quiet`: from then on, in every server, Chester will not react
 to, reply to or greet them on his own, and their messages are dropped before anything is sent to an AI
-model for that purpose. Running it again undoes it. It does not change what happens when someone
+model for that purpose. Running it again offers to undo it, with a button only they can press (for a minute). It does not change what happens when someone
 mentions him: to answer, he reads the recent messages in that channel, as he always has, and `/quiet`
 says so. It also means "remember nothing about me": see [Memory](#memory) below.
 
@@ -344,18 +344,18 @@ Discord refuses the login and the bot stays down (the log says why). `npm run ch
 | --- | --- |
 | `/memory enable enabled:<True\|False>` | Let him keep memories for this server, or stop him (what he holds stays until it expires or is cleared). |
 | `/memory status` | Whether memory is on here, how many notes, facts and summaries he holds, and whether the files are healthy. |
-| `/memory view` | The server notes and summaries he holds, with an id for each. Members' own facts are shown only to them (but `/memory clear` deletes those too). |
-| `/memory remove id:<id>` | Delete one server note or summary by its id. A member's own fact is not picked out this way: it goes with `/memory clear`, or the member deletes it (the memory store itself refuses it, so no command can get around that). |
-| `/memory clear` | Delete everything he holds for this server (the on/off setting is kept). |
+| `/memory view` | The server notes and summaries he holds, with an id and a date for each, a page at a time (Previous and Next, for ten minutes, for the admin who asked). Members' own facts are shown only to them (but `/memory clear` deletes those too). |
+| `/memory remove id:<id>` | Delete one server note or summary by its id (the ids are suggested as you type, to admins only). A member's own fact is not picked out this way: it goes with `/memory clear`, or the member deletes it (the memory store itself refuses it, so no command can get around that). |
+| `/memory clear` | Delete everything he holds for this server (the on/off setting is kept). It asks first: nothing is deleted until the admin who ran it presses "Clear everything" within a minute, and Manage Server is checked again then. |
 
 **Members are in charge of what is about them.** Anyone can use, in any server:
 
 | Command | What it does |
 | --- | --- |
-| `/mymemory list` | Everything he holds in this server that came from you, or from a chat you were in, with an id for each. |
+| `/mymemory list` | Everything he holds in this server that came from you, or from a chat you were in, with an id and a date for each, and a menu to delete one of them (yours only, for ten minutes). |
 | `/mymemory forget id:<id>` | Delete one of them. You cannot delete what is not in your list, and the reply does not say whether it exists. |
 | `/forgetme` | Delete everything he holds that came from you or from chats you were in, **in every server**. |
-| `/quiet` | As before, and now also: he stores nothing new about you, and the same things are deleted, in every server. Running it again turns the opt-out off but does not bring anything back. |
+| `/quiet` | As before, and now also: he stores nothing new about you, and the same things are deleted, in every server. Running it again asks, with a button, whether to turn the opt-out off; that does not bring anything back. |
 
 `/mymemory` and `/forgetme` work even when memory is switched off, so nobody is ever locked out of removing
 their own data. `/forgetme` (not `/mymemory`) has the five-second pause between uses that `/quiet` has,

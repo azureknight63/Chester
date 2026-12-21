@@ -13,7 +13,10 @@ const { answerPrivately } = require('../commandReply');
 
 const NOT_DONE = 'Sorry, I could not do that just now, so please try again later.';
 
-/** What to say, from what was done. It never says "nothing was held" of a server that could not be looked at. */
+/**
+ * What to say, from what was done, one point to a line ("- "): what was deleted, what could not be, and what
+ * this does not cover. It never says "nothing was held" of a server that could not be looked at.
+ */
 function describe({ removed, failed, listFailed }) {
 	const parts = [];
 	const complete = failed === 0 && !listFailed;
@@ -22,7 +25,7 @@ function describe({ removed, failed, listFailed }) {
 	if (failed > 0) parts.push(`${failed === 1 ? 'One server\'s memory' : `${failed} servers' memories`} could not be changed just now, so please run this again later.`);
 	if (listFailed) parts.push('I could not look through all the servers\' memories just now, so please run this again later.');
 	parts.push('To stop him keeping anything new about you, use /quiet.', view.NAMED_ONLY);
-	return parts.join(' ');
+	return parts.map((part) => `- ${part}`).join('\n');
 }
 
 module.exports = {

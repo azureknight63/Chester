@@ -255,10 +255,12 @@ describe('the commands leave the replying to commandReply.js', () => {
   const COMMANDS = ['engage', 'quiet', 'memory', 'mymemory', 'forgetme'];
   const source = (name) => fs.readFileSync(path.join(__dirname, '..', 'commands', `${name}.js`), 'utf8');
   // Anything that builds a reply, or sends one, by hand is a reply that need not be private or free of pings.
-  const BY_HAND = /\.reply\(|\.followUp\(|\.editReply\(|MessageFlags|Ephemeral|allowedMentions/;
+  // Changing the message a control is on (update), and answering a suggestion (respond), go through commandReply too.
+  const BY_HAND = /\.reply\(|\.followUp\(|\.editReply\(|\.update\(|\.respond\(|\.deferUpdate\(|\.deferReply\(|MessageFlags|Ephemeral|allowedMentions|withResponse/;
 
   test('the scan finds what it is meant to find', () => {
-    for (const hand of ['interaction.reply({', 'x.followUp(', 'i.editReply(', 'MessageFlags.Ephemeral', 'flags: 64, allowedMentions: {}']) {
+    for (const hand of ['interaction.reply({', 'x.followUp(', 'i.editReply(', 'MessageFlags.Ephemeral', 'flags: 64, allowedMentions: {}',
+      'interaction.update({', 'interaction.respond([])', 'i.deferUpdate()', 'withResponse: true']) {
       expect(BY_HAND.test(hand)).toBe(true);
     }
     expect(BY_HAND.test('return replyPrivately(interaction, text);')).toBe(false);
