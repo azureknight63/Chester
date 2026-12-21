@@ -213,22 +213,27 @@ function channelVerdict(guild, info) {
 // The Governor: rate caps over rolling windows
 // ---------------------------------------------------------------------------
 
+/**
+ * What he did in one server. `oldest` holds, for each kind, the time of the oldest event of that kind (Infinity
+ * for a kind with none): all that prune() needs to know to tell, without looking at the events, that nothing in
+ * the bucket has expired.
+ *
+ * @typedef {object} Bucket
+ * @property {{ t: number, kind: string, channelId: string }[]} events
+ * @property {Record<string, number>} oldest
+ */
+
+/** An empty bucket. @returns {Bucket} */
+const newBucket = () => ({ events: [], oldest: Object.fromEntries(BEHAVIOURS.map((kind) => [kind, Infinity])) });
+
+/** Adds an event to a bucket and keeps its `oldest` times right. */
+function addEvent(bucket, event) {
+  bucket.events.push(event);
+  bucket.oldest[event.kind] = Math.min(bucket.oldest[event.kind], event.t);
+}
+
 /** Whether something of this kind done at `t` is past what the Governor must remember of it, as of `now`. */
-const isForgotten = (now, t, kind) => !(now - t < retentionMs(kind));
-
-/** The time of the oldest event of each kind, Infinity for a kind with none: all that prune() needs to know to tell that nothing has expired. */
-function oldestByKind(events) {
-  const oldest = Object.fromEntries(BEHAVIOURS.map((kind) => [kind, Infinity]));
-  for (const e of events) oldest[e.kind] = Math.min(oldest[e.kind], e.t);
-  return oldest;
-}
-
-/** The events in one server's bucket (none for a server he has no events for), or in every bucket when no server is named. */
-function* eventsIn(buckets, guildId) {
-  for (const bucket of guildId === undefined ? buckets.values() : [buckets.get(guildId)]) {
-    if (bucket) yield* bucket.events;
-  }
-}
+const isForgotten = (now, t, kind) => !(now - t < retentionMs(kind));   // !(a < b), not (a >= b): keeps prune(NaN) forgetting every event, as it always has
 
 /**
  * Remembers what he did and when, and says whether doing more would break a cap.
@@ -242,13 +247,17 @@ function* eventsIn(buckets, guildId) {
  * throws).
  *
  * What he did is kept per server, in a bucket of its own, and every cap is about one server (a
- * channel belongs to one), so a question or a write only ever reads the events of the server it is
- * about (and prune() only looks into a bucket in which something has expired): a busy server does
- * not slow the others down. footprint() shows how much is held.
+ * channel belongs to one). A question (allow, usage, count with a server named) reads only the events of
+ * the server it is about, so a busy server does not slow the others' questions down. A write (record,
+ * markEvaluated) also runs prune(), which drops what has expired in any server's bucket: see there for
+ * what that costs. footprint() shows how much is held.
+ *
+ * A per-channel cap counts by server AND channel, so the guildId given with a channel must always be that
+ * channel's own server: given another, the channel would be counted against that server's events instead.
  */
 class Governor {
   constructor() {
-    // guildId -> { events: [{ t, kind, channelId }], oldest: { [kind]: the time of its oldest event } }
+    // guildId -> Bucket
     this.buckets = new Map();
     // channelId -> time of its last evaluation, the longest ago first (markEvaluated moves a channel to the end)
     this.evaluated = new Map();
@@ -256,34 +265,57 @@ class Governor {
 
   /**
    * Forgets what is older than the longest window that looks at it, so memory stays bounded. Runs on
-   * every write. A server whose events have all gone loses its bucket, so servers he has left do not
-   * pile up. The work does not grow with the number of events he holds: a bucket is only looked into
-   * when its oldest event of some kind has expired (it remembers those times), and the schedule is
-   * read from its oldest end only, up to the first channel that was evaluated recently enough.
+   * every write, and a write drops what has expired in any server's bucket, after one cheap look at each
+   * bucket's oldest times: the cost is O(servers) when nothing has expired, and otherwise also the events
+   * of each bucket in which something has expired (each such bucket is walked once, to keep what is
+   * still remembered and work out its new oldest times; one in which nothing has expired is not looked
+   * into). A server whose events have all gone loses its bucket, so servers he has left do not pile up.
+   *
+   * The schedule is read from its oldest end only, up to the first channel that was evaluated recently
+   * enough. That assumes marks do not go back in time: after a clock step backwards an out-of-order
+   * entry may be kept a little longer than a day, which does no harm, as evaluationDue never reads
+   * how old an entry is.
    */
   prune(now) {
     for (const [guildId, bucket] of this.buckets) {
       if (!BEHAVIOURS.some((kind) => isForgotten(now, bucket.oldest[kind], kind))) continue;
-      bucket.events = bucket.events.filter((e) => !isForgotten(now, e.t, e.kind));
-      if (bucket.events.length === 0) this.buckets.delete(guildId);
-      else bucket.oldest = oldestByKind(bucket.events);
+      const kept = newBucket();
+      for (const e of bucket.events) {
+        if (!isForgotten(now, e.t, e.kind)) addEvent(kept, e);
+      }
+      if (kept.events.length === 0) {
+        this.buckets.delete(guildId);
+      } else {
+        bucket.events = kept.events;
+        bucket.oldest = kept.oldest;
+      }
     }
     for (const [channelId, t] of this.evaluated) {
-      if (!(now - t >= DAY)) break;
+      if (!(now - t >= DAY)) break;   // !(a >= b), not (a < b): keeps prune(NaN) leaving the schedule alone, as it always has
       this.evaluated.delete(channelId);
     }
   }
 
   /**
-   * How many `kind` events in the last `windowMs`, optionally for one channel and/or one server.
-   * Naming the server is what keeps this to that server's bucket; without it every bucket is read
-   * (nothing in the bot asks that way).
+   * How many `kind` events in the last `windowMs`, optionally for one channel and/or one server. Naming
+   * the server (scope.guildId) is what keeps this to that server's bucket; with no server named it counts
+   * across every server, on purpose (the tests use it to see what is held; nothing in the bot asks that way).
    */
   count(kind, now, windowMs, scope) {
-    let n = 0;
-    for (const e of eventsIn(this.buckets, scope.guildId)) {
-      if (e.kind === kind && now - e.t < windowMs && (scope.channelId === undefined || e.channelId === scope.channelId)) n += 1;
+    const { guildId, channelId } = scope;
+    const countIn = (bucket) => {
+      let n = 0;
+      for (const e of bucket.events) {
+        if (e.kind === kind && now - e.t < windowMs && (channelId === undefined || e.channelId === channelId)) n += 1;
+      }
+      return n;
+    };
+    if (guildId !== undefined) {
+      const bucket = this.buckets.get(guildId);
+      return bucket === undefined ? 0 : countIn(bucket);
     }
+    let n = 0;
+    for (const bucket of this.buckets.values()) n += countIn(bucket);
     return n;
   }
 
@@ -309,7 +341,7 @@ class Governor {
    * Would doing `behaviour` stay within this level's caps? Does not record anything.
    * @param {string} behaviour  'react' | 'chime' | 'start'
    * @param {{ guildId: string|number, channelId: string|number, level: string }} scope
-   *        channelId is the governed channel (see governedChannelId)
+   *        channelId is the governed channel (see governedChannelId), and guildId is that channel's own server
    * @returns {{ ok: true } | { ok: false, why: string }}
    */
   allow(behaviour, { guildId, channelId, level }, now = Date.now()) {
@@ -353,7 +385,10 @@ class Governor {
     }
   }
 
-  /** Counts something he did. Call it after acting (and before the next allow()). Throws on anything it cannot count. */
+  /**
+   * Counts something he did. Call it after acting (and before the next allow()). Throws on anything it cannot count.
+   * The guildId is the channel's own server (see the class).
+   */
   record(behaviour, { guildId, channelId }, now = Date.now()) {
     const guild = idOf(guildId);
     const channel = idOf(channelId);
@@ -362,11 +397,10 @@ class Governor {
     }
     let bucket = this.buckets.get(guild);
     if (bucket === undefined) {
-      bucket = { events: [], oldest: oldestByKind([]) };
+      bucket = newBucket();
       this.buckets.set(guild, bucket);
     }
-    bucket.events.push({ t: now, kind: behaviour, channelId: channel });
-    bucket.oldest[behaviour] = Math.min(bucket.oldest[behaviour], now);
+    addEvent(bucket, { t: now, kind: behaviour, channelId: channel });
     this.prune(now);
   }
 

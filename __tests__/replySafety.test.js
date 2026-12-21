@@ -47,6 +47,13 @@ describe('the module', () => {
     expect(MAX_WELCOME_CHARS).toBeLessThan(MAX_REPLY_CHARS);
   });
 
+  test('exports exactly these names: the ones the judge uses, and the ones only the tests use', () => {
+    expect(Object.keys(safety).sort()).toEqual([
+      'HIDING_CHARS', 'MAX_QUESTION_CHARS', 'MAX_REPLY_CHARS', 'MAX_WELCOME_CHARS', 'SOMETHING_TO_READ', 'STARTS_WITH_WELCOME',
+      'ZERO_WIDTH_SPACE', 'cleanQuestion', 'cleanReply', 'cleanWelcome', 'looksLikeLink', 'tidy',
+    ]);
+  });
+
   test('exports its rules as functions and its patterns as patterns', () => {
     for (const name of ['tidy', 'looksLikeLink', 'cleanReply', 'cleanQuestion', 'cleanWelcome']) expect(typeof safety[name]).toBe('function');
     for (const pattern of [HIDING_CHARS, SOMETHING_TO_READ, STARTS_WITH_WELCOME]) expect(pattern).toBeInstanceOf(RegExp);
