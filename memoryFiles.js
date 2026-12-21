@@ -5,7 +5,7 @@
  * (`memory/<server id>.json`), read on first use and held in memory after that, changed only through
  * `commit` (which drops what has expired, saves atomically, and undoes the change in memory if it
  * cannot be saved), and a file that cannot be read left exactly as it is. What the entries in a file
- * must look like is memoryRules.js; what is done to them, memoryEntries.js and memoryNotices.js.
+ * must look like is memoryRules.js; what is done to them, memoryEntries.js and memoryNoticeRecords.js.
  *
  * Everything that is held (the servers read so far, the ones in trouble, the ones that need rewriting)
  * belongs to the one `createServerFiles` call that made it, so each memory has its own, and nothing
@@ -37,6 +37,29 @@ function defaultDir(env = process.env, base = __dirname) {
   return path.resolve(base, configured || 'memory');
 }
 
+/**
+ * What is held for one server: the one value `load` hands out, which `commit` changes (and saves).
+ * @typedef {object} ServerData
+ * @property {number} version                                    the file format (STORE_VERSION)
+ * @property {boolean} on                                        whether memory is switched on for the server
+ * @property {import('./memoryRules').MemoryEntry[]} entries
+ * @property {Object<string, {at: number, stop: boolean}>} notices   by user id: when each was last sent the privacy notice, and whether they asked not to be reminded
+ */
+
+/**
+ * What `createServerFiles` returns. Every function takes the server id already as a string (the memory
+ * methods in memoryEntries.js and memoryNoticeRecords.js do `String(guildId)` first). Anything that is not
+ * a server id never becomes a file name: `load` gives null for it (so `commit` says unavailable), and
+ * `drop` touches no file.
+ * @typedef {object} ServerFiles
+ * @property {(guildId: string) => ServerData|null} load   a server's data, read on first use; null while its file cannot be read
+ * @property {(guildId: string, change: (data: ServerData) => *) => ({ok: true, value: *}|{ok: false, reason: 'unavailable'})} commit   applies `change`, drops what has expired, saves if anything changed
+ * @property {() => {ids: Set<string>, listFailed: boolean}} knownServerIds   every server that has memory, loaded or with a file
+ * @property {(guildId: string) => boolean} drop   forgets a server completely; whether its file is gone
+ * @property {() => string[]} unreadable           the servers whose file could not be read when last looked at, and not yet looked at again
+ * @property {boolean} persistent                  whether memory is kept on disk (false: in memory only)
+ */
+
 const emptyServer = () => ({ version: STORE_VERSION, on: false, entries: [], notices: {} });
 
 /** The server a file name stands for, or null if the name is not one of a server's files. */
@@ -54,8 +77,10 @@ const isStrayTemp = (name) => name.endsWith(TEMP_EXT) && serverIdOfFile(name.sli
  * @param {string|null} options.dir   where to keep the files; null keeps them in memory only
  * @param {Function} options.now      () => epoch milliseconds
  * @param {object}   options.log      console-like: warn
+ * @returns {ServerFiles}
  */
 function createServerFiles({ dir, now, log }) {
+  const persistent = dir !== null;   // the one place that says whether there are files at all
   const servers = new Map();      // server id -> its loaded data (only ever a value that was read or made, never a guess)
   const troubled = new Map();     // server id -> when its file may be looked at again, while it cannot be read
   const dirty = new Set();        // servers whose file holds something that was left out of what was loaded, so it is rewritten at the next change
@@ -86,18 +111,16 @@ function createServerFiles({ dir, now, log }) {
     } catch {
       return fileProblem(guildId, 'its file is not valid JSON');
     }
-    if (!parsed || typeof parsed !== 'object' || parsed.version !== STORE_VERSION || typeof parsed.on !== 'boolean' || !Array.isArray(parsed.entries)) {
-      return fileProblem(guildId, 'its file is not in a form this version understands');
-    }
-    if (parsed.notices !== undefined && !isPlainObject(parsed.notices)) {
+    if (!parsed || typeof parsed !== 'object' || parsed.version !== STORE_VERSION || typeof parsed.on !== 'boolean' || !Array.isArray(parsed.entries)
+      || (parsed.notices !== undefined && !isPlainObject(parsed.notices))) {
       return fileProblem(guildId, 'its file is not in a form this version understands');
     }
     const seen = new Set();   // two entries with one id could not be told apart when one is deleted: the first is kept
     const entries = parsed.entries.map((entry) => readEntry(entry, now)).filter((e) => e && !seen.has(e.id) && seen.add(e.id));
     const rawNotices = Object.entries(parsed.notices ?? {});
     const notices = {};
-    for (const [userId, raw] of rawNotices) {
-      const notice = engagement.isSnowflake(userId) ? readNotice(raw, now) : null;
+    for (const [userId, rawNotice] of rawNotices) {
+      const notice = engagement.isSnowflake(userId) ? readNotice(rawNotice, now) : null;
       if (notice) notices[userId] = notice;
     }
     const left = parsed.entries.length - entries.length + rawNotices.length - Object.keys(notices).length;
@@ -115,7 +138,7 @@ function createServerFiles({ dir, now, log }) {
   function load(guildId) {
     if (!engagement.isSnowflake(guildId)) return null;
     if (servers.has(guildId)) return servers.get(guildId);
-    if (dir === null) return keep(guildId, emptyServer());
+    if (!persistent) return keep(guildId, emptyServer());
     if (now() < (troubled.get(guildId) ?? 0)) return null;
     const data = readServerFile(guildId);
     return data ? keep(guildId, data) : null;
@@ -128,7 +151,7 @@ function createServerFiles({ dir, now, log }) {
 
   /** Atomic write: a flushed temporary file, then a rename. Throws if it cannot. */
   function persist(guildId, data) {
-    if (dir === null) return;
+    if (!persistent) return;
     fs.mkdirSync(dir, { recursive: true, mode: PRIVATE_DIR });
     const file = fileOf(guildId);
     const tmp = `${file}${TEMP_EXT}`;
@@ -172,7 +195,7 @@ function createServerFiles({ dir, now, log }) {
    */
   function knownServerIds() {
     const ids = new Set(servers.keys());
-    if (dir === null) return { ids, listFailed: false };
+    if (!persistent) return { ids, listFailed: false };
     let names;
     try {
       names = fs.readdirSync(dir);
@@ -182,8 +205,12 @@ function createServerFiles({ dir, now, log }) {
       return { ids, listFailed: true };
     }
     for (const name of names) {
-      if (isStrayTemp(name)) engagement.removeQuietly(path.join(dir, name));
-      else if (serverIdOfFile(name) !== null) ids.add(serverIdOfFile(name));
+      if (isStrayTemp(name)) {
+        engagement.removeQuietly(path.join(dir, name));
+      } else {
+        const id = serverIdOfFile(name);
+        if (id !== null) ids.add(id);
+      }
     }
     return { ids, listFailed: false };
   }
@@ -193,7 +220,7 @@ function createServerFiles({ dir, now, log }) {
     servers.delete(guildId);
     troubled.delete(guildId);
     dirty.delete(guildId);
-    if (dir === null || !engagement.isSnowflake(guildId)) return true;
+    if (!persistent || !engagement.isSnowflake(guildId)) return true;
     try {
       fs.rmSync(fileOf(guildId), { force: true });
       fs.rmSync(`${fileOf(guildId)}${TEMP_EXT}`, { force: true });
@@ -207,7 +234,7 @@ function createServerFiles({ dir, now, log }) {
   /** The servers whose file could not be read when last looked at, and not yet looked at again. */
   const unreadable = () => [...troubled.keys()].filter((id) => now() < troubled.get(id));
 
-  return { load, commit, knownServerIds, drop, unreadable };
+  return { load, commit, knownServerIds, drop, unreadable, persistent };
 }
 
 module.exports = {

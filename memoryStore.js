@@ -17,9 +17,10 @@
  *     (`/quiet`) is never stored (an entry listing them is refused) and never recalled (checked
  *     again on the way out, and an unreadable opt-out list counts as everybody opted out).
  *     `forgetMember` deletes every entry that lists a person, in every server.
- *   - What an admin may delete one entry at a time is decided here, not by the commands: `remove`
- *     (/memory remove) refuses an entry of any kind but `ADMIN_KINDS`, whoever calls it. A member's own
- *     fact is for that member to delete (`removeOwn`); it also goes with `clear` and `forgetMember`.
+ *   - What an admin may delete one entry at a time is decided by the store, not by the commands (`remove`
+ *     in memoryEntries.js, and `ADMIN_KINDS` in memoryRules.js): `remove` (/memory remove) refuses an entry
+ *     of any kind but `ADMIN_KINDS`, whoever calls it. A member's own fact is for that member to delete
+ *     (`removeOwn`); it also goes with `clear` and `forgetMember`.
  *   - Entries are one plain line each (no link, no ping, no spoiler or code marks), are refused
  *     if longer than a limit that depends on their kind, expire after `TTL_DAYS` days, and are
  *     capped per kind, per member and per server (the oldest go first).
@@ -36,9 +37,11 @@
  *     with the person (`forgetMember`), and is capped per server.
  *
  * Where the code is: this file is the door the rest of the bot uses, `createMemory` which puts a memory
- * together, and the one memory the whole process shares (`getMemory`). The numbers, kinds and what a valid
- * entry is: memoryRules.js. Where the files are and how they are read and saved: memoryFiles.js. The methods
- * that work on entries: memoryEntries.js, and on the privacy-notice records: memoryNotices.js.
+ * together (and adds the methods that look after the files as a whole: `sweep`, `drop`, `counts` and `health`),
+ * `startSweeping` which runs `sweep` on a timer, and the one memory the whole process shares (`getMemory`).
+ * The numbers, kinds and what a valid entry is: memoryRules.js. Where the files are and how they are read and
+ * saved: memoryFiles.js. The methods that work on entries: memoryEntries.js, and on the privacy-notice records:
+ * memoryNoticeRecords.js (not memoryNotice.js, which sends the notice).
  */
 
 'use strict';
@@ -47,13 +50,13 @@ const crypto = require('node:crypto');
 const engagement = require('./engagement');
 const { firstLine } = require('./engagementLog');
 const {
-  KINDS, ADMIN_KINDS, LIMITS, REASONS, BEHAVIOURS,
+  KIND, KINDS, ADMIN_KINDS, LIMITS, REASONS, BEHAVIOURS,
   TTL_DAYS, TTL_MS, REMIND_DAYS, REMIND_MS, MAX_NOTICES, ID_BYTES, ENTRY_ID_LENGTH,
   isReminderDue, isEnabled,
 } = require('./memoryRules');
 const { defaultDir, createServerFiles } = require('./memoryFiles');
 const { createEntries } = require('./memoryEntries');
-const { createNotices } = require('./memoryNotices');
+const { createNoticeRecords, forgetNotice } = require('./memoryNoticeRecords');
 
 const SWEEP_EVERY_MS = 6 * 60 * 60_000;      // how often expired entries are removed from the files of servers nobody writes to
 
@@ -77,11 +80,12 @@ function createMemory({
   maxNotices = MAX_NOTICES,
 } = {}) {
   const files = createServerFiles({ dir, now, log });
-  const { commit, knownServerIds } = files;
+  const { load, commit, knownServerIds } = files;
+  const used = { load, commit, knownServerIds };   // all the two parts below use of the files: they are not handed `drop` or `unreadable`
 
   const api = {
-    ...createEntries({ files, gate, now, isOptedOut, makeId }),
-    ...createNotices({ files, gate, now, maxNotices }),
+    ...createEntries({ files: used, gate, now, isOptedOut, makeId, forgetNotice }),
+    ...createNoticeRecords({ files: used, gate, now, maxNotices }),
 
     /**
      * Removes expired entries from every server's file, including servers nobody has written to
@@ -108,9 +112,9 @@ function createMemory({
       return {
         readable: true,
         on: api.isOn(guildId),
-        notes: entries.filter((e) => e.kind === 'note').length,
-        facts: entries.filter((e) => e.kind === 'fact').length,
-        summaries: entries.filter((e) => e.kind === 'summary').length,
+        notes: entries.filter((e) => e.kind === KIND.NOTE).length,
+        facts: entries.filter((e) => e.kind === KIND.FACT).length,
+        summaries: entries.filter((e) => e.kind === KIND.SUMMARY).length,
         total: entries.length,
       };
     },
@@ -121,7 +125,7 @@ function createMemory({
      */
     health: () => ({
       enabled: Boolean(gate()),
-      persistent: dir !== null,
+      persistent: files.persistent,
       unreadable: files.unreadable(),
     }),
   };

@@ -584,6 +584,26 @@ describe('listing, showing and deleting', () => {
       expect(mem.remove(G2, f.id)).toEqual({ ok: true, removed: false });
       expect(mem.remove(G, f.id)).toEqual({ ok: false, reason: 'not-allowed' });
     });
+
+    test('the id of a member\'s fact that has expired is just "not held": the refusal does not outlive the fact', () => {
+      const mem = on();
+      const { entry } = mem.add(G, fact('Alex old fact.'));
+      clock += TTL_MS + 1;
+      expect(mem.remove(G, entry.id)).toEqual({ ok: true, removed: false });
+    });
+
+    test('only the entry named goes: every other entry is kept as it was, in the order it was stored', () => {
+      const mem = on();
+      const first = mem.add(G, note('First.')).entry;
+      const aFact = mem.add(G, fact('A fact.')).entry;
+      const second = mem.add(G, note('Second.')).entry;
+      const aSummary = mem.add(G, summary('A summary.')).entry;
+      const stored = () => JSON.parse(fs.readFileSync(path.join(dir, `${G}.json`), 'utf8')).entries;
+      expect(mem.remove(G, second.id)).toEqual({ ok: true, removed: true });
+      expect(stored()).toEqual([first, aFact, aSummary]);
+      expect(mem.remove(G, aSummary.id)).toEqual({ ok: true, removed: true });
+      expect(stored()).toEqual([first, aFact]);
+    });
   });
 
   describe('the other ways to delete are not held to ADMIN_KINDS', () => {
