@@ -356,9 +356,20 @@ told all of this when they run `/memory enable`, and `/memory status` repeats it
   tells the admin so, so that they can tell those members themselves.
 - **Who is sent it.** A member who joins (or passes the server's membership screening) while both switches
   are on; not a bot, and not someone who ran `/quiet`. Someone who rejoins within 90 days is not sent it
-  again. Everything is checked again just before it is sent, since it may wait in a queue. Someone who is
-  still going through screening when the bot restarts, and passes it afterwards, is not sent one, since he
-  has not seen them join (the waiting list is not kept across a restart).
+  again. Everything is checked again just before it is sent, since it may wait in a queue.
+  **After a restart.** The waiting list of members still going through screening is not kept, so when one of
+  them passes it, discord.js reports it with nothing known of what came before. Such a member is treated as
+  new, and sent the notice through the same queue and the same checks as any other, only if they have no
+  notice record in that server, are not a bot, and joined at most 3 days ago (`RECENT_JOIN_DAYS` in
+  `memoryNotice.js`: a newcomer is assumed to accept the rules within a few days, and the window is also how
+  far back a mistake can reach). A member whose join time Discord did not give is not told. Discord reports every role and nickname change of every member the same way, so the same test
+  decides those: a long-standing member who is given a role is never told, nothing is logged for them, and
+  nobody is told twice (the record, or failing that what this process has tried, stops it). What remains:
+  someone held back for more than 3 days is not told when they pass it after a restart; someone who passed
+  it, or joined, while he was offline is told only if Discord later reports a change to a member that
+  discord.js had not loaded when it started (for the others it cannot see that they passed it); and a member
+  who joined in the 3 days before an admin switched memory on can be sent the notice too, when such a change
+  is reported, though the people already in the server then are otherwise not (see above).
 - **How fast.** One notice at most every five seconds, in all servers together, from one queue of at most 200
   (more are dropped, and the log says so), because Discord treats a burst of direct messages from a bot as
   spam. Reminders are looked for every half hour, twenty at a time, the longest overdue first.

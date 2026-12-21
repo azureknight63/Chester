@@ -259,6 +259,9 @@ const memoryNotifier = memoryStore.isEnabled() ? memoryNotice.createNotifier({ c
 if (memoryNotifier) {
 	discordClient.on(Events.GuildMemberAdd, (member) => memoryNotifier.onMemberAdd(member));
 	discordClient.on(Events.GuildMemberUpdate, (before, after) => memoryNotifier.onMemberUpdate(before, after));
+	// A member discord.js has not got cached (after a restart, nearly all of them) is not reported by the update event above but as
+	// "available", with nothing known of what came before: that is how someone who passes the screening after a restart is seen.
+	discordClient.on(Events.GuildMemberAvailable, (member) => memoryNotifier.onMemberUpdate(null, member));
 }
 
 discordClient.on('clientReady', () => {
