@@ -483,6 +483,314 @@ describe('who is queued for a notice', () => {
   });
 });
 
+describe('a member seen after a restart, when nothing is known of what came before', () => {
+  // After a restart discord.js has no record of who was held back by the screening, so a member who passes it is reported with no
+  // "before" at all (or a partial one, whose `pending` is null). Such a member is told only if they are new (see RECENT_JOIN_MS).
+  const HOUR = 60 * 60_000;
+  const waiting = (w) => w.notifier.status().waiting;
+  /** Alex, who joined an hour ago unless told otherwise, is reported by Discord as no longer held back, with nothing known before. */
+  const seenLate = (w, over = {}, before = null) => {
+    const member = w.person(ALEX, { joinedTimestamp: clock - HOUR, ...over });
+    w.notifier.onMemberUpdate(before, member);
+    return member;
+  };
+
+  describe('who is told: only a newcomer', () => {
+    test('someone who joined recently and was never told is queued, and sent the first notice, not a reminder', async () => {
+      const w = world();
+      const member = seenLate(w);
+      expect(waiting(w)).toBe(1);
+      expect(await w.notifier.tick()).toBe('sent');
+      expect(member.send).toHaveBeenCalledTimes(1);
+      expect(member.send.mock.calls[0][0].content).toContain('Welcome to `The Mill`');
+      expect(w.memory.noticeFor(GUILD, ALEX).notice).toEqual({ at: clock, stop: false });
+    });
+
+    test.each([
+      ['no earlier member at all (null)', null],
+      ['nothing (undefined)', undefined],
+      ['a partial member, that knows nothing', { pending: null, joinedTimestamp: null, partial: true }],
+      ['a member whose screening status was never set', {}],
+    ])('whatever came before is missing: %s', (_name, before) => {
+      const w = world();
+      seenLate(w, {}, before);
+      expect(waiting(w)).toBe(1);
+    });
+
+    test('the window is the last RECENT_JOIN_DAYS days: the last moment of it counts, a millisecond later does not', () => {
+      const edge = world();
+      seenLate(edge, { joinedTimestamp: clock - notice.RECENT_JOIN_MS });
+      expect(waiting(edge)).toBe(1);
+      const past = world();
+      seenLate(past, { joinedTimestamp: clock - notice.RECENT_JOIN_MS - 1 });
+      expect(waiting(past)).toBe(0);
+    });
+
+    test('the window is "a few days at most": at least a day, at most a week, and counted from its own number of days', () => {
+      expect(Number.isInteger(notice.RECENT_JOIN_DAYS)).toBe(true);
+      expect(notice.RECENT_JOIN_DAYS).toBeGreaterThanOrEqual(1);
+      expect(notice.RECENT_JOIN_DAYS).toBeLessThanOrEqual(7);
+      expect(notice.RECENT_JOIN_MS).toBe(notice.RECENT_JOIN_DAYS * DAY);
+    });
+
+    test.each([
+      ['a month ago', 30 * DAY],
+      ['more than a year ago', 400 * DAY],
+    ])('a long-standing member (joined %s) who is given a role or a nickname is not told', (_name, ago) => {
+      const w = world();
+      seenLate(w, { joinedTimestamp: clock - ago });
+      expect(waiting(w)).toBe(0);
+    });
+
+    test.each([
+      ['null (a partial member has none)', () => null],
+      ['undefined', () => undefined],
+      ['not a number', () => Number.NaN],
+      ['infinite', () => Number.POSITIVE_INFINITY],
+      ['a string that looks like a time (the right time, but as text)', (now) => String(now - HOUR)],
+      ['a date object', (now) => new Date(now - HOUR)],
+    ])('a member whose join time is not known is not told, and nothing is guessed: %s', (_name, joinTime) => {
+      const w = world();
+      seenLate(w, { joinedTimestamp: joinTime(clock) });   // built here, not in the table: the clock is set before each test, not before they are listed
+      expect(waiting(w)).toBe(0);
+      expect(log.error).not.toHaveBeenCalled();
+    });
+
+    test('a join time a little ahead of this machine\'s clock is believed, one far ahead of it is not', () => {
+      const slightly = world();
+      seenLate(slightly, { joinedTimestamp: clock + 60_000 });
+      expect(waiting(slightly)).toBe(1);
+      const far = world();
+      seenLate(far, { joinedTimestamp: clock + DAY });
+      expect(waiting(far)).toBe(0);
+    });
+
+    test('a bot is not told', () => {
+      const w = world();
+      seenLate(w, { user: { bot: true } });
+      expect(waiting(w)).toBe(0);
+    });
+
+    test.each([
+      ['still held back by the screening', { pending: true }],
+      ['held back, with the status not known', { pending: null }],
+      ['no id', { id: undefined }],
+    ])('and nor is someone who is %s', (_name, over) => {
+      const w = world();
+      seenLate(w, over);
+      expect(waiting(w)).toBe(0);
+    });
+
+    test('a missing member does not throw', () => {
+      const w = world();
+      expect(() => { w.notifier.onMemberUpdate(null, null); w.notifier.onMemberUpdate(null, undefined); w.notifier.onMemberUpdate(); }).not.toThrow();
+      expect(waiting(w)).toBe(0);
+    });
+  });
+
+  describe('who is not told: whoever has a record already', () => {
+    test('someone told recently', () => {
+      const w = world();
+      w.memory.noteNotice(GUILD, ALEX);
+      seenLate(w);
+      expect(waiting(w)).toBe(0);
+    });
+
+    test('someone whose reminder is due is not sent it this way (that is for a rejoin, and for the look at due reminders), though a rejoin is', () => {
+      const w = world();
+      w.memory.noteNotice(GUILD, ALEX);
+      clock += REMIND_MS;
+      const member = seenLate(w);
+      expect(waiting(w)).toBe(0);
+      w.notifier.onMemberAdd(member);
+      expect(waiting(w)).toBe(1);
+    });
+
+    test('someone who asked not to be reminded', () => {
+      const w = world();
+      w.memory.noteNotice(GUILD, ALEX);
+      w.memory.stopReminders(ALEX);
+      clock += 5 * REMIND_MS;
+      seenLate(w);
+      expect(waiting(w)).toBe(0);
+    });
+
+    test('a server whose file cannot be read', () => {
+      const w = world();
+      w.memory.noticeFor = () => ({ ok: false, reason: 'unavailable' });
+      seenLate(w);
+      expect(waiting(w)).toBe(0);
+    });
+  });
+
+  describe('the same rules as every other notice (it is the same path)', () => {
+    test.each([
+      ['the operator switch is off', (w) => { gate = false; }],
+      ['memory is off for the server', (w) => { w.memory.setOn(GUILD, false); }],
+      ['they opted out with /quiet', () => { optedOut.add(ALEX); }],
+    ])('nobody is queued when %s', (_name, change) => {
+      const w = world();
+      change(w);
+      seenLate(w);
+      expect(waiting(w)).toBe(0);
+    });
+
+    test.each([
+      ['the operator switch went off', () => { gate = false; }],
+      ['memory was switched off for the server', (w) => { w.memory.setOn(GUILD, false); }],
+      ['they opted out', () => { optedOut.add(ALEX); }],
+      ['they were told in the meantime', (w) => { w.memory.noteNotice(GUILD, ALEX); }],
+    ])('it is checked again when its turn comes: %s', async (_name, change) => {
+      const w = world();
+      const member = seenLate(w);
+      expect(waiting(w)).toBe(1);
+      change(w);
+      expect(await w.notifier.tick()).toBe('not-needed');
+      expect(member.send).not.toHaveBeenCalled();
+    });
+
+    test('someone who opted out while the notice was being sent has no record made of them', async () => {
+      const w = world();
+      seenLate(w, { send: jest.fn(async () => { optedOut.add(ALEX); }) });
+      expect(await w.notifier.tick()).toBe('sent');
+      expect(w.memory.noticeFor(GUILD, ALEX)).toEqual({ ok: true, notice: null });
+    });
+
+    test('someone who asked, in another server, not to be reminded is sent this one without a promise of reminders or a button', async () => {
+      const w = world();
+      w.memory.setOn(OTHER_GUILD, true);
+      w.memory.noteNotice(OTHER_GUILD, ALEX);
+      w.memory.stopReminders(ALEX);
+      const member = seenLate(w);
+      expect(await w.notifier.tick()).toBe('sent');
+      const [payload] = member.send.mock.calls[0];
+      expect(payload.content).toContain('You asked me, in another server, not to remind you');
+      expect(payload.components).toEqual([]);
+    });
+
+    test('someone who has left by the time their turn comes is not sent anything, and nothing is recorded', async () => {
+      const w = world();
+      const member = seenLate(w);
+      w.guild.members.cache.delete(ALEX);
+      expect(await w.notifier.tick()).toBe('gone');
+      expect(member.send).not.toHaveBeenCalled();
+      expect(w.memory.noticeFor(GUILD, ALEX)).toEqual({ ok: true, notice: null });
+    });
+
+    test('the one queue: the same member queued twice, or by a join and by this, waits once', async () => {
+      const w = world();
+      const member = seenLate(w);
+      w.notifier.onMemberUpdate(null, member);
+      w.notifier.onMemberAdd(member);
+      expect(waiting(w)).toBe(1);
+      expect(await w.notifier.tick()).toBe('sent');
+      expect(await w.notifier.tick()).toBeNull();
+      expect(member.send).toHaveBeenCalledTimes(1);
+    });
+
+    test('the queue\'s limit applies to them too', () => {
+      const w = world();
+      for (let i = 0; i < notice.MAX_QUEUE + 5; i++) {
+        const id = `2${String(i).padStart(17, '0')}`;
+        w.notifier.onMemberUpdate(null, w.person(id, { joinedTimestamp: clock - HOUR }));
+      }
+      expect(waiting(w)).toBe(notice.MAX_QUEUE);
+    });
+
+    test('anything that goes wrong is logged without the person, and does not escape', () => {
+      const w = world();
+      w.memory.isOn = () => { throw new Error('store exploded'); };
+      expect(() => seenLate(w)).not.toThrow();
+      expect(log.error).toHaveBeenCalledWith(expect.any(String), 'store exploded');
+      expect(JSON.stringify(log.error.mock.calls)).not.toContain(ALEX);
+    });
+  });
+
+  describe('a member whose earlier state is known is not taken for a newcomer by this', () => {
+    test('held back before, and not now: they have just passed it, however long ago they joined (as before)', () => {
+      const w = world();
+      seenLate(w, { joinedTimestamp: clock - 400 * DAY }, { pending: true });
+      expect(waiting(w)).toBe(1);
+    });
+
+    test('not held back before, and not now: a role or a nickname changed, so nobody is queued, though they are recent and unrecorded', () => {
+      const w = world();
+      seenLate(w, {}, { pending: false });
+      expect(waiting(w)).toBe(0);
+    });
+
+    test.each([
+      ['held back before and still', { pending: true }, { pending: true }],
+      ['not held back before, held back now', { pending: false }, { pending: true }],
+    ])('%s', (_name, before, after) => {
+      const w = world();
+      seenLate(w, after, before);
+      expect(waiting(w)).toBe(0);
+    });
+  });
+
+  describe('Discord reports every role and nickname change of every member: that must stay cheap and quiet, and must never send twice', () => {
+    test('a change that is no pass of the screening reads no store and logs nothing, for a known member and for a long-standing one', () => {
+      const w = world();
+      const noticeFor = jest.spyOn(w.memory, 'noticeFor');
+      const isOn = jest.spyOn(w.memory, 'isOn');
+      const recent = w.person(ALEX, { joinedTimestamp: clock - HOUR });
+      const veteran = w.person(BO, { joinedTimestamp: clock - 400 * DAY });
+      for (let i = 0; i < 100; i++) {
+        w.notifier.onMemberUpdate({ pending: false }, recent);   // a role change of someone the bot has seen
+        w.notifier.onMemberUpdate(null, veteran);                // a role change of someone it has not, who has been here for ever
+        w.notifier.onMemberUpdate({ pending: false }, veteran);
+      }
+      expect(noticeFor).not.toHaveBeenCalled();
+      expect(isOn).not.toHaveBeenCalled();
+      expect([log.log, log.warn, log.error].map((fn) => fn.mock.calls.length)).toEqual([0, 0, 0]);
+      expect(waiting(w)).toBe(0);
+    });
+
+    test('a member who was told is not told again by any number of later changes, seen with nothing known before or with a partial member', async () => {
+      const w = world();
+      const member = seenLate(w);
+      expect(await w.notifier.tick()).toBe('sent');
+      for (let i = 0; i < 20; i++) {
+        clock += 60_000;
+        w.notifier.onMemberUpdate(i % 2 ? null : { pending: null, joinedTimestamp: null }, member);
+      }
+      expect(waiting(w)).toBe(0);
+      expect(await w.notifier.tick()).toBeNull();
+      expect(member.send).toHaveBeenCalledTimes(1);
+    });
+
+    test('nor when the record of it could not be saved: this process remembers that it tried', async () => {
+      const w = world();
+      jest.spyOn(w.memory, 'noteNotice').mockReturnValue({ ok: false, reason: 'unavailable' });
+      const member = seenLate(w);
+      expect(await w.notifier.tick()).toBe('sent');
+      for (let i = 0; i < 5; i++) w.notifier.onMemberUpdate(null, member);
+      expect(waiting(w)).toBe(0);
+      expect(await w.notifier.tick()).toBeNull();
+      expect(member.send).toHaveBeenCalledTimes(1);
+    });
+
+    test('nor when a message that was closed to them counted as told', async () => {
+      const w = world();
+      const member = seenLate(w, { send: jest.fn(async () => { throw apiError(DM_CLOSED); }) });
+      expect(await w.notifier.tick()).toBe('closed');
+      w.notifier.onMemberUpdate(null, member);
+      expect(waiting(w)).toBe(0);
+      expect(member.send).toHaveBeenCalledTimes(1);
+    });
+
+    test('nor when they were sent the notice as they joined, and the bot restarted since', async () => {
+      const w = world();
+      const member = w.person(ALEX, { joinedTimestamp: clock - HOUR });
+      expect(await joined(w, member)).toBe('sent');
+      w.notifier.onMemberUpdate(null, member);
+      expect(waiting(w)).toBe(0);
+      expect(member.send).toHaveBeenCalledTimes(1);
+    });
+  });
+});
+
 describe('sending a notice', () => {
   test('a new member is sent the welcome, with the button, and the time is noted', async () => {
     const w = world();

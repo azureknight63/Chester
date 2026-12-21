@@ -13,6 +13,11 @@
  *     once, and then again every REMIND_DAYS days unless they pressed the button. The time of each is
  *     recorded in the server's memory file (memoryStore.js), which also keeps it private, deletes it
  *     with the person (`/forgetme`, `/quiet`) and with the server.
+ *   - A member who is seen passing the screening without knowing what came before (the bot restarted, so
+ *     discord.js had no record of them being held back) is told only if they have no record yet, are not a
+ *     bot, and joined at most RECENT_JOIN_DAYS days ago: a long-standing member who gets a role or a new
+ *     nickname is never told, and one whose join time is not known is not told either. That goes through
+ *     the same queue and the same checks as every other notice (`queueIfDue`), not a copy of them.
  *   - How fast: one notice every SEND_GAP_MS at most, from one queue, whatever the number of joins:
  *     Discord treats a burst of direct messages from a bot as spam. A queue that is full drops the
  *     newest (and says so in the log); reminders are looked for every REMIND_CHECK_MS, a few at a time.
@@ -46,6 +51,14 @@ const MAX_NAME_CHARS = 50;               // the longest server name shown in a n
 const MAX_MESSAGE_CHARS = 2000;          // Discord's limit for a message
 const MAX_ATTEMPTS_KEPT = 5000;          // how many attempts this process remembers (the oldest are forgotten first)
 const SKIP_MS = 24 * 60 * 60_000;        // how long a reminder that could not be sent is left alone
+// How recently someone must have joined to be told when they are seen without knowing what came before (after a restart, discord.js
+// does not remember who was held back by the screening). Members are held back until they accept the rules, and a newcomer is
+// assumed to do that within a few days: three days covers a weekend away from the server and a restart or two. It is kept short
+// because it is also how far back a member who was already in the server when memory was switched on can be mistaken for a
+// newcomer (see the README): "a few days at most". This is a judgement, not something Discord says.
+const RECENT_JOIN_DAYS = 3;
+const RECENT_JOIN_MS = RECENT_JOIN_DAYS * 24 * 60 * 60_000;
+const CLOCK_SKEW_MS = 5 * 60_000;        // how far ahead of this machine's clock a join time may be, before it is not believed
 const SKIPPED_OUTCOMES = new Set(['no-server', 'not-needed', 'unavailable']);   // what makes a reminder wait: nothing changes by looking again soon
 const DM_CLOSED = 50007;                 // Discord: "Cannot send messages to this user"
 const UNKNOWN_MEMBER = 10007;            // Discord: "Unknown Member" (they have left)
@@ -217,22 +230,57 @@ function createNotifier({
   /** Whether notices are wanted for this member now: both switches are on and they have not opted out. */
   const wanted = (guildId, userId) => enabled() && memory.isOn(guildId) && !isOptedOut(userId);
 
-  /** A member joined, or passed the server's membership screening: queue their notice if one is due. */
-  function onMemberAdd(member) {
+  /**
+   * Whether Discord's time for when they joined says they are new. Nothing else is asked of the clock, so a member whose join
+   * time is not known (a partial member has none) is not new, and nor is one whose time is further ahead than a clock could be out.
+   */
+  function joinedRecently(member) {
+    const joined = member.joinedTimestamp;
+    if (!Number.isFinite(joined)) return false;
+    const age = now() - joined;
+    return age >= -CLOCK_SKEW_MS && age <= RECENT_JOIN_MS;
+  }
+
+  /**
+   * Queues a member's notice if one is due. The one way in for every kind of member (a join, a pass of the screening, a member seen
+   * late), so they are all held to the same rules, here and again in `deliver`.
+   * `seenLate`: they were seen without knowing what came before, so they must also have joined recently and have no record at all
+   * (a reminder is for someone who rejoins, and for `remindDue`, not for whoever Discord reports a change of role for).
+   */
+  function queueIfDue(member, { seenLate = false } = {}) {
     try {
       if (!enabled() || !member?.id || member.user?.bot || member.pending) return;
+      if (seenLate && !joinedRecently(member)) return;
       const guildId = String(member.guild?.id ?? member.guildId ?? '');
       const userId = String(member.id);
-      if (!memory.isOn(guildId) || isOptedOut(userId) || !dueFor(guildId, userId)) return;
+      if (!memory.isOn(guildId) || isOptedOut(userId)) return;
+      const due = dueFor(guildId, userId);
+      if (!due || (seenLate && due.reminder)) return;
       enqueue({ guildId, userId, member });
     } catch (err) {
       log.error('[Memory] Could not take note of a new member:', firstLine(err));
     }
   }
 
-  /** Someone who was held back by membership screening has passed it. */
+  /** A member joined, or passed the server's membership screening: queue their notice if one is due. */
+  function onMemberAdd(member) {
+    queueIfDue(member);
+  }
+
+  /**
+   * A member changed. Discord reports every role and nickname change of every member here, so the test that rules most of them out
+   * comes first and costs a property read, and nothing is logged for the ones that are passed over.
+   *   - Not past the screening now: nothing to do.
+   *   - Held back before: they have just passed it, so they are a newcomer (the normal case).
+   *   - Not held back before: an ordinary change.
+   *   - Not known before (`before` is null, or a partial member whose `pending` is null: after a restart discord.js has no record of
+   *     the member, and chester.js passes null for a member that only just became available): they may have passed the screening
+   *     while the bot was away, or be anyone at all, so only a member who joined recently and has no record is told.
+   */
   function onMemberUpdate(before, after) {
-    if (before?.pending === true && after?.pending === false) onMemberAdd(after);
+    if (after?.pending !== false) return;
+    if (before?.pending === true) onMemberAdd(after);
+    else if (before?.pending !== false) queueIfDue(after, { seenLate: true });
   }
 
   /** Queues the reminders that are due (a few at a time, the longest overdue first). @returns {number} how many were queued */
@@ -355,6 +403,8 @@ function createNotifier({
 module.exports = {
   STOP_ID,
   STOP_LABEL,
+  RECENT_JOIN_DAYS,
+  RECENT_JOIN_MS,
   SEND_GAP_MS,
   REMIND_CHECK_MS,
   REMIND_BATCH,
