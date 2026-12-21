@@ -13,6 +13,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { EventEmitter } = require('events');
+const { MessageFlags } = require('discord.js');
 
 const TOKEN = 'SECRET-INTERACTION-TOKEN';
 const STOP_ID = 'memory-notice:stop';
@@ -52,6 +53,11 @@ function load() {
   jest.doMock('../analytics', () => new Proxy({}, { get: () => () => Promise.resolve() }));
   // loading /quote starts a web scrape: that command is replaced by one that does nothing
   jest.doMock('../commands/quote', () => ({ data: { name: 'quote' }, execute: jest.fn() }));
+  // a mention is answered from the recent messages in the channel: that reading is chatContext's business, not tested here
+  jest.doMock('../chatContext', () => ({
+    ...jest.requireActual('../chatContext'),
+    buildChatPrompt: jest.fn(async () => ({ promptLines: ['Alex: hello'], callerName: 'Alex', names: {} })),
+  }));
   require('../chester');
   handler = client.listeners('interactionCreate')[0];
 }
@@ -102,6 +108,7 @@ afterEach(async () => {
   jest.dontMock('../llm');
   jest.dontMock('../commands/quote');
   jest.dontMock('../analytics');
+  jest.dontMock('../chatContext');
   await new Promise((resolve) => setTimeout(resolve, 20));   // let the start-up file check finish before its folder goes
   process.chdir(originalCwd);
   fs.rmSync(scratch, { recursive: true, force: true });
@@ -148,11 +155,30 @@ describe('chester.js: a refusal from Discord does not end the process', () => {
     expect(execute).toHaveBeenCalledTimes(1);
   });
 
-  test('a person whose command fails is told so, once, as before', async () => {
+  test('the person told to wait is told so privately, with the moment they may try again as a Discord timestamp', async () => {
+    const execute = jest.fn().mockResolvedValue(undefined);
+    const first = commandInteraction('library', execute);
+    const before = Math.floor(Date.now() / 1000);
+    await handler(first);
+    const second = commandInteraction('library', execute, { user: first.user });
+    await handler(second);
+    const said = second.reply.mock.calls[0][0];
+    expect(said.flags & MessageFlags.Ephemeral).toBe(MessageFlags.Ephemeral);
+    expect(said.ephemeral).toBeUndefined();   // the deprecated option is not used
+    const at = Number(/<t:(\d+):R>/.exec(said.content)?.[1]);
+    // updateTimers lets a person go once more than 5 seconds have passed
+    expect(at).toBeGreaterThanOrEqual(before + 6);
+    expect(at).toBeLessThanOrEqual(Math.floor(Date.now() / 1000) + 6);
+  });
+
+  test('a person whose command fails is told so, once, privately', async () => {
     const interaction = commandInteraction('ping', async () => { throw new Error('the command broke'); });
     await handler(interaction);
     expect(interaction.reply).toHaveBeenCalledTimes(1);
-    expect(interaction.reply).toHaveBeenCalledWith(expect.objectContaining({ ephemeral: true, content: expect.stringMatching(/error while executing/) }));
+    const said = interaction.reply.mock.calls[0][0];
+    expect(said.content).toMatch(/went amiss/);
+    expect(said.flags & MessageFlags.Ephemeral).toBe(MessageFlags.Ephemeral);
+    expect(said.ephemeral).toBeUndefined();
   });
 });
 
@@ -198,6 +224,157 @@ describe('chester.js: what is logged', () => {
     const interaction = commandInteraction('ping', async () => {});
     await handler(interaction);
     expect(everythingLogged()).toContain(`${interaction.user.tag} in #general triggered an interaction`);
+  });
+});
+
+describe('chester.js: suggestions as an option is typed (autocomplete)', () => {
+  /** The interaction Discord sends for each keystroke in an option that offers suggestions. */
+  function typing(name, command, extra = {}) {
+    counter += 1;
+    return {
+      user: { tag: `typist${counter}#0001`, id: `8000000000000000${counter}` },
+      channel: { name: 'general' },
+      isChatInputCommand: () => false,
+      isAutocomplete: () => true,
+      isButton: () => false,
+      commandName: name,
+      client: { commands: new Map([[name, command]]) },
+      responded: false,
+      respond: jest.fn().mockResolvedValue(undefined),
+      ...extra,
+    };
+  }
+
+  test('it goes to the command\'s own autocomplete, and is not logged with the person\'s name', async () => {
+    const autocomplete = jest.fn().mockResolvedValue(undefined);
+    const execute = jest.fn();
+    const interaction = typing('library', { execute, autocomplete });
+    await handler(interaction);
+    expect(autocomplete).toHaveBeenCalledWith(interaction);
+    expect(execute).not.toHaveBeenCalled();
+    expect(everythingLogged()).not.toContain(interaction.user.tag);
+  });
+
+  test('a command with no suggestions, or whose suggestions fail, answers with none rather than leaving Discord waiting', async () => {
+    const none = typing('ping', { execute: jest.fn() });
+    await handler(none);
+    expect(none.respond).toHaveBeenCalledWith([]);
+    const broken = typing('library', { execute: jest.fn(), autocomplete: async () => { throw refused(); } });
+    await expect(handler(broken)).resolves.toBeUndefined();
+    expect(broken.respond).toHaveBeenCalledWith([]);
+    expect(everythingLogged()).not.toContain(TOKEN);
+  });
+
+  test('it does not answer twice, and a refused answer ends quietly', async () => {
+    const answered = typing('library', { execute: jest.fn(), autocomplete: async () => { throw new Error('late'); } }, { responded: true });
+    await handler(answered);
+    expect(answered.respond).not.toHaveBeenCalled();
+    const refusedToo = typing('library', { execute: jest.fn(), autocomplete: async () => { throw refused(); } }, {
+      respond: jest.fn().mockRejectedValue(refused()),
+    });
+    await expect(handler(refusedToo)).resolves.toBeUndefined();
+    expect(everythingLogged()).not.toContain(TOKEN);
+  });
+});
+
+describe('chester.js: buttons and menus on Chester\'s own replies', () => {
+  /** A press of a control whose custom id is `customId`, on a reply of /library (which handles it with `handleComponent`). */
+  function press(customId, handleComponent, extra = {}) {
+    counter += 1;
+    return {
+      user: { tag: `presser${counter}#0001`, id: `7000000000000000${counter}` },
+      channel: { name: 'general' },
+      customId,
+      isChatInputCommand: () => false,
+      isAutocomplete: () => false,
+      isMessageComponent: () => true,
+      isButton: () => false,
+      client: { commands: new Map([['library', { execute: jest.fn(), handleComponent }]]) },
+      replied: false,
+      deferred: false,
+      reply: jest.fn().mockResolvedValue(undefined),
+      followUp: jest.fn().mockResolvedValue(undefined),
+      ...extra,
+    };
+  }
+
+  test('a control whose id starts with a command\'s name and a version goes to that command', async () => {
+    const handleComponent = jest.fn().mockResolvedValue(undefined);
+    const interaction = press('library:v1:pick:pdf:1', handleComponent);
+    await handler(interaction);
+    expect(handleComponent).toHaveBeenCalledWith(interaction);
+  });
+
+  test('one without the version, or of a command that has no controls, is not handed to anything', async () => {
+    const handleComponent = jest.fn();
+    await handler(press('library:pick', handleComponent));
+    await handler(press('ping:v1:anything', handleComponent, { client: { commands: new Map([['ping', { execute: jest.fn() }]]) } }));
+    expect(handleComponent).not.toHaveBeenCalled();
+    expect(everythingLogged()).toMatch(/was ignored/);
+  });
+
+  test('a handler that fails: the person is told privately, nothing is thrown, and the log has no token nor the rest of the id', async () => {
+    const interaction = press('library:v1:pick:pdf:1234567890123456789', async () => { throw refused(); });
+    await expect(handler(interaction)).resolves.toBeUndefined();
+    const said = interaction.reply.mock.calls[0][0];
+    expect(said.flags & MessageFlags.Ephemeral).toBe(MessageFlags.Ephemeral);
+    expect(everythingLogged()).toMatch(/A control of \/library failed/);
+    expect(everythingLogged()).not.toContain(TOKEN);
+    expect(everythingLogged()).not.toContain('1234567890123456789');
+  });
+
+  test('after the handler had acknowledged it, the failure is told in a follow-up, and a refused one ends quietly', async () => {
+    const interaction = press('library:v1:pick:pdf:1', async () => { throw new Error('upload broke'); }, {
+      deferred: true, followUp: jest.fn().mockRejectedValue(refused()),
+    });
+    await expect(handler(interaction)).resolves.toBeUndefined();
+    expect(interaction.followUp).toHaveBeenCalledTimes(1);
+    expect(interaction.reply).not.toHaveBeenCalled();
+    expect(everythingLogged()).not.toContain(TOKEN);
+  });
+
+  test('the privacy notice\'s button is still handled by its own handler first', async () => {
+    const handleComponent = jest.fn();
+    await handler(press(STOP_ID, handleComponent, { isButton: () => true, update: jest.fn().mockResolvedValue(), message: { content: 'notice' } }));
+    expect(handleComponent).not.toHaveBeenCalled();
+  });
+});
+
+describe('chester.js: answering a mention pings nobody but the person answered', () => {
+  const { Collection } = jest.requireActual('discord.js');
+
+  function mention(text) {
+    const placeholder = { edit: jest.fn().mockResolvedValue({}) };
+    const message = {
+      author: { bot: false },
+      content: text,
+      guildId: '300000000000000009',
+      mentions: { everyone: false, roles: new Collection(), has: () => true },
+      channel: { messages: { fetch: jest.fn(async () => new Collection()) } },
+      reply: jest.fn(async () => placeholder),
+    };
+    return { message, placeholder };
+  }
+
+  const answerOf = (fn) => fn.mock.calls.map((c) => c[0]);
+
+  test('whatever the model writes (@everyone, @here), the reply and its edit allow no mentions but the replied-to person', async () => {
+    client.user = { ...client.user, id: '100000000000000099' };
+    require('../llm').chat.mockResolvedValue({ text: '@everyone and @here, listen to this.', model: 'm' });
+    const { message, placeholder } = mention('Chester, say something');
+    await client.listeners('messageCreate')[0](message);
+    const sent = [...answerOf(message.reply), ...answerOf(placeholder.edit)];
+    expect(placeholder.edit).toHaveBeenCalledWith(expect.objectContaining({ content: expect.stringContaining('@everyone') }));
+    for (const payload of sent) {
+      expect(payload.allowedMentions).toEqual({ parse: [], repliedUser: true });
+    }
+  });
+
+  test('an empty mention is answered the same way', async () => {
+    client.user = { ...client.user, id: '100000000000000099' };
+    const { message } = mention('   ');
+    await client.listeners('messageCreate')[0](message);
+    expect(message.reply).toHaveBeenCalledWith(expect.objectContaining({ allowedMentions: { parse: [], repliedUser: true } }));
   });
 });
 
