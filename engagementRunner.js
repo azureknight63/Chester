@@ -33,6 +33,12 @@
  *   - Because there is only ever one look at a time, "check the caps, then act, then count" cannot
  *     be raced by another look. The checks are repeated after the model has answered, since
  *     settings, quiet hours and opt-outs can change while it thinks.
+ *   - Only what Discord accepted is counted against the caps. A post that Discord refuses or that
+ *     fails is not counted, is complained about in the log (once an hour for the same channel and
+ *     code; a message that was merely deleted, or that will not take a reaction, is skipped
+ *     silently), and ends the look with its own word, 'post-failed', which tells it from a look
+ *     where he chose to say nothing ('said-nothing'). It is not tried again: the channel's pause
+ *     began with the look, and its messages count as seen (a starter waits as long as after any other look).
  *   - Private threads, and threads that are locked or archived, are left alone: an administrator
  *     who listed a channel did not mean its private conversations.
  *   - At the "lively" level a listed channel that has been silent for hours may get a
@@ -446,14 +452,18 @@ function createRunner({
   }
 
   /**
-   * Carries out the model's answer, checking everything again first. Returns what was done.
+   * Carries out the model's answer, checking everything again first. Returns what was done:
+   * how many reactions went out, whether the reply did, and how many of the things he tried
+   * Discord refused or failed (`failed`: a reaction or reply that was never attempted is not one).
+   * Each is counted against the caps only once Discord has accepted it, and outside the try, so that a
+   * count that fails does not read as a failed post.
    * `fresh` is what the model was shown as the numbered messages, so its numbers (checked against
    * fresh.length by parseJudgement) always point at one of them.
    */
   async function act({ watchedId, channel, entry, fresh, judgement, book, botId }) {
     const where = { guildId: entry.guildId, channelId: entry.governedId };
     const mayNow = (behaviour) => allowedNow(behaviour, channel, entry.guildId, now());
-    const done = { reactions: 0, replied: false };
+    const done = { reactions: 0, replied: false, failed: 0 };
     let stopped = false;
 
     for (const { index, emoji } of judgement.reactions) {
@@ -462,14 +472,16 @@ function createRunner({
       if (store.isOptedOut(message.author.id)) continue;
       try {
         await message.react(emoji);
-        governor.record('react', where, now());
-        done.reactions += 1;
       } catch (err) {
+        done.failed += 1;
         if (actionFailed(watchedId, err, now())) {
           stopped = true;
           break;
         }
+        continue;
       }
+      governor.record('react', where, now());
+      done.reactions += 1;
     }
 
     if (judgement.reply && !stopped) {
@@ -485,11 +497,13 @@ function createRunner({
             flags: MessageFlags.SuppressEmbeds,
             failIfNotExists: true,
           });
-          governor.record('chime', where, now());
-          done.replied = true;
         } catch (err) {
+          done.failed += 1;
           actionFailed(watchedId, err, now());
+          return done;
         }
+        governor.record('chime', where, now());
+        done.replied = true;
       }
     }
     return done;
@@ -546,9 +560,9 @@ function createRunner({
     const done = await act({ watchedId, channel, entry, fresh, judgement, book: reading.book, botId: reading.botId });
     if (done.reactions || done.replied) {
       log.log(`[Engagement] Channel ${watchedId}: ${policy.plural(done.reactions, 'reaction')}${done.replied ? ' and a reply' : ''}.`);
-      return 'acted';
+      return 'acted';   // even if part of what he tried failed: that part is in the log, and what went out is counted
     }
-    return 'said-nothing';
+    return done.failed > 0 ? 'post-failed' : 'said-nothing';   // he tried, and Discord would not have it; or he had nothing to post
   }
 
   // -- 4. opening a conversation ----------------------------------------------
@@ -676,7 +690,7 @@ function createRunner({
       });
     } catch (err) {
       actionFailed(watchedId, err, now());
-      return 'said-nothing';
+      return 'post-failed';   // not counted, and not tried again before starterNextAt (set when this look began)
     }
     governor.record('start', { guildId, channelId: watchedId }, now());   // outside the try: the post happened, and a count that fails must not read as a failed post
     log.log(`[Engagement] Channel ${watchedId}: a conversation-starter.`);
@@ -711,9 +725,14 @@ function createRunner({
    * One turn of the timer: welcome newcomers whose time is up; else look at the channel that has
    * waited longest, if any is ready and nothing stands in the way; if none, at a silent channel
    * that may get a starter. Never overlaps with itself. Resolves to a short word for what happened
-   * (the timer ignores it; the tests read it).
+   * (the timer ignores it; the tests read it). The words for a look that reached the point of posting:
+   *   'acted'        a reaction or a reply went out (even if another part of the same look failed)
+   *   'started'      a conversation-starter went out
+   *   'post-failed'  he meant to post a reaction, a reply or a starter, and Discord refused or failed every one he tried,
+   *                  so nothing went out. (The greeter's own 'send-failed' is a refused welcome.)
+   *   'said-nothing' nothing was attempted: the model chose to say nothing, or what it wrote was not fit to post
    *
-   * @returns {Promise<'disabled'|'busy'|'greeted'|'send-failed'|'not-enabled'|'channel-unusable'|'nobody-left'|'mention'|'paused'|'no-model'|'nothing-due'|'read-failed'|'nothing-new'|'not-allowed'|'unanswered'|'nothing-to-go-on'|'no-quotes'|'model-failed'|'unreadable'|'acted'|'started'|'said-nothing'>}
+   * @returns {Promise<'disabled'|'busy'|'greeted'|'send-failed'|'not-enabled'|'channel-unusable'|'nobody-left'|'mention'|'paused'|'no-model'|'nothing-due'|'read-failed'|'nothing-new'|'not-allowed'|'unanswered'|'nothing-to-go-on'|'no-quotes'|'model-failed'|'unreadable'|'acted'|'started'|'post-failed'|'said-nothing'>}
    */
   async function tick() {
     if (!enabled()) return 'disabled';
