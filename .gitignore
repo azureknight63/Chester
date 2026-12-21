@@ -2,6 +2,7 @@ config.json
 cai.json
 config.json.test
 daily_list.json
+daily_list.json.tmp
 deploy-commands.js
 *.zip
 node_modules/*

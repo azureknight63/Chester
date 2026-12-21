@@ -4,8 +4,10 @@ I am a bot who can provide users with random quotes on demand or daily in additi
 to my capacity as a LLM chat agent with GK Chesterton's personality. 
 
 (`/daily` registers a channel for a quotation every morning at 6 o'clock, in the time zone given with its
-`timezone` option, America/New_York by default; running it again in that channel stops them. The list,
-and the last day each channel was sent one, is kept in `daily_list.json`; see `dailyQuotes.js`.)
+`timezone` option, America/New_York by default; running it again in that channel stops them, unless a zone is
+given: then the channel stays on the list and moves to that zone, and a quotation it had already been sent that
+day is not sent again in the new zone. A channel that Discord says no longer exists is taken off the list. The
+list, and the last day each channel was sent one, is kept in `daily_list.json`; see `dailyQuotes.js`.)
 
 I'm designed to answer queries and engage in conversation. 
 As a chat bot I am trained on GK Chesterton's writings and teachings and aim to 

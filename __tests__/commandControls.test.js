@@ -754,9 +754,10 @@ describe('timeZones.js', () => {
   test('is where /daily and /engage both take their zone names from', () => {
     const zones = require('../timeZones');
     const daily = require('../dailyQuotes');
-    expect(daily.suggestZones).toBe(zones.suggestZones);
-    expect(daily.canonicalZone).toBe(zones.canonicalZone);
-    expect(daily.allZones).toBe(zones.allZones);
+    expect(require('../commands/daily').autocomplete).toBe(zones.zoneAutocomplete);
+    expect(daily.suggestZones).toBeUndefined();   // dailyQuotes.js no longer passes timeZones.js's functions on
+    expect(daily.canonicalZone).toBeUndefined();
+    expect(daily.allZones).toBeUndefined();
     expect(zones.zoneChoices('kolk')).toEqual([{ name: 'Asia/Kolkata', value: 'Asia/Kolkata' }]);
     expect(zones.zoneChoices('')[0]).toEqual({ name: daily.DEFAULT_TIME_ZONE, value: daily.DEFAULT_TIME_ZONE });
   });
