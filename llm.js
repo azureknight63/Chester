@@ -195,11 +195,58 @@ const envMs = (name, fallback) => {
 // ---------------------------------------------------------------------------
 
 /**
+ * The `providers` option of chat() / isAvailable(): a list that narrows the chain, or null for
+ * no narrowing. Anything else throws: a string or a Set quietly meaning "everyone" would send
+ * optional work to exactly the provider it was meant to keep off.
+ */
+function allowedProviders(opts) {
+  const providers = opts?.providers;
+  if (providers === undefined || providers === null) return null;
+  if (!Array.isArray(providers)) throw new TypeError('[LLM] The "providers" option must be an array of provider names.');
+  return providers;
+}
+
+/** The `skipResting` option of chat(): true or false (absent means false). Anything else throws, for the same reason. */
+function skipRestingOption(opts) {
+  const value = opts?.skipResting;
+  if (value === undefined) return false;
+  if (typeof value !== 'boolean') throw new TypeError('[LLM] The "skipResting" option must be true or false.');
+  return value;
+}
+
+/** `err.code` on the errors chat() throws on purpose, so callers can tell them from a failed model. */
+const LLM_ERROR_CODES = Object.freeze({ NO_PROVIDER: 'LLM_NO_PROVIDER', UNAVAILABLE: 'LLM_UNAVAILABLE' });
+
+function codedError(code, message) {
+  const err = new Error(message);
+  err.code = code;
+  return err;
+}
+
+/** Why no provider can be used: the keys that are missing, or that none of the allowed ones is in the chain. */
+function noProviderReason(names, only) {
+  if (names.length) return names.map((n) => `${PROVIDERS[n].keyEnv} is not set in the environment.`).join(' ');
+  if (only) return `None of the allowed providers (${only.join(', ') || 'none'}) is enabled in LLM_PROVIDERS.`;
+  return `LLM_PROVIDERS names no known provider (known: ${Object.keys(PROVIDERS).join(', ')}).`;
+}
+
+/** One attempt: a provider's model and the id it is served (and remembered) under. */
+const candidateOf = (provider, model) => ({ provider, model, id: servedId(provider, model) });
+
+/**
  * The providers to use right now: those named by LLM_PROVIDERS (OpenRouter alone
  * when unset) that also have an API key. Others are skipped and said so once.
+ *
+ * @param {string[]|null} [only]  Narrow the operator's chain to these providers for one
+ *                                call (the order stays the operator's). The "providers in
+ *                                use" note is then not logged: it describes the whole chain.
+ * @returns {{ active: string[], names: string[] }}  `names` are the providers in play (the chain,
+ *          narrowed by `only`); `active` are those of them that have a key.
  */
-function activeProviders() {
-  const { names, unknown, explicit } = requestedProviders();
+function activeProviders(only = null) {
+  const requested = requestedProviders();
+  const { unknown, explicit } = requested;
+  const names = only ? requested.names.filter((n) => only.includes(n)) : requested.names;
   for (const name of unknown) {
     noteOnce(`unknown:${name}`, () => console.warn(
       `[LLM] LLM_PROVIDERS names unknown provider "${name}"; ignoring it. Known: ${Object.keys(PROVIDERS).join(', ')}.`));
@@ -215,7 +262,7 @@ function activeProviders() {
         `[LLM] Provider "${name}" is in LLM_PROVIDERS but ${PROVIDERS[name].keyEnv} is not set; skipping it.`));
     }
   }
-  if (active.length) {
+  if (active.length && !only) {
     noteOnce(`active:${active.join()}`, () => console.log(`[LLM] Providers in use, in order: ${active.join(', ')}.`));
   }
   return { active, names };
@@ -223,7 +270,7 @@ function activeProviders() {
 
 /** The { provider, model, id } attempts one provider offers, best first. */
 async function candidatesFor(provider) {
-  const make = (model) => ({ provider, model, id: servedId(provider, model) });
+  const make = (model) => candidateOf(provider, model);
   if (!PROVIDERS[provider].ranked) return configuredModels(provider).map(make);
 
   // Read lazily: OPENROUTER_FALLBACK_MODEL may be set in .env.
@@ -248,15 +295,22 @@ async function candidatesFor(provider) {
  *
  * `healthy` marks candidates that were not resting when they were queued, which
  * chat() uses to skip the rest of a provider that was condemned mid-call.
+ *
+ * With `skipResting` the resting ones are never offered, not even last: a provider that is
+ * resting is passed over before its candidates are looked up at all, so optional work
+ * neither leans on it nor pays for OpenRouter's model list while it rests.
  */
-async function* waterfall(active) {
+async function* waterfall(active, { skipResting = false } = {}) {
   const resting = [];
   for (const provider of active) {
+    if (skipResting && providerResting(provider)) continue;
     for (const candidate of await candidatesFor(provider)) {
       if (isCoolingDown(candidate)) resting.push(candidate);
       else yield { ...candidate, healthy: true };
     }
   }
+  // Optional work never leans on a candidate that is resting: it simply does not run.
+  if (skipResting) return;
   for (const candidate of resting) yield { ...candidate, healthy: false };
 }
 
@@ -408,18 +462,23 @@ async function callModel(provider, model, messages, opts = {}) {
  * Runs inference with automatic waterfall fallback across providers and models.
  *
  * @param {object[]} messages  OpenAI-style messages array.
- * @param {object}   [opts]    Optional parameter overrides (see callModel).
+ * @param {object}   [opts]    Optional parameter overrides (see callModel), plus:
+ * @param {string[]} [opts.providers]    Only use these providers (still in the operator's order),
+ *                                       e.g. ['groq', 'cerebras'] to keep optional work off OpenRouter.
+ * @param {boolean}  [opts.skipResting]  Never try a model or provider that is resting after a recent
+ *                                       failure. For optional, background work that must not hammer a
+ *                                       provider that direct replies depend on.
  * @returns {Promise<{ text: string, model: string, provider: string }>}
  *   `model` is the served id: bare for OpenRouter, `provider:model` for others.
- * @throws If no provider is configured, or every candidate fails.
+ * @throws If no provider is configured (code LLM_NO_PROVIDER), nothing is available to try
+ *         (LLM_UNAVAILABLE), or every candidate fails.
  */
 async function chat(messages, opts = {}) {
-  const { active, names } = activeProviders();
+  const only = allowedProviders(opts);
+  const skipResting = skipRestingOption(opts);
+  const { active, names } = activeProviders(only);
   if (active.length === 0) {
-    const why = names.length
-      ? names.map((n) => `${PROVIDERS[n].keyEnv} is not set in the environment.`).join(' ')
-      : `LLM_PROVIDERS names no known provider (known: ${Object.keys(PROVIDERS).join(', ')}).`;
-    throw new Error(`[LLM] No LLM provider is configured. ${why}`);
+    throw codedError(LLM_ERROR_CODES.NO_PROVIDER, `[LLM] No LLM provider is configured. ${noProviderReason(names, only)}`);
   }
 
   loadHealth();
@@ -430,7 +489,7 @@ async function chat(messages, opts = {}) {
   const perModelMs = opts.timeoutMs ?? envMs('LLM_TIMEOUT_MS', DEFAULT_MODEL_TIMEOUT_MS);
   const startedAt = Date.now();
 
-  for await (const candidate of waterfall(active)) {
+  for await (const candidate of waterfall(active, { skipResting })) {
     const remaining = totalMs - (Date.now() - startedAt);
     if (remaining < MIN_ATTEMPT_MS) {
       errors.push(`  (gave up: ${Math.round(totalMs / 1000)}s overall limit reached)`);
@@ -468,7 +527,39 @@ async function chat(messages, opts = {}) {
     }
   }
 
+  // Only with skipResting can "nothing was offered" mean "everything is resting": otherwise the
+  // resting ones are tried last, so an empty attempt list is some other problem and falls through.
+  if (skipResting && attempts === 0 && errors.length === 0) {
+    throw codedError(LLM_ERROR_CODES.UNAVAILABLE, '[LLM] Nothing available to try: every allowed model is resting after recent failures.');
+  }
   throw new Error(`[LLM] All models exhausted.\n${errors.join('\n')}`);
+}
+
+/**
+ * Whether a chat() call with `skipResting: true` and the same `providers` restriction
+ * would have something to try right now (a plain chat() also tries resting models, last).
+ * Network-free: it does not look up OpenRouter's model list, so background work can check
+ * before it builds a prompt. It may read the model-health file and log a warning for
+ * a provider named in LLM_PROVIDERS that has no key, as chat() would.
+ *
+ * It is an optimistic check for a ranked provider (OpenRouter): that provider counts as
+ * available unless it is resting as a whole, because its model list is only known after a
+ * network call, and it always ends with a fallback model. So it can say yes when every
+ * ranked model and the fallback are resting; chat() then reports LLM_UNAVAILABLE.
+ *
+ * It answers for `skipResting: true` only (the one way optional work calls chat()), and has to
+ * agree with what waterfall() would offer in that case: change one, change the other.
+ *
+ * @param {object}   [opts]
+ * @param {string[]} [opts.providers]  As for chat().
+ * @returns {boolean}
+ */
+function isAvailable(opts = {}) {
+  const { active } = activeProviders(allowedProviders(opts));
+  loadHealth();
+  return active.some((provider) => (PROVIDERS[provider].ranked
+    ? !providerResting(provider)
+    : configuredModels(provider).some((model) => !isCoolingDown(candidateOf(provider, model)))));   // (which includes the provider resting)
 }
 
 // ---------------------------------------------------------------------------
@@ -495,4 +586,4 @@ async function ask(userMessage, systemPrompt = null, opts = {}) {
   return text;
 }
 
-module.exports = { chat, ask, refreshModels };
+module.exports = { chat, ask, isAvailable, refreshModels, LLM_ERROR_CODES };

@@ -1,0 +1,317 @@
+/*
+ * Command: /engage
+ * Lets a server admin (Manage Server) decide how much Chester joins in without being
+ * mentioned: the level, the channels where he may, greetings, and quiet hours.
+ *
+ * Everything is off until an admin turns it on, and replies are private to the admin.
+ * See engagement.js (settings) and engagementPolicy.js (what the levels mean).
+ */
+
+const {
+	SlashCommandBuilder, PermissionFlagsBits, ChannelType, InteractionContextType, MessageFlags, channelMention,
+} = require('discord.js');
+const engagement = require('../engagement');
+const policy = require('../engagementPolicy');
+
+const TEXT_CHANNELS = [ChannelType.GuildText, ChannelType.GuildAnnouncement];
+const MAX_TIMEZONE_LENGTH = 64;   // the longest IANA names are about 30 characters
+const MAX_REPLY_LENGTH = 2000;    // Discord refuses a longer message outright
+const MAX_CHANNELS_LISTED = 25;   // keeps a full list (50) plus every note inside MAX_REPLY_LENGTH
+
+const BEHAVIOUR_NAMES = {
+	react: 'emoji reactions',
+	chime: 'replies in conversations',
+	start: 'conversation-starters',
+	greet: 'greetings',
+};
+
+const NO_CHANNEL = 'I could not tell which channel you mean. Pick one with the channel option.';
+/** Said whenever something is switched on: members are in charge of whether any of it is about them. */
+const OPT_OUT_NOTE = 'Any member can opt out of all of this, in every server, with `/quiet`: he then never reacts to, replies to or welcomes them on his own, and their messages are not shown to a model for that purpose.';
+
+const channelOption = (o, description) => o
+	.setName('channel')
+	.setDescription(description)
+	.addChannelTypes(...TEXT_CHANNELS);
+
+const data = new SlashCommandBuilder()
+	.setName('engage')
+	.setDescription('Control how much Chester joins in without being mentioned (off by default).')
+	.setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild)
+	.setContexts(InteractionContextType.Guild)
+	.addSubcommand((s) => s
+		.setName('level')
+		.setDescription('Set how engaged Chester is in this server.')
+		.addStringOption((o) => o
+			.setName('level')
+			.setDescription('How much he joins in')
+			.setRequired(true)
+			.addChoices(...engagement.LEVELS.map((level) => ({ name: `${level} - ${policy.LEVEL_BLURB[level]}`, value: level })))))
+	.addSubcommandGroup((g) => g
+		.setName('channel')
+		.setDescription('Choose the channels where he may join in. Nowhere else is he allowed to.')
+		.addSubcommand((s) => s
+			.setName('add')
+			.setDescription('Let him join in on a channel.')
+			.addChannelOption((o) => channelOption(o, 'The channel (default: this one)')))
+		.addSubcommand((s) => s
+			.setName('remove')
+			.setDescription('Stop him joining in on a channel.')
+			.addChannelOption((o) => channelOption(o, 'The channel (default: this one)'))))
+	.addSubcommand((s) => s
+		.setName('greet')
+		.setDescription('Welcome new members when they join.')
+		.addBooleanOption((o) => o.setName('enabled').setDescription('Greet newcomers?').setRequired(true))
+		.addChannelOption((o) => channelOption(o, 'Where to greet them (default: the server\'s system channel)')))
+	.addSubcommand((s) => s
+		.setName('hours')
+		.setDescription('Set the quiet hours, when he stays silent. With no options, shows them.')
+		.addStringOption((o) => o
+			.setName('timezone')
+			.setDescription('For example Europe/London or America/New_York')
+			.setMaxLength(MAX_TIMEZONE_LENGTH))
+		.addIntegerOption((o) => o.setName('start').setDescription('Hour the quiet period begins (0-23)').setMinValue(0).setMaxValue(23))
+		.addIntegerOption((o) => o.setName('end').setDescription('Hour it ends (0-23). Same as start means no quiet hours').setMinValue(0).setMaxValue(23)))
+	.addSubcommand((s) => s
+		.setName('status')
+		.setDescription('Show how Chester is set up in this server.'));
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+/** The text channel the option names, or the one the command was run in (a thread counts as its parent). */
+function pickChannel(interaction) {
+	const chosen = interaction.options.getChannel('channel');
+	if (chosen) return chosen;
+	const here = interaction.channel;
+	return here?.isThread?.() ? here.parent : here;
+}
+
+/** Why a channel cannot be used, or null. Only a channel that is clearly fine passes. */
+function channelProblem(channel, member) {
+	if (!channel) return NO_CHANNEL;
+	if (!TEXT_CHANNELS.includes(channel.type)) return 'I can only join in on regular text channels.';
+	if (channel.nsfw !== false) return 'I stay out of age-restricted channels, so that one cannot be used.';
+	// Someone who manages the server but cannot see a channel should not be able to enrol it blind.
+	const visible = channel.permissionsFor?.(member)?.has(PermissionFlagsBits.ViewChannel);
+	if (visible !== true) return 'You cannot see that channel yourself, so I will not use it.';
+	return null;
+}
+
+/** Why he could not post in the channel himself, or null. (What the admin may see is `channelProblem`'s business.) */
+function botCannotSpeak(channel, interaction) {
+	const me = interaction.guild?.members?.me ?? interaction.client?.user;
+	const canSpeak = channel.permissionsFor?.(me)?.has([PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages]);
+	return canSpeak === true ? null : 'I would not be able to post there: I need View Channel and Send Messages in that channel.';
+}
+
+/**
+ * Heads-ups that apply to the server's current settings.
+ * @param {{ levelJustSwitchedOff?: boolean }} [options]  true right after the admin set the level to off:
+ *        telling them it is off would only repeat what they just did
+ */
+function notes(store, settings, { levelJustSwitchedOff = false } = {}) {
+	const out = [];
+	const { problem, recoveredFrom, persistent } = store.health();
+	if (!engagement.isEnabled()) {
+		out.push('Engagement is switched off for this bot as a whole (the operator has not set ENGAGEMENT=on), so none of these settings take effect yet.');
+	}
+	if (!persistent) {
+		out.push('The operator has switched off saving to disk, so everything here, and every member\'s `/quiet`, is forgotten whenever I restart.');
+	}
+	if (problem) {
+		out.push('I am having trouble with my saved settings right now, so what you see may be out of date and changes may not be saved. The operator can read the details in my log.');
+	}
+	if (recoveredFrom) {
+		out.push('My saved settings were damaged at some point and had to be reset. Check that this server is set up the way you left it; members who opted out with `/quiet` may need to do so again.');
+	}
+	if (settings.level !== engagement.LEVEL_OFF && settings.channels.length === 0) {
+		out.push('No channels are on the list yet, so he will stay silent until you add one with `/engage channel add`.');
+	}
+	if (settings.level === engagement.LEVEL_OFF && settings.channels.length > 0 && !levelJustSwitchedOff) {
+		out.push('The level is off, so he stays silent in these channels until you raise it with `/engage level`.');
+	}
+	if (settings.level !== engagement.LEVEL_OFF || settings.greet.on) out.push(OPT_OUT_NOTE);
+	const missing = policy.BEHAVIOURS.filter((b) => policy.levelAllows(settings.level, b) && !engagement.AVAILABLE[b]);
+	if (settings.greet.on && !engagement.AVAILABLE.greet) missing.push('greet');
+	if (missing.length) {
+		out.push(`Not available in this version yet: ${missing.map((b) => BEHAVIOUR_NAMES[b] ?? b).join(', ')}.`);
+	}
+	return out;
+}
+
+/** `text`, then the notes that apply to the server's current settings (re-read unless given). */
+function withNotes({ store, guildId }, text, settings = store.getGuild(guildId), options) {
+	return [text, ...notes(store, settings, options).map((n) => `> ${n}`)].join('\n');
+}
+
+function channelList(ids) {
+	if (ids.length === 0) return 'none';
+	const shown = ids.slice(0, MAX_CHANNELS_LISTED).map(channelMention).join(', ');
+	return ids.length > MAX_CHANNELS_LISTED ? `${shown} and ${ids.length - MAX_CHANNELS_LISTED} more` : shown;
+}
+
+/** "2 reactions, 1 reply, 0 conversation-starters" */
+const usageText = (usage) => [
+	policy.plural(usage.react, 'reaction'),
+	policy.plural(usage.chime, 'reply', 'replies'),
+	policy.plural(usage.start, 'conversation-starter'),
+].join(', ');
+
+/** A reply that fits in a Discord message: cut at a line break, never mid-way through a channel link. */
+function fitReply(text) {
+	if (text.length <= MAX_REPLY_LENGTH) return text;
+	const room = text.slice(0, MAX_REPLY_LENGTH - 2);
+	const lineBreak = room.lastIndexOf('\n');
+	return `${(lineBreak > 0 ? room.slice(0, lineBreak) : room).trimEnd()}\n…`;
+}
+
+const greetingText = ({ on, channel }) => (on ? `on, in ${channel ? channelMention(channel) : 'no channel yet'}` : 'off');
+
+/**
+ * Where to greet: the channel named in the command, else the one chosen before, else the
+ * server's system channel. A candidate that no longer exists (deleted) is skipped, not trusted.
+ */
+function resolveGreetChannel(interaction, stored) {
+	const chosen = interaction.options.getChannel('channel');
+	if (chosen) return chosen;
+	const cache = interaction.guild?.channels?.cache;
+	for (const id of [stored, interaction.guild?.systemChannelId]) {
+		const found = id ? cache?.get(id) : null;
+		if (found) return found;
+	}
+	return null;
+}
+
+// ---------------------------------------------------------------------------
+// Subcommands. Each takes { interaction, store, guildId } and returns the reply text.
+// ---------------------------------------------------------------------------
+
+function setLevel(ctx) {
+	const settings = ctx.store.setLevel(ctx.guildId, ctx.interaction.options.getString('level', true));
+	const text = `Done. Level is now **${settings.level}**, which ${policy.LEVEL_BLURB[settings.level]}.`;
+	return withNotes(ctx, text, settings, { levelJustSwitchedOff: settings.level === engagement.LEVEL_OFF });
+}
+
+function addChannel(ctx) {
+	const channel = pickChannel(ctx.interaction);
+	const problem = channelProblem(channel, ctx.interaction.member);
+	if (problem) return problem;
+	const { changed, full } = ctx.store.addChannel(ctx.guildId, channel.id);
+	if (full) return `The list is full (${engagement.MAX_CHANNELS} channels). Remove one first.`;
+	return withNotes(ctx, `${changed ? 'Added' : 'Already on the list:'} ${channelMention(channel.id)}.`);
+}
+
+/** A channel that is no longer eligible (age-restricted, say) can still be taken off. */
+function removeChannel(ctx) {
+	const channel = pickChannel(ctx.interaction);
+	if (!channel) return NO_CHANNEL;
+	const { changed } = ctx.store.removeChannel(ctx.guildId, channel.id);
+	return withNotes(ctx, `${changed ? 'Removed' : 'It was not on the list:'} ${channelMention(channel.id)}.`);
+}
+
+function setGreeting(ctx) {
+	const { interaction, store, guildId } = ctx;
+	const enabled = interaction.options.getBoolean('enabled', true);
+
+	if (!enabled) {
+		const named = interaction.options.getChannel('channel');
+		const settings = store.setGreet(guildId, named ? { on: false, channel: named.id } : { on: false });
+		return withNotes(ctx, 'Done. He will not greet new members.', settings);
+	}
+
+	const named = interaction.options.getChannel('channel');
+	const channel = resolveGreetChannel(interaction, store.getGuild(guildId).greet.channel);
+	if (!channel) return 'Pick a channel to greet people in: this server has no system channel to use by default.';
+	const problem = channelProblem(channel, interaction.member) ?? botCannotSpeak(channel, interaction);
+	// When no channel was named, say which one was tried: the admin never typed it.
+	if (problem) return named ? problem : `I would greet people in ${channelMention(channel.id)}, but: ${problem} Pick another with the channel option.`;
+	const settings = store.setGreet(guildId, { on: true, channel: channel.id });
+	return withNotes(ctx, `Done. He will greet new members in ${channelMention(channel.id)}.`, settings);
+}
+
+function setHours(ctx) {
+	const { interaction, store, guildId } = ctx;
+	// Discord gives null for an option that was left out; the store takes undefined to mean "leave it".
+	const tz = interaction.options.getString('timezone') ?? undefined;
+	const start = interaction.options.getInteger('start') ?? undefined;
+	const end = interaction.options.getInteger('end') ?? undefined;
+	if (tz === undefined && start === undefined && end === undefined) {
+		const text = `Quiet hours: ${policy.describeQuietHours(store.getGuild(guildId).hours)}. Change them with the timezone, start and end options.`;
+		return withNotes(ctx, text);
+	}
+	const settings = store.setHours(guildId, { tz: tz?.trim(), start, end });
+	const text = policy.hasQuietHours(settings.hours)
+		? `Done. He will stay silent from ${policy.describeQuietHours(settings.hours)} (greetings still happen).`
+		: 'Done. There are no quiet hours now: only the rate limits hold him back.';
+	return withNotes(ctx, text, settings);
+}
+
+function showStatus(ctx) {
+	const { store, guildId } = ctx;
+	const settings = store.getGuild(guildId);
+	const usage = policy.getGovernor().usage(guildId);
+	const lines = [
+		'**Chester\'s engagement in this server**',
+		`Level: **${settings.level}**, which ${policy.LEVEL_BLURB[settings.level]}`,
+		`Channels: ${channelList(settings.channels)}`,
+		`Greetings: ${greetingText(settings.greet)}`,
+		`Quiet hours: ${policy.describeQuietHours(settings.hours)}${policy.inQuietHours(settings.hours) ? ' (quiet right now)' : ''}`,
+		// The counters live in memory, so a restart empties them.
+		`Last 24 hours: ${usageText(usage)} (counted since he last started up)`,
+	];
+	return withNotes(ctx, lines.join('\n'), settings);
+}
+
+/** "level", or "channel add" for a subcommand inside a group. */
+const HANDLERS = new Map([
+	['level', setLevel],
+	['channel add', addChannel],
+	['channel remove', removeChannel],
+	['greet', setGreeting],
+	['hours', setHours],
+	['status', showStatus],
+]);
+
+/** What to tell the admin about a failure. */
+function failureText(err) {
+	if (err?.code === engagement.ERROR_CODES.INPUT) return err.message;   // written for the admin
+	if (err?.code === engagement.ERROR_CODES.SAVE) {
+		return 'Sorry, I could not save that just now, and nothing was changed. Please try again later.';
+	}
+	return 'Sorry, something went wrong on my side. Please try again later.';
+}
+
+module.exports = {
+	data,
+	async execute(interaction) {
+		const reply = (content) => interaction.reply({
+			content: fitReply(content),
+			flags: MessageFlags.Ephemeral,
+			allowedMentions: { parse: [] },   // channel links render, nobody is pinged
+		});
+
+		if (!interaction.inCachedGuild()) return reply('This works only inside a server.');
+		// The command is hidden from people without Manage Server, but server admins can
+		// change that in Integrations, so check again here.
+		if (!interaction.memberPermissions?.has(PermissionFlagsBits.ManageGuild)) {
+			return reply('You need the Manage Server permission to change how Chester behaves.');
+		}
+
+		let content;
+		try {
+			const group = interaction.options.getSubcommandGroup(false);
+			const sub = interaction.options.getSubcommand();
+			const handler = HANDLERS.get(group ? `${group} ${sub}` : sub);
+			content = handler
+				? await handler({ interaction, store: engagement.getStore(), guildId: interaction.guildId })
+				: 'I do not know that subcommand.';
+		} catch (err) {
+			if (err?.code !== engagement.ERROR_CODES.INPUT) console.error('[Engagement] /engage failed:', err);   // a bug, or the disk
+			content = failureText(err);
+		}
+		// Outside the try: a failure to send the reply must not be reported as a failure to save.
+		return reply(content);
+	},
+};

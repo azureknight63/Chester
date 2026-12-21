@@ -27,3 +27,11 @@ coverage/
 tools/library/.cache/
 .model_health.json
 .model_health.json.tmp
+
+# Proactive engagement settings and opt-outs (per-server config; do not commit)
+/engagement.json
+/engagement.json.tmp
+/engagement.json.corrupt-*
+
+# What Chester remembers, one file per server (personal data; do not commit)
+/memory/

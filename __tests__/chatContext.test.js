@@ -1,6 +1,6 @@
 'use strict';
 
-const { buildChatPrompt, humanizeIds, readableText, MAX_MEMBER_FETCHES } = require('../chatContext');
+const { buildChatPrompt, humanizeIds, readableText, displayNameOf, newNameBook, MAX_MEMBER_FETCHES } = require('../chatContext');
 
 const BOT_ID = '1085593590882893886';
 const ALEX_ID = '200000000000000001';
@@ -224,6 +224,43 @@ describe('readableText', () => {
     const text = await readableText(msg(guild, alex, `hey <@${BOT_ID}>   what is up`), BOT_ID, { names: new Map(), fetches: 0 });
     expect(text).toBe('hey what is up');
   });
+
+  test('a user the caller asks to hide shows as @someone, is never looked up, and is not added to the names; others are named as usual', async () => {
+    const guild = makeGuild({ fetchable: { [BEA_ID]: 'Beatrice the Fetchable' } });
+    const book = newNameBook();
+    const message = msg(guild, alex, `hi <@${BEA_ID}> and <@${ALEX_ID}>`, { mentions: [bea, alex] });
+    const text = await readableText(message, BOT_ID, book, { hide: (id) => id === BEA_ID });
+    expect(text).toBe('hi @someone and @Alex Egbert');
+    expect(guild.members.fetch).not.toHaveBeenCalledWith(BEA_ID);
+    expect(book.names.has(BEA_ID)).toBe(false);
+    expect(await readableText(message, BOT_ID, newNameBook())).toContain('@Bea');   // and without the option, she is named
+  });
+});
+
+describe('a name cannot bring back someone who is hidden', () => {
+  const sly = (displayName) => user(CAL_ID, 'cal', displayName);
+
+  test('a nickname that is itself the mention of a hidden person does not name them', async () => {
+    const guild = makeGuild({ cached: { [BEA_ID]: 'Beatrice the Cached' } });   // discord.js would turn a mention of her into this
+    const message = msg(guild, alex, `hello <@${CAL_ID}>`, { mentions: [sly(`<@${BEA_ID}>`)] });
+    const text = await readableText(message, BOT_ID, newNameBook(), { hide: (id) => id === BEA_ID });
+    expect(text).not.toContain('Beatrice');
+    expect(text).not.toContain('<');
+    expect(text).toBe(`hello @@${BEA_ID}`);
+  });
+
+  test('and the same when the angle brackets are in two pieces, one in the name and one after it', async () => {
+    const guild = makeGuild({ cached: { [BEA_ID]: 'Beatrice the Cached' } });
+    const message = msg(guild, alex, `hello <@${CAL_ID}>@${BEA_ID}>`, { mentions: [sly('<')] });
+    const text = await readableText(message, BOT_ID, newNameBook(), { hide: (id) => id === BEA_ID });
+    expect(text).not.toContain('Beatrice');
+  });
+
+  test('a name is put in as it is, even one that a replacement string would treat as an instruction', async () => {
+    const guild = makeGuild();
+    const message = msg(guild, alex, `hello <@${CAL_ID}>`, { mentions: [sly('$&')] });
+    expect(await readableText(message, BOT_ID, newNameBook())).toBe('hello @$&');
+  });
 });
 
 describe('humanizeIds - safety net for the reply', () => {
@@ -249,5 +286,31 @@ describe('humanizeIds - safety net for the reply', () => {
   test('is a no-op without context or for non-strings', () => {
     expect(humanizeIds(`@${ALEX_ID}`)).toBe(`@${ALEX_ID}`);
     expect(humanizeIds(undefined, ctx)).toBeUndefined();
+  });
+});
+
+describe('a name book that may not fetch (background work)', () => {
+  test('starts with its fetch budget spent, so a name nobody has cached is never looked up', async () => {
+    const guild = makeGuild({ fetchable: { [BEA_ID]: 'Beatrice the Fetchable' } });
+    const book = newNameBook({ canFetch: false });
+    expect(book.fetches).toBe(MAX_MEMBER_FETCHES);
+    expect(await displayNameOf(guild, bea, null, book)).toBe('Bea');          // her account name, from the user object
+    const text = await readableText(msg(guild, alex, `hello <@${BEA_ID}>`, { mentions: [bea] }), BOT_ID, book);
+    expect(text).toBe('hello @Bea');
+    expect(guild.members.fetch).not.toHaveBeenCalled();
+  });
+
+  test('still uses a member that is already cached', async () => {
+    const guild = makeGuild({ cached: { [BEA_ID]: 'Beatrice (cached)' } });
+    expect(await displayNameOf(guild, bea, null, newNameBook({ canFetch: false }))).toBe('Beatrice (cached)');
+    expect(guild.members.fetch).not.toHaveBeenCalled();
+  });
+
+  test('the default book is unchanged: it fetches', async () => {
+    const guild = makeGuild({ fetchable: { [BEA_ID]: 'Beatrice the Fetchable' } });
+    const book = newNameBook();
+    expect(book.fetches).toBe(0);
+    expect(await displayNameOf(guild, bea, null, book)).toBe('Beatrice the Fetchable');
+    expect(guild.members.fetch).toHaveBeenCalledTimes(1);
   });
 });

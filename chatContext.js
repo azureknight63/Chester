@@ -24,9 +24,13 @@ const USER_MENTION = /<@!?(\d+)>/g;
 // Discord snowflakes are 17-20 digits.
 const SNOWFLAKE_IN_REPLY = /<@!?(\d{17,20})>|@(\d{17,20})\b/g;
 
-/** Per-prompt lookup of id -> display name, with a budget for member fetches. */
-function newNameBook() {
-  return { names: new Map(), fetches: 0 };
+/**
+ * Per-prompt lookup of id -> display name, with a budget for member fetches. Background work
+ * passes `canFetch: false` to start with the budget spent: it uses the names already cached
+ * and never makes a REST call for one.
+ */
+function newNameBook({ canFetch = true } = {}) {
+  return { names: new Map(), fetches: canFetch ? 0 : MAX_MEMBER_FETCHES };
 }
 
 /**
@@ -56,18 +60,25 @@ async function displayNameOf(guild, user, knownMember, book, { canFetch = true }
 /**
  * A message's text as a person would read it: Chester's own mention removed,
  * other users' mentions as @Name, roles/channels/emoji by name, no raw ids.
+ * `hide(id)` may name users who must not be named (they show as @someone).
  */
-async function readableText(msg, botId, book) {
+async function readableText(msg, botId, book, { hide = () => false } = {}) {
   let text = msg.content ?? '';
   if (botId) text = text.replace(new RegExp(`<@!?${botId}>`, 'g'), ' ');
 
   const ids = [...new Set([...text.matchAll(USER_MENTION)].map((m) => m[1]))];
   for (const id of ids) {
     const user = msg.mentions?.users?.get(id);
-    const name = user
-      ? await displayNameOf(msg.guild, user, msg.mentions?.members?.get(id), book)
-      : (book.names.get(id) ?? 'someone');
-    text = text.replaceAll(new RegExp(`<@!?${id}>`, 'g'), `@${name}`);
+    const name = hide(id)
+      ? 'someone'
+      : user
+        ? await displayNameOf(msg.guild, user, msg.mentions?.members?.get(id), book)
+        : (book.names.get(id) ?? 'someone');
+    // A name is written by its owner and is put into text that discord.js then reads for mentions: one with angle
+    // brackets in it could spell the mention of somebody who must not be named (cleanContent would put their name
+    // in), so they are taken out. A function, not a string: "$&" in a name would otherwise be filled in.
+    const shown = String(name).replace(/[<>]/g, '');
+    text = text.replaceAll(new RegExp(`<@!?${id}>`, 'g'), () => `@${shown}`);
   }
 
   // Roles, channels, emoji and slash-command mentions.
@@ -128,4 +139,4 @@ function humanizeIds(text, { names, botId, callerName } = {}) {
   });
 }
 
-module.exports = { buildChatPrompt, humanizeIds, readableText, displayNameOf, MAX_MEMBER_FETCHES };
+module.exports = { buildChatPrompt, humanizeIds, readableText, displayNameOf, newNameBook, MAX_MEMBER_FETCHES };

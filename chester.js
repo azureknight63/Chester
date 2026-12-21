@@ -10,6 +10,11 @@ const {
 const llm = require('./llm');
 const analytics = require('./analytics');
 const analyticsReport = require('./analyticsReport');
+const engagement = require('./engagement');
+const engagementRunner = require('./engagementRunner');
+const memoryStore = require('./memoryStore');
+const memoryNotice = require('./memoryNotice');
+const { firstLine } = require('./engagementLog');
 
 /**
  * Environment-based Bot Credential Selection
@@ -30,8 +35,13 @@ const discordClientId = APP_ENV === 'prod'
 
 console.log(`[INFO] Environment: ${APP_ENV}`);
 console.log(`[INFO] Using bot: ${APP_ENV === 'prod' ? 'PRODUCTION' : 'TEST'}`);
+console.log(`[INFO] Proactive engagement: ${engagement.isEnabled() ? 'ENABLED (servers still start at level off)' : 'disabled'}`);
+console.log(`[INFO] Memory: ${memoryStore.isEnabled() ? 'ENABLED (servers still start with it off)' : 'disabled'}`);
 
-const discordClient = new Client({ intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages] });
+// Proactive engagement (reacting, joining in, greeting) is off unless ENGAGEMENT=on; only then,
+// and only for behaviours that exist in this build, are the extra privileged intents requested.
+// MEMORY=on also needs the Server Members intent, to see who joins and send them the privacy notice.
+const discordClient = new Client({ intents: engagement.gatewayIntents(GatewayIntentBits, { members: memoryStore.isEnabled() }) });
 const cron = require('node-cron');
 const filePath = 'daily_list.json';
 
@@ -43,8 +53,15 @@ const userTimers = {
 
 const commandsWithDelays = [
 	// commands which require a delay after execution
-	"library", "ping", "quote"
+	// (not "engage", "memory" or "mymemory": an admin setting a server up, or a member looking at
+	// their list and then deleting from it, runs several in a row)
+	// ("forgetme" goes through every server's file, so it is not for spamming)
+	"library", "ping", "quote", "quiet", "forgetme"
 ];
+
+// The commands that are about one person's own data. The log line for an interaction does not name who ran them:
+// a record of who opted out, or who asked to be forgotten, is the thing those commands exist to avoid keeping.
+const commandsThatDoNotNameThePerson = new Set(['quiet', 'forgetme', 'mymemory']);
 
 function updateTimers() {
 	/*
@@ -143,8 +160,45 @@ for (const file of commandFiles) {
 	}
 })();
 
+// discord.js hands a rejected async listener to the client's 'error' event, and with nobody listening that event is
+// thrown and ends the process: a single reply that Discord refuses (an interaction that has expired, 10062) would
+// stop the bot. So it is listened for, and what is logged is the first line only: a Discord API error carries the
+// interaction's token in its url, and that token can answer as the bot for a quarter of an hour.
+discordClient.on(Events.Error, (error) => console.error('[Discord] The client reported an error:', firstLine(error)));
+
+const logRefusedReply = (error) => console.error('[Discord] Discord refused a reply:', firstLine(error));
+
+/** Tell the person a command failed. It never throws: it runs inside a catch, where the interaction may be what failed. */
+async function sayCommandFailed(interaction) {
+	const reply = { content: 'There was an error while executing this command!', ephemeral: true };
+	try {
+		if (interaction.replied || interaction.deferred) {
+			await interaction.followUp(reply);
+		} else {
+			await interaction.reply(reply);
+		}
+	} catch (error) {
+		logRefusedReply(error);
+	}
+}
+
 discordClient.on(Events.InteractionCreate, async interaction => {
-	console.log(`${interaction.user.tag} in #${interaction.channel.name} triggered an interaction.`);
+	// The button on the privacy notice (a direct message). It is handled first, and without the log line below,
+	// which would name the person. It works whatever MEMORY says, so nobody is locked out of stopping the reminders.
+	if (memoryNotice.isStopButton(interaction)) {
+		try {
+			await memoryNotice.handleStopButton(interaction);
+		} catch (error) {
+			console.error('[Memory] The "Don\'t remind me again" button failed:', firstLine(error));
+		}
+		return;
+	}
+	// A command run in a DM has no named channel, and a channel the bot has not cached has none either.
+	const unnamed = interaction.inGuild?.() ? 'an uncached channel' : 'a direct message';
+	const where = interaction.channel?.name ? `#${interaction.channel.name}` : unnamed;
+	const who = interaction.isChatInputCommand?.() && commandsThatDoNotNameThePerson.has(interaction.commandName)
+		? 'Someone' : interaction.user.tag;
+	console.log(`${who} in ${where} triggered an interaction.`);
 	if (interaction.isChatInputCommand()) {
 		const command = interaction.client.commands.get(interaction.commandName);
 		if (!command) {
@@ -159,7 +213,7 @@ discordClient.on(Events.InteractionCreate, async interaction => {
 				userTimers[userID] = Math.floor(Date.now() / 1000); // add user to the userTimers delay list
 				user_ready_for_command = true;
 			} else {
-				await interaction.reply({ content: 'Sorry, but you must wait a few seconds before using this command again.', ephemeral: true });
+				await interaction.reply({ content: 'Sorry, but you must wait a few seconds before using this command again.', ephemeral: true }).catch(logRefusedReply);
 			}
 		} else {
 			user_ready_for_command = true;
@@ -169,28 +223,64 @@ discordClient.on(Events.InteractionCreate, async interaction => {
 				await command.execute(interaction);
 				analytics.recordCommand(interaction.commandName).catch(() => { });
 			} catch (error) {
-				console.error(error);
-				if (interaction.replied || interaction.deferred) {
-					await interaction.followUp({ content: 'There was an error while executing this command!', ephemeral: true });
-				} else {
-					await interaction.reply({ content: 'There was an error while executing this command!', ephemeral: true });
-				}
+				// The stack, not the error object: a Discord API error would print its url, and the token in it.
+				console.error(`The command ${interaction.commandName} failed:`, error?.stack ?? firstLine(error));
+				await sayCommandFailed(interaction);
 			}
 		}
 	} else {
-		console.log(interaction);
+		console.log(`An interaction of type ${interaction.type} was ignored.`);
 		return;
 	}
 });
 
-discordClient.login(discordToken);
+discordClient.login(discordToken).catch((err) => {
+	engagement.explainLoginFailure(err, { memory: memoryStore.isEnabled() }).forEach((line) => console.error(line));
+	process.exit(1);
+});
+
+// Proactive engagement exists only with ENGAGEMENT=on: otherwise no listener is even attached.
+const engagementRun = engagement.isEnabled()
+	? engagementRunner.createRunner({
+		client: discordClient,
+		onLlmCall: (success, model) => analytics.recordLlmCall(success, model).catch(() => { }),
+	})
+	: null;
+if (engagementRun) {
+	discordClient.on(Events.MessageCreate, (message) => engagementRun.onMessage(message));
+	discordClient.on(Events.ChannelDelete, (channel) => engagementRun.onChannelDeleted(channel));
+	discordClient.on(Events.ThreadDelete, (thread) => engagementRun.onChannelDeleted(thread));
+	discordClient.on(Events.GuildMemberAdd, (member) => engagementRun.onMemberAdd(member));
+	discordClient.on(Events.GuildMemberUpdate, (before, after) => engagementRun.onMemberUpdate(before, after));
+}
+
+// The privacy notice for new members exists only with MEMORY=on: otherwise no listener is even attached.
+const memoryNotifier = memoryStore.isEnabled() ? memoryNotice.createNotifier({ client: discordClient }) : null;
+if (memoryNotifier) {
+	discordClient.on(Events.GuildMemberAdd, (member) => memoryNotifier.onMemberAdd(member));
+	discordClient.on(Events.GuildMemberUpdate, (before, after) => memoryNotifier.onMemberUpdate(before, after));
+}
 
 discordClient.on('clientReady', () => {
 	console.log(`Logged in to Discord as ${discordClient.user.tag}!`);
+	engagementRun?.start();
+	memoryNotifier?.start();
+	memoryStore.startSweeping();   // removes expired memories from disk, whatever MEMORY says: it only ever deletes
+});
+
+// Chester has been removed from a server (not merely lost sight of it in an outage, which is a different
+// event): what he remembered there goes too, whatever MEMORY says.
+discordClient.on(Events.GuildDelete, (guild) => {
+	try {
+		memoryStore.getMemory().drop(guild.id);
+	} catch (err) {
+		console.error('[Memory] Could not delete the memory of a server Chester left:', err);
+	}
 });
 
 discordClient.on('messageCreate', async (message) => {
 	console.log("A message!");
+	let mentionDone = () => { };   // set once this turns out to be a mention (see below)
 	try {
 		if (message.author.bot) { return false; } // Do not respond to this bot's own messages. That would be silly.
 		if (message.mentions.everyone || message.content.includes('@everyone') || message.content.includes('@here')) {
@@ -218,7 +308,8 @@ discordClient.on('messageCreate', async (message) => {
 			});
 		}
 		if ((message.mentions.has(discordClient.user)) || (bot_Chester_rolename_used)) {
-			// Respond to the mention
+			// Respond to the mention. Unprompted engagement waits from now until the reply is sent.
+			mentionDone = engagementRunner.mentionTraffic.begin();
 			console.log('--- Message sent to AI... ---');
 			analytics.recordChat(message.guildId).catch(() => { });
 
@@ -282,6 +373,8 @@ discordClient.on('messageCreate', async (message) => {
 		}
 	} catch (error) {
 		console.log("Error in LLM messaging: " + error);
+	} finally {
+		mentionDone();
 	}
 
 });
