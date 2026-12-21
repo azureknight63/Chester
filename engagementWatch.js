@@ -5,7 +5,8 @@
  * activity (a message only marks its channel; nothing about its content is kept), forgets channels
  * that are idle, deleted or no longer listed, and picks the channel that has waited longest and is
  * ready. It does not read a channel and never calls the model; the looks themselves are in
- * engagementRunner.js. The channels, and what an entry of them holds, are in engagementRunnerState.js.
+ * engagementRunner.js. The channels, and what an entry of them holds (a WatchedChannel), are in
+ * engagementRunnerState.js, which also says which parts write and read each of the runner's maps.
  */
 
 'use strict';
@@ -13,17 +14,11 @@
 const policy = require('./engagementPolicy');
 const { firstLine } = require('./engagementLog');
 const { isAddressed, isPerson, offLimitsThread } = require('./engagementChannel');
+const { newChannelEntry } = require('./engagementRunnerState');
 const { SETTLE_MS, SETTLE_LIMIT_MS, MAX_TARGET_AGE_MS, IDLE_FORGET_MS } = require('./engagementLimits');
 
 /**
- * @param {object}   ctx
- * @param {object}   ctx.client     discord.js Client
- * @param {object}   ctx.store      engagement.js store (settings and opt-outs)
- * @param {object}   ctx.governor   engagementPolicy.js Governor (the caps)
- * @param {Function} ctx.enabled    () => boolean: the ENGAGEMENT gate
- * @param {Function} ctx.now        () => epoch milliseconds
- * @param {object}   ctx.log        console-like: warn, error
- * @param {object}   ctx.state      the runner's memory (engagementRunnerState.js): shared, not copied
+ * @param {RunnerContext} ctx   what this part uses of it: client, store, governor, enabled, now, log and state (the channels, the refusals, the starter pauses)
  * @param {object}   access             engagementAccess.js: what he may do in a channel now
  * @param {Function} access.abilities
  * @returns {{onMessage: Function, onChannelDeleted: Function, forgetStale: Function, nextDue: Function}}
@@ -49,7 +44,7 @@ function createWatcher(ctx, { abilities }) {
       const t = now();
       let entry = channels.get(info.id);
       if (!entry) {
-        entry = { guildId: String(message.guildId), governedId: policy.governedChannelId(info), firstAt: t, newestAt: t, dirty: false, seenThrough: null };
+        entry = newChannelEntry(info, message.guildId, t);
         channels.set(info.id, entry);
       }
       if (!entry.dirty) {
@@ -81,7 +76,12 @@ function createWatcher(ctx, { abilities }) {
 
   // -- deciding what to look at -----------------------------------------------
 
-  /** Forgets channels that are idle or no longer on their server's list, and old refusals. */
+  /**
+   * Forgets channels that are idle or no longer on their server's list, and refusals and starter
+   * pauses that are up. It leaves the runs of failed starters (starterFailures) alone, on purpose: a
+   * run is needed when the next try fails, which is after the pause it set has ended and been forgotten
+   * here, so forgetting the run with the pause would stop the waits from ever growing.
+   */
   function forgetStale(t) {
     for (const [id, entry] of channels) {
       const listed = store.getGuild(entry.guildId).channels.includes(entry.governedId);
@@ -95,7 +95,11 @@ function createWatcher(ctx, { abilities }) {
     }
   }
 
-  /** The channel that has waited longest and is ready to be looked at, or null. */
+  /**
+   * The channel that has waited longest and is ready to be looked at, or null: its watched id, the
+   * discord.js channel, its entry, and what he may do there now (`can`).
+   * @returns {{watchedId: string, channel: object, entry: WatchedChannel, can: {react: boolean, chime: boolean}}|null}
+   */
   function nextDue(t) {
     const waiting = [...channels.entries()].filter(([, e]) => e.dirty).sort(([, a], [, b]) => a.firstAt - b.firstAt);
     for (const [watchedId, entry] of waiting) {

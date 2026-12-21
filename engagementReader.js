@@ -14,9 +14,7 @@ const { isAddressed, isPerson, isNewer, newestMessage, newestId } = require('./e
 const { FETCH_LIMIT, MAX_TARGET_AGE_MS } = require('./engagementLimits');
 
 /**
- * @param {object} ctx
- * @param {object} ctx.client   discord.js Client
- * @param {object} ctx.store    engagement.js store (settings and opt-outs)
+ * @param {RunnerContext} ctx   what this part uses of it: client and store
  * @returns {{readChannel: Function}}
  */
 function createReader({ client, store }) {

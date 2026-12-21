@@ -1003,6 +1003,16 @@ describe('when Discord says no', () => {
     expect(await w.runner.tick()).toBe('said-nothing');
     expect(w.channel.messages.fetch).toHaveBeenCalledTimes(2);
   });
+
+  test('the messages of a read that failed are marked for another try before the failure is said, so a log that cannot be written to does not lose them', async () => {
+    const w = makeWorld();
+    w.arrives(alex, 'hi');
+    w.channel.messages.fetch.mockRejectedValueOnce(new Error('socket hang up'));
+    w.log.warn.mockImplementation(() => { throw new Error('the log is full'); });
+    w.settle();
+    await expect(w.runner.tick()).rejects.toThrow('the log is full');
+    expect(w.runner.status().waiting).toBe(1);
+  });
 });
 
 // A post that fails has an outcome of its own, 'post-failed', so that it is not taken for a look in which he chose to say nothing.
@@ -1189,7 +1199,7 @@ describe('a post that Discord refuses or that fails', () => {
 });
 
 describe('when the model fails', () => {
-  test('he pauses, for longer each time up to a limit, and the pause ends with a success', async () => {
+  test('he pauses, for longer each time up to a limit, and a success starts the doubling over', async () => {
     const w = makeWorld({ level: 'lively' });   // looks every 5 minutes
     w.llm.chat.mockRejectedValue(new Error('[LLM] All models exhausted.\n  groq:x: rate limit (429)'));
 
@@ -1830,6 +1840,17 @@ describe('conversation-starters', () => {
       expect(refused.log.warn).toHaveBeenCalledTimes(1);
     });
 
+    test('a read that failed for a passing reason sets the ten-minute wait before the failure is said, so a log that cannot be written to does not leave the six-hour one', async () => {
+      const w = quietWorld();
+      w.channel.messages.fetch.mockRejectedValueOnce(new Error('socket hang up'));
+      w.log.warn.mockImplementation(() => { throw new Error('the log is full'); });
+      w.answers(starter());
+      await expect(w.runner.tick()).rejects.toThrow('the log is full');
+      w.log.warn.mockReset();
+      w.advance(STARTER_RETRY_MS);
+      expect(await w.runner.tick()).toBe('started');
+    });
+
     test('a send that Discord refuses is not counted, is said once, and the channel is left alone for an hour; then it is tried again', async () => {
       const w = quietWorld();
       w.channel.send.mockRejectedValue(discordError(50013));
@@ -1975,6 +1996,40 @@ describe('conversation-starters', () => {
         w.advance(3 * DAY + MINUTE);   // the limit has lifted, and the channel is still silent
         expect(await w.runner.tick()).toBe('post-failed');
         await expectRetryAfter(w, STARTER_RETRY_MS);
+      });
+
+      test('a try that comes a little late does not start the ladder over, not even once it has reached the pause after any other look', async () => {
+        const late = 5 * MINUTE;   // a turn of the timer and a model call, and more: but less than the ten minutes of grace
+        expect(late).toBeLessThan(STARTER_RETRY_MS);
+        const w = failingWorld();
+        expect(await w.runner.tick()).toBe('post-failed');
+        for (const minutes of [10, 20, 40, 80, 160, 320, 360, 360, 360]) {
+          w.advance(minutes * MINUTE - MINUTE);
+          expect(await w.runner.tick()).toBe('nothing-due');   // a minute early: not yet, however late the one before was
+          w.advance(MINUTE + late);
+          expect(await w.runner.tick()).toBe('post-failed');
+        }
+        expect(w.llm.chat).toHaveBeenCalledTimes(10);
+      });
+
+      test('a failure after a long quiet spell is a first one again: the run is over once its latest failure is older than a starter silence', async () => {
+        const w = failingWorld();
+        expect(await w.runner.tick()).toBe('post-failed');
+        await expectRetryAfter(w, STARTER_RETRY_MS);   // the second failure in a row: the wait after it would be twenty minutes
+        w.advance(DAY);                                 // and then nothing is tried for a day
+        expect(await w.runner.tick()).toBe('post-failed');
+        await expectRetryAfter(w, STARTER_RETRY_MS);   // ten minutes, not the forty of a third failure in a row
+      });
+
+      test.each([
+        ['is as old as it may be and still counts, so the wait after this one is the third step', 0, 2 * STARTER_RETRY_MS],
+        ['is a millisecond too old and is over, so the wait after this one is the first step again', 1, STARTER_RETRY_MS],
+      ])('a run whose latest failure %s', async (_what, extraMs, nextWait) => {
+        const w = failingWorld();
+        expect(await w.runner.tick()).toBe('post-failed');
+        w.advance(silenceMs + STARTER_RETRY_MS + extraMs);   // the starter silence and the grace for a late try: the edge of the run
+        expect(await w.runner.tick()).toBe('post-failed');
+        await expectRetryAfter(w, nextWait);
       });
 
       test('a look that chooses to say nothing keeps its six-hour pause, even for a channel whose last post failed', async () => {
@@ -2192,7 +2247,7 @@ describe('welcoming new members', () => {
     expect(w.runner.status().paused).toBe(false);
   });
 
-  test('a good answer ends the pause that failures had begun', async () => {
+  test('a good answer starts the doubling of the pause over, after the failures that had begun it', async () => {
     const w = greetingWorld();
     w.llm.chat.mockRejectedValueOnce(new Error('rate limit'));
     joins(w, '200000000000000071');

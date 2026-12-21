@@ -52,18 +52,21 @@ const isStarterChannel = (channel, guildId) => channel?.type === ChannelType.Gui
   && String(channel.guildId) === String(guildId)
   && typeof channel.messages?.fetch === 'function';
 
+/** When the last message of a channel or thread was made, from its id; null when it has none, or an id that is not one. */
+const lastMessageTime = (channel) => (SNOWFLAKE_SHAPE.test(String(channel.lastMessageId ?? '')) ? snowflakeTime(channel.lastMessageId) : null);
+
 /**
  * When a channel last had anything said in it, from the id of its last message (or when it was
  * made, if it has none), or later if one of its threads is newer: a message in a thread does not
  * count as the parent's last message. Null if unknown.
  */
 function lastActivityAt(channel) {
-  let latest = null;
-  if (SNOWFLAKE_SHAPE.test(String(channel.lastMessageId ?? ''))) latest = snowflakeTime(channel.lastMessageId);
-  else if (Number.isFinite(channel.createdTimestamp)) latest = channel.createdTimestamp;
+  let latest = lastMessageTime(channel);
+  if (latest === null && Number.isFinite(channel.createdTimestamp)) latest = channel.createdTimestamp;
   if (latest === null) return null;
   for (const thread of channel.threads?.cache?.values?.() ?? []) {
-    if (SNOWFLAKE_SHAPE.test(String(thread.lastMessageId ?? ''))) latest = Math.max(latest, snowflakeTime(thread.lastMessageId));
+    const threadAt = lastMessageTime(thread);
+    if (threadAt !== null) latest = Math.max(latest, threadAt);
   }
   return latest;
 }
