@@ -748,16 +748,19 @@ describe('/quiet', () => {
     expect(reply.content).toMatch(/does not hide your messages/);
   });
 
-  test('running it again opts back in', async () => {
+  test('running it again asks before opting back in, and changes nothing until it is answered', async () => {
     await run();
     const reply = await run();
-    expect(store.isOptedOut(USER)).toBe(false);
-    expect(reply.content).toMatch(/Welcome back/);
+    expect(store.isOptedOut(USER)).toBe(true);
+    expect(reply.content).toMatch(/Undo that\?/);
+    expect(reply.content).not.toMatch(/Welcome back/);
+    const ids = reply.components.flatMap((row) => row.toJSON().components).map((c) => c.custom_id);
+    expect(ids).toEqual([`quiet:v1:undo:${USER}`, `quiet:v1:stay:${USER}`]);
   });
 
   test('if it cannot be saved, says so rather than claiming success, and logs the cause', async () => {
     const err = new Error('disk full');
-    store.toggleOptOut = () => { throw err; };
+    store.setOptOut = () => { throw err; };
     const reply = await run();
     expect(reply.content).toMatch(/nothing was changed/);
     expect(reply.content).not.toMatch(/Understood/);

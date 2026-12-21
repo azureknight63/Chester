@@ -32,6 +32,7 @@ let handler;
 let out;       // everything written to the log, one string per call, objects included as they were given
 
 const asked = [];   // the intents the fake client was built with
+const scheduled = [];   // what chester.js handed node-cron: { expression, job }
 let withMemory = false;   // whether the bot is started with MEMORY=on (the tests of the privacy notice's listeners say so)
 
 function load() {
@@ -47,7 +48,8 @@ function load() {
     login() { return new Promise(() => {}); }
   }
   jest.doMock('discord.js', () => ({ ...jest.requireActual('discord.js'), Client: FakeClient }));
-  jest.doMock('node-cron', () => ({ schedule: () => ({ stop() {} }) }));
+  scheduled.length = 0;
+  jest.doMock('node-cron', () => ({ schedule: (expression, job) => { scheduled.push({ expression, job }); return { stop() {} }; } }));
   jest.doMock('../llm', () => ({ chat: jest.fn(), isAvailable: () => true, LLM_ERROR_CODES: {} }));
   // the statistics are written to a file a few seconds after a command is counted: not what is being tested
   jest.doMock('../analytics', () => new Proxy({}, { get: () => () => Promise.resolve() }));
@@ -305,6 +307,27 @@ describe('chester.js: buttons and menus on Chester\'s own replies', () => {
     expect(handleComponent).toHaveBeenCalledWith(interaction);
   });
 
+  test.each(['quiet', 'mymemory'])('a press of a control of /%s does not name the person in the log, as the command does not', async (name) => {
+    const handleComponent = jest.fn().mockResolvedValue(undefined);
+    const interaction = press(`${name}:v1:undo:1`, handleComponent, { client: { commands: new Map([[name, { execute: jest.fn(), handleComponent }]]) } });
+    await handler(interaction);
+    expect(handleComponent).toHaveBeenCalledWith(interaction);
+    expect(everythingLogged()).toMatch(/Someone in #general triggered an interaction/);
+    expect(everythingLogged()).not.toContain(interaction.user.tag);
+  });
+
+  test('a press of a control of a command about nobody\'s own data names the person, as before', async () => {
+    const interaction = press('library:v1:pick:pdf:1', jest.fn().mockResolvedValue(undefined));
+    await handler(interaction);
+    expect(everythingLogged()).toContain(`${interaction.user.tag} in #general triggered an interaction`);
+  });
+
+  test('the controls of /memory, /mymemory and /quiet are handled by the commands that made them', () => {
+    for (const name of ['memory', 'mymemory', 'quiet']) {
+      expect(typeof require(`../commands/${name}`).handleComponent).toBe('function');
+    }
+  });
+
   test('one without the version, or of a command that has no controls, is not handed to anything', async () => {
     const handleComponent = jest.fn();
     await handler(press('library:pick', handleComponent));
@@ -375,6 +398,36 @@ describe('chester.js: answering a mention pings nobody but the person answered',
     const { message } = mention('   ');
     await client.listeners('messageCreate')[0](message);
     expect(message.reply).toHaveBeenCalledWith(expect.objectContaining({ allowedMentions: { parse: [], repliedUser: true } }));
+  });
+});
+
+describe('chester.js: the daily quotation', () => {
+  test('the job is scheduled every 15 minutes (each channel is sent its own 06:00), and a failing run ends quietly', async () => {
+    const daily = scheduled.filter((s) => s.expression === require('../dailyQuotes').CRON_SCHEDULE);
+    expect(daily).toHaveLength(1);
+    expect(require('../dailyQuotes').CRON_SCHEDULE).toBe('*/15 * * * *');
+    expect(scheduled.some((s) => s.expression === '0 6 * * *')).toBe(false);   // the old once-a-day job, in the host's zone, is gone
+    client.isReady = () => true;
+    client.channels = { cache: new Map() };
+    await expect(Promise.resolve(daily[0].job())).resolves.not.toThrow();
+  });
+});
+
+describe('chester.js: with ENGAGEMENT=on, a member first seen after a restart reaches the greeter', () => {
+  afterEach(() => { delete process.env.ENGAGEMENT; jest.dontMock('../engagementRunner'); });
+
+  test('the "available" event is listened for and handed on with nothing known of before', () => {
+    process.env.ENGAGEMENT = 'on';
+    const onMemberUpdate = jest.fn();
+    jest.doMock('../engagementRunner', () => ({
+      createRunner: () => ({ onMessage() {}, onChannelDeleted() {}, onMemberAdd() {}, onMemberUpdate, start() {} }),
+      mentionTraffic: { begin: () => () => {} },
+    }));
+    load();
+    expect(client.listenerCount('guildMemberAvailable')).toBe(1);
+    const member = { id: '200000000000000001' };
+    client.emit('guildMemberAvailable', member);
+    expect(onMemberUpdate).toHaveBeenCalledWith(null, member);
   });
 });
 

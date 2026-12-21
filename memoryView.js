@@ -13,7 +13,7 @@
 const policy = require('./engagementPolicy');
 const { MAX_MESSAGE_CHARS, fit, privateReply } = require('./commandReply');
 
-const MORE_LINE_RESERVE = 60;     // room kept for the "...and N more" line
+const MORE_LINE_RESERVE = 60;     // room kept for the "...and N more" line, or for "Page 2 of 3."
 
 /**
  * The phrase for which entries a member's commands reach, to follow "that" ("everything he held that
@@ -52,8 +52,17 @@ const refusedText = (result, known = {}) => (Object.hasOwn(known, result.reason)
 
 const dayOf = (at) => new Date(at).toISOString().slice(0, 10);
 
+/**
+ * When an entry was kept, as Discord shows a date to each reader in their own calendar and language
+ * (`<t:1780315200:d>`), with the words around it as they were. Not a date: no date is shown.
+ */
+const dateOf = (at) => (Number.isFinite(at) ? `, <t:${Math.floor(at / 1000)}:d>` : '');
+
 /** One line: `id` (kind, date) text. */
-const entryLine = (e) => `\`${e.id}\` (${e.kind}, ${dayOf(e.at)}) ${e.text}`;
+const entryLine = (e) => `\`${e.id}\` (${e.kind}${dateOf(e.at)}) ${e.text}`;
+
+/** The same in plain text, for where Discord shows no markup (a suggestion, a menu): `id (kind, 2026-06-01) text`. */
+const entryLabel = (e) => `${e.id} (${e.kind}${Number.isFinite(e.at) ? `, ${dayOf(e.at)}` : ''}) ${e.text}`;
 
 /**
  * Entries as a list for a reply: as many whole entries as fit (leaving `reserve` characters for
@@ -64,17 +73,48 @@ const entryLine = (e) => `\`${e.id}\` (${e.kind}, ${dayOf(e.at)}) ${e.text}`;
  * @returns {string}
  */
 function formatEntries(entries, { reserve = 0 } = {}) {
-  const budget = MAX_MESSAGE_CHARS - reserve - MORE_LINE_RESERVE;
-  const lines = [];
-  let used = 0;
-  for (const entry of entries) {
-    const line = entryLine(entry);
-    if (used + line.length + 1 > budget) break;
-    lines.push(line);
-    used += line.length + 1;
-  }
+  const [first = []] = pagesOf(entries, { reserve });
+  const lines = first.map(entryLine);
   if (lines.length < entries.length) lines.push(`...and ${entries.length - lines.length} more not shown here.`);
   return lines.join('\n');
+}
+
+/**
+ * Entries cut into pages that each fit in a reply with `reserve` characters to spare and room for a
+ * "Page 2 of 3." line. The budget is measured on the lines as sent, date markup included, so a longer
+ * date does not push a page past what Discord takes. An entry too long for any page has a page of its own
+ * (and is cut by fit when it is sent).
+ * @returns {object[][]} at least one page (an empty one when there are no entries)
+ */
+function pagesOf(entries, { reserve = 0 } = {}) {
+  const budget = MAX_MESSAGE_CHARS - reserve - MORE_LINE_RESERVE;
+  const pages = [[]];
+  let used = 0;
+  for (const entry of entries) {
+    const size = entryLine(entry).length + 1;
+    const page = pages[pages.length - 1];
+    if (page.length > 0 && used + size > budget) {
+      pages.push([entry]);
+      used = size;
+    } else {
+      page.push(entry);
+      used += size;
+    }
+  }
+  return pages;
+}
+
+/**
+ * One page of entries as a reply's text: the lines, then "Page 2 of 3." when there is more than one.
+ * `page` is counted from 0 and brought within range (the list may have shrunk since it was shown).
+ * @returns {{ text: string, page: number, pages: number }}
+ */
+function pageText(entries, page, { reserve = 0 } = {}) {
+  const pages = pagesOf(entries, { reserve });
+  const at = Math.min(Math.max(0, Math.trunc(Number(page) || 0)), pages.length - 1);
+  const lines = pages[at].map(entryLine);
+  if (pages.length > 1) lines.push(`Page ${at + 1} of ${pages.length}.`);
+  return { text: lines.join('\n'), page: at, pages: pages.length };
 }
 
 const PLURALS = { summary: 'summaries', entry: 'entries' };
@@ -94,6 +134,9 @@ module.exports = {
   failedText,
   refusedText,
   entryLine,
+  entryLabel,
   formatEntries,
+  pagesOf,
+  pageText,
   countOf,
 };

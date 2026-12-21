@@ -310,6 +310,38 @@ describe('the store: member opt-out', () => {
     expect(s.isOptedOut(U1)).toBe(false);
   });
 
+  test('setOptOut sets it the way asked, whatever it was: a second call the same way changes nothing', () => {
+    const s = store();
+    expect(s.setOptOut(U1, false)).toBe(false);
+    expect(s.isOptedOut(U1)).toBe(false);
+    expect(s.setOptOut(U1, true)).toBe(true);
+    expect(s.setOptOut(U1, true)).toBe(true);
+    expect(s.isOptedOut(U1)).toBe(true);
+    expect(s.optOutCount()).toBe(1);                                  // not listed twice
+    expect(store().isOptedOut(U1)).toBe(true);                         // saved
+    expect(s.setOptOut(U1, false)).toBe(false);
+    expect(s.setOptOut(U1, false)).toBe(false);
+    expect(s.isOptedOut(U1)).toBe(false);
+    expect(store().isOptedOut(U1)).toBe(false);
+    expect(s.setOptOut(U2, true)).toBe(true);
+    expect(s.isOptedOut(U1)).toBe(false);                              // for that member only
+  });
+
+  test('setOptOut refuses what is not a member id, or not true or false, and changes nothing', () => {
+    const s = store();
+    expect(() => s.setOptOut('someone', true)).toThrow(TypeError);
+    for (const junk of [undefined, 'yes', 1, null]) {
+      expect(() => s.setOptOut(U1, junk)).toThrow(expect.objectContaining({ name: 'TypeError', code: ERROR_CODES.INPUT }));
+    }
+    expect(s.optOutCount()).toBe(0);
+  });
+
+  test('setOptOut that cannot be saved is undone and thrown', () => {
+    const s = createStore({ file: path.join(dir, 'no-such-folder', 'engagement.json'), log });
+    expect(() => s.setOptOut(U1, true)).toThrow(expect.objectContaining({ code: ERROR_CODES.SAVE }));
+    expect(s.isOptedOut(U1)).toBe(false);
+  });
+
   test('is remembered across a restart, for that member only', () => {
     store().toggleOptOut(U1);
     const again = store();

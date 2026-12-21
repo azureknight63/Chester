@@ -15,6 +15,7 @@ const engagementRunner = require('./engagementRunner');
 const memoryStore = require('./memoryStore');
 const memoryNotice = require('./memoryNotice');
 const { firstLine } = require('./engagementLog');
+const dailyQuotes = require('./dailyQuotes');
 
 /**
  * Environment-based Bot Credential Selection
@@ -235,12 +236,13 @@ discordClient.on(Events.InteractionCreate, async interaction => {
 	// A command run in a DM has no named channel, and a channel the bot has not cached has none either.
 	const unnamed = interaction.inGuild?.() ? 'an uncached channel' : 'a direct message';
 	const where = interaction.channel?.name ? `#${interaction.channel.name}` : unnamed;
-	const who = interaction.isChatInputCommand?.() && commandsThatDoNotNameThePerson.has(interaction.commandName)
-		? 'Someone' : interaction.user.tag;
-	console.log(`${who} in ${where} triggered an interaction.`);
 	// A button or menu on one of Chester's own replies. Its custom id starts with the command's name and a version
 	// ("library:v1:..."), and the command that made it handles it; the handler checks who may use it.
 	const owner = interaction.isMessageComponent?.() ? componentOwner(interaction) : null;
+	// A press of a control of /quiet or /mymemory is about the person's own data just as the command is.
+	const commandName = interaction.isChatInputCommand?.() ? interaction.commandName : owner?.name;
+	const who = commandsThatDoNotNameThePerson.has(commandName) ? 'Someone' : interaction.user.tag;
+	console.log(`${who} in ${where} triggered an interaction.`);
 	if (owner) {
 		try {
 			await owner.command.handleComponent(interaction);
@@ -303,6 +305,9 @@ if (engagementRun) {
 	discordClient.on(Events.ThreadDelete, (thread) => engagementRun.onChannelDeleted(thread));
 	discordClient.on(Events.GuildMemberAdd, (member) => engagementRun.onMemberAdd(member));
 	discordClient.on(Events.GuildMemberUpdate, (before, after) => engagementRun.onMemberUpdate(before, after));
+	// A member discord.js had not cached (after a restart, nearly all of them) is reported as "available" when they change,
+	// with nothing known of before: that is how someone who passes the screening after a restart is seen (see engagementGreeter.js).
+	discordClient.on(Events.GuildMemberAvailable, (member) => engagementRun.onMemberUpdate(null, member));
 }
 
 // The privacy notice for new members exists only with MEMORY=on: otherwise no listener is even attached.
@@ -457,51 +462,8 @@ cron.schedule('0 9 * * 1', async () => {
 }, { timezone: 'UTC' });
 
 // ---------------------------------------------------------------------------
-// Daily quote cron — fires at 06:00 EST every day
+// Daily quotation — at 06:00 in each registered channel's own time zone (see dailyQuotes.js).
+// The job looks every 15 minutes, which every time zone's offset is a multiple of.
 // ---------------------------------------------------------------------------
-cron.schedule('0 6 * * *', async () => {
-	try {
-		const quoteFilePath = 'quote_library.json';
-		const quoteData = await fsp.readFile(quoteFilePath, 'utf8');
-		const quotes = JSON.parse(quoteData);
-
-		// Add formatting to quotes
-		for (const [index, quote] of quotes.entries()) {
-			quotes[index].message = '## "' + quote.message;
-		}
-
-		console.log('Executing daily cron...');
-
-		const dailyData = await fsp.readFile('daily_list.json', 'utf8');
-		const daily_array = JSON.parse(dailyData);
-
-		for (const server in daily_array) {
-			for (const registeredChannel of daily_array[server]) {
-				try {
-					const channel = discordClient.channels.cache.get(registeredChannel);
-					if (!channel) {
-						console.warn(`Channel ${registeredChannel} not found`);
-						continue;
-					}
-
-					const quoteIndex = Math.floor(Math.random() * quotes.length);
-					const randomQuote = quotes[quoteIndex];
-					console.log(`QI ${quoteIndex}: ${randomQuote}`);
-
-					const quoteString = typeof randomQuote === 'object' ? JSON.stringify(randomQuote) : String(randomQuote);
-					const splitQuotes = splitMessageBySentence(quoteString);
-
-					for (const quoteMsg of splitQuotes) {
-						await channel.send(quoteMsg);
-					}
-
-					console.log(`Daily dispatched to ${server}: ${channel.name}`);
-				} catch (error) {
-					console.error(`Error sending daily quote to ${registeredChannel}:`, error);
-				}
-			}
-		}
-	} catch (error) {
-		console.error('Error in daily cron job:', error);
-	}
-});
+const dailyJob = dailyQuotes.createDailyJob({ client: discordClient });
+cron.schedule(dailyQuotes.CRON_SCHEDULE, () => dailyJob.run().catch((error) => console.error('[Daily] The daily job failed:', firstLine(error))));

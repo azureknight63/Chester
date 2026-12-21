@@ -38,6 +38,7 @@ const { ActionRowBuilder, ButtonBuilder, ButtonStyle, MessageFlags } = require('
 const engagement = require('./engagement');
 const memoryStore = require('./memoryStore');
 const { firstLine, createComplainer } = require('./engagementLog');
+const { RECENT_JOIN_DAYS, RECENT_JOIN_MS, CLOCK_SKEW_MS, joinedRecently } = require('./engagementJoins');
 
 const { TTL_DAYS, REMIND_DAYS, REMIND_MS } = memoryStore;
 
@@ -51,14 +52,8 @@ const MAX_NAME_CHARS = 50;               // the longest server name shown in a n
 const MAX_MESSAGE_CHARS = 2000;          // Discord's limit for a message
 const MAX_ATTEMPTS_KEPT = 5000;          // how many attempts this process remembers (the oldest are forgotten first)
 const SKIP_MS = 24 * 60 * 60_000;        // how long a reminder that could not be sent is left alone
-// How recently someone must have joined to be told when they are seen without knowing what came before (after a restart, discord.js
-// does not remember who was held back by the screening). Members are held back until they accept the rules, and a newcomer is
-// assumed to do that within a few days: three days covers a weekend away from the server and a restart or two. It is kept short
-// because it is also how far back a member who was already in the server when memory was switched on can be mistaken for a
-// newcomer (see the README): "a few days at most". This is a judgement, not something Discord says.
-const RECENT_JOIN_DAYS = 3;
-const RECENT_JOIN_MS = RECENT_JOIN_DAYS * 24 * 60 * 60_000;
-const CLOCK_SKEW_MS = 5 * 60_000;        // how far ahead of this machine's clock a join time may be, before it is not believed
+// How recently someone must have joined to be sent the notice when first seen after a restart: RECENT_JOIN_DAYS, with the
+// reasons for it, in engagementJoins.js (the greeter uses the same window).
 const SKIPPED_OUTCOMES = new Set(['no-server', 'not-needed', 'unavailable']);   // what makes a reminder wait: nothing changes by looking again soon
 const DM_CLOSED = 50007;                 // Discord: "Cannot send messages to this user"
 const UNKNOWN_MEMBER = 10007;            // Discord: "Unknown Member" (they have left)
@@ -69,7 +64,7 @@ const UNKNOWN_MEMBER = 10007;            // Discord: "Unknown Member" (they have
  * cannot drift apart.
  */
 const ADMIN_NOTE = `Every member who joins from now on is sent a private message (a direct message) that explains this and offers \`/mymemory\`, \`/forgetme\` and \`/quiet\`, and again every ${REMIND_DAYS} days unless they press its "${STOP_LABEL}" button. `
-  + 'People whose messages are closed to bots do not get it, and nor do the people who are already in the server, so tell them yourself. '
+  + `People whose messages are closed to bots do not get it, and nor do the people already in the server (except someone who joined in the last ${RECENT_JOIN_DAYS} days and is first seen after a restart without having had it), so tell them yourself. `
   + 'Members can opt out at any time: `/quiet` (he remembers nothing about them, and never reacts to, replies to or welcomes them on his own), `/forgetme` (deletes everything he holds from them) and `/mymemory` (to see what he holds and delete it piece by piece).';
 const ADMIN_STATUS_NOTE = `New members are sent a private message about this, and a reminder every ${REMIND_DAYS} days.`;
 
@@ -230,16 +225,7 @@ function createNotifier({
   /** Whether notices are wanted for this member now: both switches are on and they have not opted out. */
   const wanted = (guildId, userId) => enabled() && memory.isOn(guildId) && !isOptedOut(userId);
 
-  /**
-   * Whether Discord's time for when they joined says they are new. Nothing else is asked of the clock, so a member whose join
-   * time is not known (a partial member has none) is not new, and nor is one whose time is further ahead than a clock could be out.
-   */
-  function joinedRecently(member) {
-    const joined = member.joinedTimestamp;
-    if (!Number.isFinite(joined)) return false;
-    const age = now() - joined;
-    return age >= -CLOCK_SKEW_MS && age <= RECENT_JOIN_MS;
-  }
+  // (whether they joined recently: joinedRecently, from engagementJoins.js, which the greeter uses too)
 
   /**
    * Queues a member's notice if one is due. The one way in for every kind of member (a join, a pass of the screening, a member seen
@@ -250,7 +236,7 @@ function createNotifier({
   function queueIfDue(member, { seenLate = false } = {}) {
     try {
       if (!enabled() || !member?.id || member.user?.bot || member.pending) return;
-      if (seenLate && !joinedRecently(member)) return;
+      if (seenLate && !joinedRecently(member, now())) return;
       const guildId = String(member.guild?.id ?? member.guildId ?? '');
       const userId = String(member.id);
       if (!memory.isOn(guildId) || isOptedOut(userId)) return;
@@ -405,6 +391,7 @@ module.exports = {
   STOP_LABEL,
   RECENT_JOIN_DAYS,
   RECENT_JOIN_MS,
+  CLOCK_SKEW_MS,
   SEND_GAP_MS,
   REMIND_CHECK_MS,
   REMIND_BATCH,
@@ -417,6 +404,7 @@ module.exports = {
   NOTHING_TO_STOP_TEXT,
   NOTHING_TO_STOP_OPTED_OUT_TEXT,
   NOT_STOPPED_TEXT,
+  joinedRecently,
   serverLabel,
   noticeText,
   noticePayload,

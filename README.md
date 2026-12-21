@@ -3,6 +3,10 @@
 I am a bot who can provide users with random quotes on demand or daily in addition 
 to my capacity as a LLM chat agent with GK Chesterton's personality. 
 
+(`/daily` registers a channel for a quotation every morning at 6 o'clock, in the time zone given with its
+`timezone` option, America/New_York by default; running it again in that channel stops them. The list,
+and the last day each channel was sent one, is kept in `daily_list.json`; see `dailyQuotes.js`.)
+
 I'm designed to answer queries and engage in conversation. 
 As a chat bot I am trained on GK Chesterton's writings and teachings and aim to 
 provide helpful and insightful answers to the questions and discussions my users 
@@ -160,7 +164,7 @@ mistyped `--dry-run` cannot start a real run.
 | `/engage level <off\|quiet\|friendly\|lively>` | How much he joins in (below) |
 | `/engage channel add [channel]` / `remove [channel]` | The channels where he may join in. **Nowhere else**, and age-restricted channels never. A thread counts as its channel. Default: the current channel |
 | `/engage greet enabled:<True\|False> [channel]` | Welcome new members (its own switch, independent of the level), in the channel named, else the one chosen before, else the system channel |
-| `/engage hours [timezone] [start] [end]` | Quiet hours in the server's time zone (default 22:00-08:00 UTC). Same start and end means none |
+| `/engage hours [timezone] [start] [end]` | Quiet hours in the server's time zone (default 22:00-08:00 UTC; zone names are suggested as you type). Same start and end means none |
 | `/engage status` | Current settings and what he has done in the last 24 hours |
 
 | Level | What he does |
@@ -227,8 +231,10 @@ hours. If the welcome channel is deleted, greetings stay on but have no channel 
 them is kept or logged), after checking that they are a person, have not opted out with `/quiet`, are not
 still going through the server's membership screening (they are welcomed when they pass it), have not been
 quarantined by AutoMod or timed out by a moderator, and have not been welcomed in the last 24 hours (so that
-leaving and rejoining does not earn another welcome; his memory of this is their id and the time, in memory
-only, and it is forgotten on a restart).
+leaving and rejoining does not earn another welcome). His record of who was welcomed is their id and the
+time, written down just before the welcome is posted (and taken back if posting fails); when the settings
+are kept on disk it is kept too, beside them in `engagement.welcomed.json`, for a little over three days and
+for 20,000 welcomes at most, so that it outlasts a restart.
 
 *What is said.* Joins are gathered for two minutes and then welcomed together, in **one** message:
 *"Welcome @a, @b and @c! ..."*, followed by a sentence or two in Chesterton's voice. Only the newcomers
@@ -249,8 +255,16 @@ is an hour old.
 the model has answered**, which can take a while: if a member has opted out or left, been quarantined or
 timed out, or been welcomed already, or greetings were switched off, or the channel is no longer usable (it
 is complained about in the log once an hour), they are left out, and nothing is posted if no one who could be
-named is left. A restart forgets the waiting list (up to two minutes of joins), and someone who passes
-screening after a restart, before the bot has seen them again, is not welcomed.
+named is left. A restart forgets the waiting list (up to two minutes of joins).
+
+*After a restart.* discord.js does not remember who was still going through the membership screening, so
+someone who passes it after a restart is seen with nothing known of before. Such a member is welcomed, by
+the same rules and limits as everyone else, only if they joined within the last 3 days (the privacy notice's
+window, `RECENT_JOIN_DAYS` in `engagementJoins.js`), joined after the record of welcomes began to be kept, and
+are not in it: so nobody is welcomed twice, and a member who merely gets a new role or nickname is never
+taken for a newcomer. With `ENGAGEMENT_FILE=off`, or while that record cannot be read or written, there is
+no such late welcome at all (a missed welcome is better than a second one), and members who joined before
+the first start with this version are not welcomed late either.
 
 **Mentions come first.** Unprompted work uses only the fast providers (Groq, Cerebras), never OpenRouter and
 never a model that is resting. He counts a mention from the moment he notices it until its reply is sent,
@@ -272,7 +286,7 @@ still happen.
 
 **Members can opt out.** Anyone can run `/quiet`: from then on, in every server, Chester will not react
 to, reply to or greet them on his own, and their messages are dropped before anything is sent to an AI
-model for that purpose. Running it again undoes it. It does not change what happens when someone
+model for that purpose. Running it again offers to undo it, with a button only they can press (for a minute). It does not change what happens when someone
 mentions him: to answer, he reads the recent messages in that channel, as he always has, and `/quiet`
 says so. It also means "remember nothing about me": see [Memory](#memory) below.
 
@@ -281,7 +295,9 @@ moves it, and `ENGAGEMENT_FILE=off` keeps everything in memory, which is for tes
 both say so when that is the case, since nothing would outlast a restart; if you point `ENGAGEMENT_FILE`,
 or `LLM_HEALTH_FILE`, at a place inside the repository, add it to `.gitignore` yourself) holds each server's
 level, channel ids, greeting channel and quiet hours, plus the user ids of members who ran `/quiet`. It
-never holds message text. A blank `ENGAGEMENT_FILE` means the default file, not "off".
+never holds message text. A blank `ENGAGEMENT_FILE` means the default file, not "off". Beside it,
+`engagement.welcomed.json` holds the record of welcomes above (server id, member id and time, for a little
+over three days); git-ignore it as you do `engagement.json`.
 
 **If the file goes wrong.** Settings, above all opt-outs, are never silently overwritten:
 
@@ -337,18 +353,18 @@ Discord refuses the login and the bot stays down (the log says why). `npm run ch
 | --- | --- |
 | `/memory enable enabled:<True\|False>` | Let him keep memories for this server, or stop him (what he holds stays until it expires or is cleared). |
 | `/memory status` | Whether memory is on here, how many notes, facts and summaries he holds, and whether the files are healthy. |
-| `/memory view` | The server notes and summaries he holds, with an id for each. Members' own facts are shown only to them (but `/memory clear` deletes those too). |
-| `/memory remove id:<id>` | Delete one server note or summary by its id. A member's own fact is not picked out this way: it goes with `/memory clear`, or the member deletes it (the memory store itself refuses it, so no command can get around that). |
-| `/memory clear` | Delete everything he holds for this server (the on/off setting is kept). |
+| `/memory view` | The server notes and summaries he holds, with an id and a date for each, a page at a time (Previous and Next, for ten minutes, for the admin who asked). Members' own facts are shown only to them (but `/memory clear` deletes those too). |
+| `/memory remove id:<id>` | Delete one server note or summary by its id (the ids are suggested as you type, to admins only). A member's own fact is not picked out this way: it goes with `/memory clear`, or the member deletes it (the memory store itself refuses it, so no command can get around that). |
+| `/memory clear` | Delete everything he holds for this server (the on/off setting is kept). It asks first: nothing is deleted until the admin who ran it presses "Clear everything" within a minute, and Manage Server is checked again then. |
 
 **Members are in charge of what is about them.** Anyone can use, in any server:
 
 | Command | What it does |
 | --- | --- |
-| `/mymemory list` | Everything he holds in this server that came from you, or from a chat you were in, with an id for each. |
+| `/mymemory list` | Everything he holds in this server that came from you, or from a chat you were in, with an id and a date for each, and a menu to delete one of them (yours only, for ten minutes). |
 | `/mymemory forget id:<id>` | Delete one of them. You cannot delete what is not in your list, and the reply does not say whether it exists. |
 | `/forgetme` | Delete everything he holds that came from you or from chats you were in, **in every server**. |
-| `/quiet` | As before, and now also: he stores nothing new about you, and the same things are deleted, in every server. Running it again turns the opt-out off but does not bring anything back. |
+| `/quiet` | As before, and now also: he stores nothing new about you, and the same things are deleted, in every server. Running it again asks, with a button, whether to turn the opt-out off; that does not bring anything back. |
 
 `/mymemory` and `/forgetme` work even when memory is switched off, so nobody is ever locked out of removing
 their own data. `/forgetme` (not `/mymemory`) has the five-second pause between uses that `/quiet` has,
@@ -376,7 +392,7 @@ told all of this when they run `/memory enable`, and `/memory status` repeats it
   them passes it, discord.js reports it with nothing known of what came before. Such a member is treated as
   new, and sent the notice through the same queue and the same checks as any other, only if they have no
   notice record in that server, are not a bot, and joined at most 3 days ago (`RECENT_JOIN_DAYS` in
-  `memoryNotice.js`: a newcomer is assumed to accept the rules within a few days, and the window is also how
+  `engagementJoins.js`: a newcomer is assumed to accept the rules within a few days, and the window is also how
   far back a mistake can reach). A member whose join time Discord did not give is not told. Discord reports
   every role and nickname change of every member the same way, so the same test decides those: a
   long-standing member who is given a role is never told, nothing is logged for them, and nobody is told
