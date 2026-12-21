@@ -8,15 +8,15 @@
  */
 
 const {
-	SlashCommandBuilder, PermissionFlagsBits, ChannelType, InteractionContextType, MessageFlags, channelMention,
+	SlashCommandBuilder, PermissionFlagsBits, ChannelType, InteractionContextType, channelMention,
 } = require('discord.js');
 const engagement = require('../engagement');
 const policy = require('../engagementPolicy');
+const { replyPrivately, answerPrivately, dispatch } = require('../commandReply');
 
 const TEXT_CHANNELS = [ChannelType.GuildText, ChannelType.GuildAnnouncement];
 const MAX_TIMEZONE_LENGTH = 64;   // the longest IANA names are about 30 characters
-const MAX_REPLY_LENGTH = 2000;    // Discord refuses a longer message outright
-const MAX_CHANNELS_LISTED = 25;   // keeps a full list (50) plus every note inside MAX_REPLY_LENGTH
+const MAX_CHANNELS_LISTED = 25;   // keeps a full list (50) plus every note inside a Discord message (see commandReply.js)
 
 const BEHAVIOUR_NAMES = {
 	react: 'emoji reactions',
@@ -159,14 +159,6 @@ const usageText = (usage) => [
 	policy.plural(usage.start, 'conversation-starter'),
 ].join(', ');
 
-/** A reply that fits in a Discord message: cut at a line break, never mid-way through a channel link. */
-function fitReply(text) {
-	if (text.length <= MAX_REPLY_LENGTH) return text;
-	const room = text.slice(0, MAX_REPLY_LENGTH - 2);
-	const lineBreak = room.lastIndexOf('\n');
-	return `${(lineBreak > 0 ? room.slice(0, lineBreak) : room).trimEnd()}\n…`;
-}
-
 const greetingText = ({ on, channel }) => (on ? `on, in ${channel ? channelMention(channel) : 'no channel yet'}` : 'off');
 
 /**
@@ -286,32 +278,20 @@ function failureText(err) {
 module.exports = {
 	data,
 	async execute(interaction) {
-		const reply = (content) => interaction.reply({
-			content: fitReply(content),
-			flags: MessageFlags.Ephemeral,
-			allowedMentions: { parse: [] },   // channel links render, nobody is pinged
-		});
-
-		if (!interaction.inCachedGuild()) return reply('This works only inside a server.');
+		if (!interaction.inCachedGuild()) return replyPrivately(interaction, 'This works only inside a server.');
 		// The command is hidden from people without Manage Server, but server admins can
 		// change that in Integrations, so check again here.
 		if (!interaction.memberPermissions?.has(PermissionFlagsBits.ManageGuild)) {
-			return reply('You need the Manage Server permission to change how Chester behaves.');
+			return replyPrivately(interaction, 'You need the Manage Server permission to change how Chester behaves.');
 		}
 
-		let content;
-		try {
+		return answerPrivately(interaction, () => {
 			const group = interaction.options.getSubcommandGroup(false);
 			const sub = interaction.options.getSubcommand();
-			const handler = HANDLERS.get(group ? `${group} ${sub}` : sub);
-			content = handler
-				? await handler({ interaction, store: engagement.getStore(), guildId: interaction.guildId })
-				: 'I do not know that subcommand.';
-		} catch (err) {
+			return dispatch(HANDLERS, group ? `${group} ${sub}` : sub, () => ({ interaction, store: engagement.getStore(), guildId: interaction.guildId }));
+		}, (err) => {
 			if (err?.code !== engagement.ERROR_CODES.INPUT) console.error('[Engagement] /engage failed:', err);   // a bug, or the disk
-			content = failureText(err);
-		}
-		// Outside the try: a failure to send the reply must not be reported as a failure to save.
-		return reply(content);
+			return failureText(err);
+		});
 	},
 };

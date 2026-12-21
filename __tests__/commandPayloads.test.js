@@ -2299,10 +2299,10 @@ describe('whoever asks, whatever happens, a reply is private and pings nobody', 
 });
 
 describe('what memoryView still offers the commands', () => {
-  test('exactly these names, so that nothing that used them breaks', () => {
+  test('every name it had before, and the two failure-text helpers it gained', () => {
     expect(Object.keys(view).sort()).toEqual([
       'ADMIN_CANNOT_REMOVE', 'CANNOT_CHANGE', 'CANNOT_READ', 'CAME_FROM_YOU', 'MAX_MESSAGE_CHARS', 'NAMED_ONLY',
-      'countOf', 'entryLine', 'fit', 'formatEntries', 'privateReply',
+      'countOf', 'entryLine', 'failedText', 'fit', 'formatEntries', 'privateReply', 'refusedText',
     ].sort());
   });
 
