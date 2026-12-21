@@ -189,6 +189,10 @@ const CASES = {
     return memCmd({ sub: 'clear' });
   },
   'memory: unknown subcommand': () => memCmd({ sub: 'nonsense' }),
+  'memory: an unknown subcommand is answered without touching the store': () => {
+    jest.spyOn(memoryStore, 'getMemory').mockImplementation(boom);
+    return memCmd({ sub: 'nonsense' });
+  },
   'memory: status fails': () => { const m = useMemory({ counts: jest.fn(boom) }); return memCmd({ sub: 'status' }, { memory: m }); },
   'memory: view fails': () => { const m = useMemory({ list: jest.fn(boom) }); return memCmd({ sub: 'view' }, { memory: m }); },
   'memory: enable fails': () => { const m = useMemory({ setOn: jest.fn(boom) }); return memCmd({ sub: 'enable', options: { enabled: true } }, { memory: m }); },
@@ -218,6 +222,10 @@ const CASES = {
   'mymemory: forget, refusal for a reason that is not special here': () => { const m = useMemory({ removeOwn: jest.fn(() => ({ ok: false, reason: 'not-allowed' })) }); return mineCmd({ sub: 'forget', options: { id: 'abcd1234' } }, { memory: m }); },
   'mymemory: forget, refusal without a reason': () => { const m = useMemory({ removeOwn: jest.fn(() => ({ ok: false })) }); return mineCmd({ sub: 'forget', options: { id: 'abcd1234' } }, { memory: m }); },
   'mymemory: unknown subcommand': () => mineCmd({ sub: 'nonsense' }),
+  'mymemory: an unknown subcommand is answered without touching the store': () => {
+    jest.spyOn(memoryStore, 'getMemory').mockImplementation(boom);
+    return mineCmd({ sub: 'nonsense' });
+  },
   'mymemory: list fails': () => { const m = useMemory({ list: jest.fn(boom) }); return mineCmd({ sub: 'list' }, { memory: m }); },
   'mymemory: forget fails': () => { const m = useMemory({ removeOwn: jest.fn(boom) }); return mineCmd({ sub: 'forget', options: { id: 'abcd1234' } }, { memory: m }); },
   'mymemory: the subcommand cannot be read': () => mineCmd({ sub: 'list', subcommandThrows: true }),
@@ -460,6 +468,14 @@ const CASES = {
     return engageCmd({ sub: 'level', options: { level: 'quiet' } });
   },
   'engage: an unknown subcommand': () => engageCmd({ sub: 'nonsense' }),
+  'engage: an unknown subcommand is answered without touching the store': () => {
+    jest.spyOn(engagement, 'getStore').mockImplementation(boom);
+    return engageCmd({ sub: 'nonsense' });
+  },
+  'engage: the store itself cannot be reached': () => {
+    jest.spyOn(engagement, 'getStore').mockImplementation(boom);
+    return engageCmd({ sub: 'status' });
+  },
   'engage: the subcommand cannot be read': () => engageCmd({ sub: 'status', subcommandThrows: true }),
   'engage: the reply cannot be sent': () => engageCmd({ sub: 'level', options: { level: 'quiet' }, replyFails: true }),
   'engage: the reply cannot be sent after a failure': () => {
@@ -872,6 +888,12 @@ const EXPECTED = {
     rejected: null,
     logged: [],
   },
+  'memory: an unknown subcommand is answered without touching the store': {
+    replies: [{ content: 'I do not know that subcommand.', flags: 64, allowedMentions: { parse: [] } }],
+    replyCalls: 1,
+    rejected: null,
+    logged: [],
+  },
   'memory: status fails': {
     replies: [
       {
@@ -1122,6 +1144,12 @@ const EXPECTED = {
     asked: { removeOwn: [['111111111111111111', '555555555555555555', 'abcd1234']] },
   },
   'mymemory: unknown subcommand': {
+    replies: [{ content: 'I do not know that subcommand.', flags: 64, allowedMentions: { parse: [] } }],
+    replyCalls: 1,
+    rejected: null,
+    logged: [],
+  },
+  'mymemory: an unknown subcommand is answered without touching the store': {
     replies: [{ content: 'I do not know that subcommand.', flags: 64, allowedMentions: { parse: [] } }],
     replyCalls: 1,
     rejected: null,
@@ -2134,6 +2162,24 @@ const EXPECTED = {
     replyCalls: 1,
     rejected: null,
     logged: [],
+  },
+  'engage: an unknown subcommand is answered without touching the store': {
+    replies: [{ content: 'I do not know that subcommand.', flags: 64, allowedMentions: { parse: [] } }],
+    replyCalls: 1,
+    rejected: null,
+    logged: [],
+  },
+  'engage: the store itself cannot be reached': {
+    replies: [
+      {
+        content: 'Sorry, something went wrong on my side. Please try again later.',
+        flags: 64,
+        allowedMentions: { parse: [] },
+      },
+    ],
+    replyCalls: 1,
+    rejected: null,
+    logged: [['[Engagement] /engage failed:', 'Error: boom']],
   },
   'engage: the subcommand cannot be read': {
     replies: [
