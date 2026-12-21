@@ -132,16 +132,25 @@ Discord refuses the login and the bot stays down (the log says why).
 
 **Registering the commands.** Discord offers a command only after it is registered: run
 `node deploy-commands.js` once, and again whenever a command's options change **or you change `ENGAGEMENT`
-or `MEMORY`**. It reads the application id and token from `config.json` (git-ignored) and the two switches
-from `.env`, the way the bot does, and it replaces the whole set of global commands with the ones the
-switches allow: `/engage` with `ENGAGEMENT=on`, `/memory` with `MEMORY=on`, `/quiet` with either (it is the
-opt-out from both), and every other command always, including `/mymemory` and `/forgetme`, which work
-whatever the switches say so that nobody is locked out of their own data. Before it sends anything it prints
-what it publishes and what it holds back. Because it replaces the whole set, a command whose switch you have
-turned off is removed from every server by simply running it again. Two options:
+or `MEMORY`**. It reads the application id and token from `config.json` (git-ignored), and the two switches
+from the shell environment and from the `.env` **beside `deploy-commands.js`** (a variable already set in
+the shell wins over the `.env`). The bot, by contrast, loads the `.env` of the folder it is **started from**,
+so run both from the app folder, or they can see different switches. It replaces the whole set of global
+commands with the ones the switches allow: `/engage` with `ENGAGEMENT=on`, `/quiet` with either (it is the
+opt-out from both), and every other command always, including `/memory`, `/mymemory` and `/forgetme`. Those
+three work whatever the switches say: memory files stay on disk for up to 90 days after `MEMORY` is switched
+off, so members must still be able to see and delete their own data, and an admin to view, remove and clear
+what is left and to switch a server's memory off. A command file that `commandSet.js` does not list is held
+back (nobody has said whether it needs a switch) until it is listed there, or `--all` is given. Before it
+sends anything it prints what it publishes and what it holds back. Because it replaces the whole set, a
+command whose switch you have turned off is removed from every server by simply running it again. For the
+same reason a real run that finds no `.env` and neither switch in the shell is refused (it would read both
+as off and remove `/engage` and `/quiet` from every server): run it from the app folder, set `ENGAGEMENT`
+and `MEMORY` in the shell, or pass `--all`. Two options:
 `node deploy-commands.js --dry-run` prints that list and stops (it reads no `config.json` and makes no
-network call, so it works on any machine), and `--all` publishes every command whatever the switches say.
-Any other option is refused rather than ignored, so a mistyped `--dry-run` cannot start a real run.
+network call, so it works on any machine; with no `.env` it prints a note instead of refusing), and `--all`
+publishes every command whatever the switches say. Any other option is refused rather than ignored, so a
+mistyped `--dry-run` cannot start a real run.
 
 **2. The server switch (each server's admin).** Every server starts at level `off`. People with the
 *Manage Server* permission use `/engage` (replies are private to them):
