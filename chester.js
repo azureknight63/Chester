@@ -2,7 +2,7 @@ const fs = require('node:fs');
 const fsp = require('node:fs').promises;
 const path = require('node:path');
 require('dotenv').config();
-const { Client, Events, GatewayIntentBits, Collection, SlashCommandBuilder } = require('discord.js');
+const { Client, Events, GatewayIntentBits, Collection, SlashCommandBuilder, MessageFlags, time, TimestampStyles } = require('discord.js');
 const {
 	cleanMessageContent,
 	splitMessageBySentence,
@@ -63,13 +63,29 @@ const commandsWithDelays = [
 // a record of who opted out, or who asked to be forgotten, is the thing those commands exist to avoid keeping.
 const commandsThatDoNotNameThePerson = new Set(['quiet', 'forgetme', 'mymemory']);
 
+// How long, in seconds, a command in commandsWithDelays waits before the same person may run one again (see updateTimers).
+const COMMAND_DELAY_SECONDS = 5;
+
+// What a person is told, privately, when a command fails or comes too soon.
+const COMMAND_FAILED_TEXT = 'Dear me, something went amiss while I was seeing to that. Please try again in a moment.';
+const tooSoonText = (readyAt) => 'One moment, if you please: you must wait a few seconds before using this command again. '
+	+ `You may try again ${time(readyAt, TimestampStyles.RelativeTime)}.`;
+
+/** A reply only the person who asked can see, and that cannot ping anyone. */
+const privateReply = (content) => ({ content, flags: MessageFlags.Ephemeral, allowedMentions: { parse: [] } });
+
+// What Chester writes when he is mentioned comes from a model: it may name @everyone, a role or a person, and none of
+// that may ping anybody. Only the person he is answering is notified, by the reply itself, as always.
+const ANSWER_MENTIONS = Object.freeze({ parse: [], repliedUser: true });
+const answer = (content) => ({ content, allowedMentions: ANSWER_MENTIONS });
+
 function updateTimers() {
 	/*
 	* Every time a command is received, update all timer entries, removing those which have expired
 	*/
 	//console.log('Updating timers...');
 	const currentTime = Math.floor(Date.now() / 1000);
-	const expirationThreshold = 5; // number of seconds required to have expired before the user is removed from the list
+	const expirationThreshold = COMMAND_DELAY_SECONDS; // number of seconds required to have expired before the user is removed from the list
 	for (const [user, timestamp] of Object.entries(userTimers)) {
 		if ((currentTime - timestamp) > expirationThreshold) {
 			delete userTimers[user]; // this user's time has expired, so take them off the list, allowing them to use the command again
@@ -170,7 +186,7 @@ const logRefusedReply = (error) => console.error('[Discord] Discord refused a re
 
 /** Tell the person a command failed. It never throws: it runs inside a catch, where the interaction may be what failed. */
 async function sayCommandFailed(interaction) {
-	const reply = { content: 'There was an error while executing this command!', ephemeral: true };
+	const reply = privateReply(COMMAND_FAILED_TEXT);
 	try {
 		if (interaction.replied || interaction.deferred) {
 			await interaction.followUp(reply);
@@ -180,6 +196,16 @@ async function sayCommandFailed(interaction) {
 	} catch (error) {
 		logRefusedReply(error);
 	}
+}
+
+/**
+ * The command whose button or menu this is ("library:v1:..." is /library's), if it handles its own controls.
+ * @returns {{name: string, command: object}|null}  only the name is ever logged: the rest of a custom id may hold a user id
+ */
+function componentOwner(interaction) {
+	const match = /^([a-z0-9_-]{1,32}):v\d+:/.exec(String(interaction.customId ?? ''));
+	const command = match ? interaction.client?.commands?.get(match[1]) : null;
+	return typeof command?.handleComponent === 'function' ? { name: match[1], command } : null;
 }
 
 discordClient.on(Events.InteractionCreate, async interaction => {
@@ -193,12 +219,37 @@ discordClient.on(Events.InteractionCreate, async interaction => {
 		}
 		return;
 	}
+	// The suggestions for an option as it is typed (one interaction per keystroke): not logged, and answered with
+	// nothing if the command cannot answer, since Discord shows an error to someone left waiting.
+	if (interaction.isAutocomplete?.()) {
+		const command = interaction.client.commands.get(interaction.commandName);
+		try {
+			if (!command?.autocomplete) throw new Error(`/${interaction.commandName} offers no suggestions`);
+			await command.autocomplete(interaction);
+		} catch (error) {
+			console.error(`[Discord] The suggestions for /${interaction.commandName} failed:`, firstLine(error));
+			if (!interaction.responded) await interaction.respond([]).catch(logRefusedReply);
+		}
+		return;
+	}
 	// A command run in a DM has no named channel, and a channel the bot has not cached has none either.
 	const unnamed = interaction.inGuild?.() ? 'an uncached channel' : 'a direct message';
 	const where = interaction.channel?.name ? `#${interaction.channel.name}` : unnamed;
 	const who = interaction.isChatInputCommand?.() && commandsThatDoNotNameThePerson.has(interaction.commandName)
 		? 'Someone' : interaction.user.tag;
 	console.log(`${who} in ${where} triggered an interaction.`);
+	// A button or menu on one of Chester's own replies. Its custom id starts with the command's name and a version
+	// ("library:v1:..."), and the command that made it handles it; the handler checks who may use it.
+	const owner = interaction.isMessageComponent?.() ? componentOwner(interaction) : null;
+	if (owner) {
+		try {
+			await owner.command.handleComponent(interaction);
+		} catch (error) {
+			console.error(`A control of /${owner.name} failed:`, firstLine(error));
+			await sayCommandFailed(interaction);
+		}
+		return;
+	}
 	if (interaction.isChatInputCommand()) {
 		const command = interaction.client.commands.get(interaction.commandName);
 		if (!command) {
@@ -213,7 +264,7 @@ discordClient.on(Events.InteractionCreate, async interaction => {
 				userTimers[userID] = Math.floor(Date.now() / 1000); // add user to the userTimers delay list
 				user_ready_for_command = true;
 			} else {
-				await interaction.reply({ content: 'Sorry, but you must wait a few seconds before using this command again.', ephemeral: true }).catch(logRefusedReply);
+				await interaction.reply(privateReply(tooSoonText(userTimers[userID] + COMMAND_DELAY_SECONDS + 1))).catch(logRefusedReply);
 			}
 		} else {
 			user_ready_for_command = true;
@@ -318,7 +369,7 @@ discordClient.on('messageCreate', async (message) => {
 
 			// Validate before doing any work.
 			if (!message.content.trim()) {
-				await message.reply("I'm not sure what you meant to say. Could you please try again?");
+				await message.reply(answer("I'm not sure what you meant to say. Could you please try again?"));
 				return;
 			}
 
@@ -334,7 +385,7 @@ discordClient.on('messageCreate', async (message) => {
 			// Send placeholder message
 			let placeholderMessage;
 			try {
-				placeholderMessage = await message.reply("*Chester is thinking...*");
+				placeholderMessage = await message.reply(answer('*Chester is thinking…*'));
 			} catch (error) {
 				console.error('Error sending placeholder message: ' + error);
 				return;
@@ -346,10 +397,10 @@ discordClient.on('messageCreate', async (message) => {
 			} catch (error) {
 				console.error('Error conversing with LLM: ' + error);
 				try {
-					await placeholderMessage.edit("My apologies, but I'm a bit confused with what you were saying. Would you mind trying again?");
+					await placeholderMessage.edit(answer("My apologies, but I'm a bit confused with what you were saying. Would you mind trying again?"));
 				} catch (editError) {
 					console.error('Error editing placeholder message: ' + editError);
-					await message.reply("My apologies, but I'm a bit confused with what you were saying. Would you mind trying again?");
+					await message.reply(answer("My apologies, but I'm a bit confused with what you were saying. Would you mind trying again?"));
 				}
 				return;
 			}
@@ -362,15 +413,15 @@ discordClient.on('messageCreate', async (message) => {
 			// Replace the placeholder with the first response message
 			if (splitMessages.length > 0) {
 				try {
-					await placeholderMessage.edit(splitMessages[0]);
+					await placeholderMessage.edit(answer(splitMessages[0]));
 				} catch (editError) {
 					console.error('Error editing placeholder message: ' + editError);
-					await message.reply(splitMessages[0]);
+					await message.reply(answer(splitMessages[0]));
 				}
 
 				// Send any additional messages if the response was split
 				for (let i = 1; i < splitMessages.length; i++) {
-					await message.reply(splitMessages[i]);
+					await message.reply(answer(splitMessages[i]));
 				}
 			}
 		}
