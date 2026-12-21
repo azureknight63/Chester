@@ -209,8 +209,8 @@ const limits = require('../engagementLimits');
 const trafficModule = require('../engagementTraffic');
 const backoffModule = require('../engagementBackoff');
 const channelModule = require('../engagementChannel');
-const { createRunnerState } = require('../engagementRunnerState');
-const { createOutcomes } = require('../engagementOutcomes');
+const { createRunnerState, newChannelEntry } = require('../engagementRunnerState');
+const { createOutcomes, isChannelRefusal } = require('../engagementOutcomes');
 const { createWatcher } = require('../engagementWatch');
 const { createStarters, pickQuotes, retryAfterFailedPost } = require('../engagementStarter');
 const chatContext = require('../chatContext');
@@ -245,6 +245,72 @@ describe('the facade re-exports the pieces, it does not copy them', () => {
   test('everything the facade exports is named in its own doc, and nothing the pieces keep to themselves leaked out', () => {
     for (const name of ['STARTER_SHORTLIST', 'STARTER_CONTEXT_MAX_AGE_MS', 'STARTER_RETRY_MS', 'DAY_MS', 'CHANNEL_REFUSED', 'MESSAGE_SKIPPED', 'createBackoff', 'createRunnerState', 'pickQuotes']) {
       expect(runnerModule).not.toHaveProperty(name);
+    }
+  });
+});
+
+describe('what each piece of the runner exports', () => {
+  // The names as the files stood before the findings of the code scrub were applied, with what that added (marked) and without
+  // what it dropped (marked): a refactor of the pieces changes none of the rest.
+  const EXPORTED = {
+    engagementOutcomes: ['createOutcomes', 'isChannelRefusal' /* added */],
+    engagementStarter: ['createStarters', 'pickQuotes', 'retryAfterFailedPost' /* loadLibrary: dropped, nothing used it */],
+    engagementLimits: [
+      'BLOCKED_MS', 'CHANNEL_REFUSED', 'DAY_MS', 'FETCH_LIMIT', 'HOUR_MS' /* added */, 'IDLE_FORGET_MS', 'LLM_OPTIONS', 'MAX_TARGET_AGE_MS', 'MESSAGE_SKIPPED',
+      'MINUTE_MS' /* added */, 'PROACTIVE_PROVIDERS', 'SETTLE_LIMIT_MS', 'SETTLE_MS', 'STARTER_CONTEXT_MAX_AGE_MS', 'STARTER_RETRY_MS', 'STARTER_SHORTLIST', 'TICK_MS',
+    ],
+    engagementChannel: ['isAddressed', 'isNewer', 'isPerson', 'isStarterChannel', 'lastActivityAt', 'newestId', 'newestMessage', 'offLimitsThread', 'selfOf', 'snowflakeTime'],
+    engagementRunnerState: ['createRunnerState', 'newChannelEntry' /* added */],
+    engagementWatch: ['createWatcher'],
+    engagementAct: ['createActor'],
+    engagementReader: ['createReader'],
+    engagementAccess: ['createAccess'],
+    engagementBackoff: ['BACKOFF_MAX_MS', 'BACKOFF_START_MS', 'createBackoff'],
+    engagementWelcome: ['createWelcome'],
+    engagementTraffic: ['createTraffic', 'mentionTraffic'],
+  };
+
+  test.each(Object.entries(EXPORTED))('%s exports exactly these names, no more and no fewer', (file, names) => {
+    expect(Object.keys(require(`../${file}`)).sort()).toEqual([...names].sort());
+  });
+
+  test('a minute, an hour and a day are what they say, and the timings written in them are the numbers they were', () => {
+    expect([limits.MINUTE_MS, limits.HOUR_MS, limits.DAY_MS]).toEqual([60_000, 3_600_000, 86_400_000]);
+    expect(limits.SETTLE_LIMIT_MS).toBe(120_000);
+    expect(limits.MAX_TARGET_AGE_MS).toBe(2_700_000);
+    expect(limits.IDLE_FORGET_MS).toBe(86_400_000);
+    expect(limits.BLOCKED_MS).toBe(3_600_000);
+    expect(limits.STARTER_CONTEXT_MAX_AGE_MS).toBe(604_800_000);
+    expect(limits.STARTER_RETRY_MS).toBe(600_000);
+    expect(backoffModule.BACKOFF_START_MS).toBe(300_000);
+    expect(backoffModule.BACKOFF_MAX_MS).toBe(3_600_000);
+  });
+});
+
+describe('whether an error from Discord is a refusal of the channel', () => {
+  test.each([...limits.CHANNEL_REFUSED])('code %i is, whether it comes as a number or as text', (code) => {
+    expect(isChannelRefusal({ code })).toBe(true);
+    expect(isChannelRefusal({ code: String(code) })).toBe(true);
+    expect(isChannelRefusal(Object.assign(new Error('Discord says no'), { code }))).toBe(true);
+  });
+
+  test.each([...limits.MESSAGE_SKIPPED])('code %i, which is about one message only, is not', (code) => {
+    expect(isChannelRefusal({ code })).toBe(false);
+  });
+
+  test('a failure of some other kind, or something that is no error at all, is not', () => {
+    for (const err of [new Error('socket hang up'), { code: 50035 }, { code: 'ECONNRESET' }, { code: NaN }, {}, null, undefined, 'Missing Permissions', 50013]) {
+      expect(isChannelRefusal(err)).toBe(false);
+    }
+  });
+
+  test('is the one answer actionFailed goes by: a refusal blocks the channel, and nothing else does', () => {
+    const state = createRunnerState({ log: quiet() });
+    const { actionFailed } = createOutcomes({ now: () => NOON, log: quiet(), onLlmCall: jest.fn(), state });
+    for (const code of [...limits.CHANNEL_REFUSED, ...limits.MESSAGE_SKIPPED, 50035, undefined]) {
+      state.blockedUntil.clear();
+      actionFailed('400000000000000001', { code }, NOON);
+      expect(state.blockedUntil.has('400000000000000001')).toBe(isChannelRefusal({ code }));
     }
   });
 });
@@ -432,18 +498,45 @@ describe('the pieces of the runner share the one memory they are handed', () => 
     expect(state.backoff.pausedAt(NOON + 5 * MINUTE)).toBe(false);   // five minutes again, not ten: the answer in between started it over
   });
 
+  describe('the entry for a channel that has had its first activity', () => {
+    const channelInfo = { id: '400000000000000001', isThread: false, parentId: null };
+
+    test('is for the server and the channel it is governed by, with the times of that first activity and nothing considered yet', () => {
+      expect(newChannelEntry(channelInfo, GUILD_ID, NOON)).toEqual({ guildId: GUILD_ID, governedId: '400000000000000001', firstAt: NOON, newestAt: NOON, dirty: false, seenThrough: null });
+    });
+
+    test('is governed by the parent when the activity was in a thread, and holds the server id as text', () => {
+      const entry = newChannelEntry({ id: '400000000000000009', isThread: true, parentId: '400000000000000001' }, 12345, NOON);
+      expect(entry.governedId).toBe('400000000000000001');
+      expect(entry.guildId).toBe('12345');
+    });
+
+    test('is what the watcher adds when a message comes, marked as having activity he has not looked at', () => {
+      const state = createRunnerState({ log: quiet() });
+      const store = engagement.createStore({ file: null, log: quiet() });
+      store.setLevel(GUILD_ID, 'friendly');
+      store.addChannel(GUILD_ID, channelInfo.id);
+      const channel = { id: channelInfo.id, guildId: GUILD_ID, nsfw: false, parentId: null, isThread: () => false };
+      const message = { guildId: GUILD_ID, guild: null, channel, author: { id: '200000000000000001', bot: false }, content: 'hello', system: false, webhookId: null, mentions: { has: () => false } };
+      const watcher = createWatcher({ client: { user: { id: BOT_ID } }, store, governor: new policy.Governor(), enabled: () => true, now: () => NOON, log: quiet(), state }, { abilities: jest.fn() });
+      watcher.onMessage(message);
+      expect([...state.channels.keys()]).toEqual([channelInfo.id]);
+      expect(state.channels.get(channelInfo.id)).toEqual({ ...newChannelEntry(channelInfo, GUILD_ID, NOON), dirty: true });
+    });
+  });
+
   test('what the watcher forgets, it forgets from the memory it was handed', () => {
     const state = createRunnerState({ log: quiet() });
     const store = engagement.createStore({ file: null, log: quiet() });
     store.addChannel(GUILD_ID, '400000000000000001');
-    const entry = { guildId: GUILD_ID, governedId: '400000000000000001', firstAt: NOON, newestAt: NOON, dirty: false, seenThrough: null };
+    const entry = newChannelEntry({ id: '400000000000000001', isThread: false, parentId: null }, GUILD_ID, NOON);
     state.channels.set('400000000000000001', entry);
     state.channels.set('400000000000000002', { ...entry, governedId: '400000000000000002' });   // no longer listed
     state.blockedUntil.set('400000000000000003', NOON - 1);
     state.blockedUntil.set('400000000000000004', NOON + 1);
     state.starterNextAt.set('400000000000000005', NOON - 1);
     state.starterNextAt.set('400000000000000006', NOON + 1);
-    state.starterFailures.set('400000000000000006', 2);
+    state.starterFailures.set('400000000000000006', { count: 2, at: NOON });
     const watcher = createWatcher({ client: { channels: { cache: new Map() } }, store, governor: new policy.Governor(), enabled: () => true, now: () => NOON, log: quiet(), state }, { abilities: jest.fn() });
 
     watcher.forgetStale(NOON);
@@ -459,6 +552,18 @@ describe('the pieces of the runner share the one memory they are handed', () => 
     expect(state.starterFailures.size).toBe(0);   // a channel that is gone takes its run of failed starters with it
   });
 
+  test('the starter pauses the watcher forgets do not take the run of failed starters with them: it is still needed when the next try fails', () => {
+    const state = createRunnerState({ log: quiet() });
+    const store = engagement.createStore({ file: null, log: quiet() });
+    const watcher = createWatcher({ client: { channels: { cache: new Map() } }, store, governor: new policy.Governor(), enabled: () => true, now: () => NOON, log: quiet(), state }, { abilities: jest.fn() });
+    const run = { count: 3, at: NOON - 20 * MINUTE };
+    state.starterNextAt.set('400000000000000005', NOON - 1);   // the wait that run set is up
+    state.starterFailures.set('400000000000000005', run);
+    watcher.forgetStale(NOON);
+    expect(state.starterNextAt.has('400000000000000005')).toBe(false);
+    expect(state.starterFailures.get('400000000000000005')).toEqual(run);
+  });
+
   describe('a starter that fails to post', () => {
     const silenceMs = policy.rulesFor('lively').starterSilenceMs;
     const saying = (i) => `## \u201cSaying number ${i}.\u201d\n\u2013 Source ${i}`;
@@ -472,6 +577,11 @@ describe('the pieces of the runner share the one memory they are handed', () => 
       expect(retryAfterFailedPost(1, 5 * MINUTE)).toBe(5 * MINUTE);
     });
 
+    test('a count or a ceiling that is not a finite number gives the first wait, and never a wait that is not a number (which would switch the pause off)', () => {
+      for (const failures of [NaN, undefined, null, Infinity, 'two']) expect(retryAfterFailedPost(failures, silenceMs)).toBe(limits.STARTER_RETRY_MS);
+      for (const ceiling of [NaN, undefined, null, Infinity]) expect(retryAfterFailedPost(3, ceiling)).toBe(limits.STARTER_RETRY_MS);
+    });
+
     test('writes its wait and its run of failures to the memory it was handed, and a post that goes out ends the run', async () => {
       const state = createRunnerState({ log: quiet() });
       const governor = { record: jest.fn() };
@@ -481,10 +591,10 @@ describe('the pieces of the runner share the one memory they are handed', () => 
       const look = { guildId: GUILD_ID, watchedId: '400000000000000001', channel, silenceMs, saying: saying(1), rawQuestion: 'Which of these appeals to you?', book: chatContext.newNameBook({ canFetch: false }), botId: BOT_ID };
 
       expect(await postStarter(look)).toBe('post-failed');
-      expect(state.starterFailures.get(look.watchedId)).toBe(1);
+      expect(state.starterFailures.get(look.watchedId)).toEqual({ count: 1, at: NOON });
       expect(state.starterNextAt.get(look.watchedId)).toBe(NOON + 10 * MINUTE);
       expect(await postStarter(look)).toBe('post-failed');
-      expect(state.starterFailures.get(look.watchedId)).toBe(2);
+      expect(state.starterFailures.get(look.watchedId)).toEqual({ count: 2, at: NOON });
       expect(state.starterNextAt.get(look.watchedId)).toBe(NOON + 20 * MINUTE);
       expect(governor.record).not.toHaveBeenCalled();   // nothing was posted, so nothing is counted
 
@@ -519,6 +629,107 @@ describe('the pieces of the runner share the one memory they are handed', () => 
       expect(channel.send).not.toHaveBeenCalled();
       expect(state.starterFailures.size).toBe(0);
       expect(state.starterNextAt.size).toBe(0);
+    });
+  });
+
+  describe('the run of starters that failed to post in a channel', () => {
+    const silenceMs = policy.rulesFor('lively').starterSilenceMs;
+    const WATCHED_ID = '400000000000000001';
+    const saying = (i) => `## \u201cSaying number ${i}.\u201d\n\u2013 Source ${i}`;
+    const GRACE_MS = limits.STARTER_RETRY_MS;   // a try that comes on schedule is a little late: that much is forgiven
+
+    /** A silent channel whose post fails (the failure takes three seconds), on a clock the test moves. */
+    function failingChannel() {
+      const state = createRunnerState({ log: quiet() });
+      let t = NOON;
+      const channel = { send: jest.fn(async () => { t += 3_000; throw new Error('socket hang up'); }), lastMessageId: snowflakeAt(NOON - 7 * HOUR) };
+      const ctx = { client: {}, store: {}, governor: { record: jest.fn() }, quotes: null, random: () => 0, now: () => t, log: quiet(), state };
+      const { postStarter } = createStarters(ctx, { mayStartIn: () => true, actionFailed: jest.fn(() => true) });
+      const look = { guildId: GUILD_ID, watchedId: WATCHED_ID, channel, silenceMs, saying: saying(1), rawQuestion: 'Which of these appeals to you?', book: chatContext.newNameBook({ canFetch: false }), botId: BOT_ID };
+      return {
+        state,
+        channel,
+        post: () => postStarter(look),
+        advance: (ms) => { t += ms; },
+        now: () => t,
+        /** The next post goes out. */
+        mend: () => { channel.send = jest.fn(async () => ({})); },
+      };
+    }
+    const failedAgain = async (c) => { expect(await c.post()).toBe('post-failed'); };
+
+    test('is kept with the time of its latest failure, and the wait after it is counted from that failure, not from when the post began', async () => {
+      const c = failingChannel();
+      await failedAgain(c);
+      const failedAt = c.now();
+      expect(failedAt).toBe(NOON + 3_000);
+      expect(c.state.starterFailures.get(WATCHED_ID)).toEqual({ count: 1, at: failedAt });
+      expect(c.state.starterNextAt.get(WATCHED_ID)).toBe(failedAt + limits.STARTER_RETRY_MS);
+    });
+
+    test('goes on while the failures follow one another: each one is the next step of the ladder', async () => {
+      const c = failingChannel();
+      await failedAgain(c);
+      c.advance(limits.STARTER_RETRY_MS);
+      await failedAgain(c);
+      expect(c.state.starterFailures.get(WATCHED_ID)).toEqual({ count: 2, at: c.now() });
+      expect(c.state.starterNextAt.get(WATCHED_ID)).toBe(c.now() + 2 * limits.STARTER_RETRY_MS);
+      c.advance(2 * limits.STARTER_RETRY_MS);
+      await failedAgain(c);
+      expect(c.state.starterFailures.get(WATCHED_ID).count).toBe(3);
+      expect(c.state.starterNextAt.get(WATCHED_ID)).toBe(c.now() + 4 * limits.STARTER_RETRY_MS);
+    });
+
+    test('is over once its latest failure is older than the starter silence (and the grace for a try that is a little late): the next failure is a first one', async () => {
+      const c = failingChannel();
+      await failedAgain(c);
+      c.advance(limits.STARTER_RETRY_MS);
+      await failedAgain(c);
+      c.advance(limits.DAY_MS);   // nothing tried for a day
+      await failedAgain(c);
+      expect(c.state.starterFailures.get(WATCHED_ID)).toEqual({ count: 1, at: c.now() });
+      expect(c.state.starterNextAt.get(WATCHED_ID)).toBe(c.now() + limits.STARTER_RETRY_MS);
+    });
+
+    test.each([
+      ['exactly the silence and the grace old: still one run', 0, 2],
+      ['a millisecond older: over', 1, 1],
+    ])('a failure whose predecessor is %s', async (_what, extraMs, count) => {
+      const c = failingChannel();
+      await failedAgain(c);
+      const first = c.now();
+      c.advance(silenceMs + GRACE_MS + extraMs - 3_000);   // so that this failure, which takes three seconds, comes exactly that long after the first
+      await failedAgain(c);
+      expect(c.now() - first).toBe(silenceMs + GRACE_MS + extraMs);
+      expect(c.state.starterFailures.get(WATCHED_ID).count).toBe(count);
+    });
+
+    test('is not over at the longest wait the ladder sets, however late the try is by a turn of the timer: the waits stay at the ceiling', async () => {
+      const c = failingChannel();
+      for (let i = 0; i < 12; i++) {   // far past the steps of the ladder
+        await failedAgain(c);
+        const wait = c.state.starterNextAt.get(WATCHED_ID) - c.now();
+        c.advance(wait + 30_000);   // a turn of the timer (30 seconds) late
+      }
+      await failedAgain(c);
+      expect(c.state.starterFailures.get(WATCHED_ID).count).toBe(13);
+      expect(c.state.starterNextAt.get(WATCHED_ID) - c.now()).toBe(silenceMs);
+    });
+
+    test('is ended by a post that goes out, so that the next failure, soon after, is a first one', async () => {
+      const c = failingChannel();
+      await failedAgain(c);
+      c.advance(limits.STARTER_RETRY_MS);
+      await failedAgain(c);
+      c.mend();
+      c.advance(2 * limits.STARTER_RETRY_MS);
+      expect(await c.post()).toBe('started');
+      expect(c.state.starterFailures.has(WATCHED_ID)).toBe(false);
+      c.channel.send = jest.fn(async () => { throw new Error('socket hang up'); });
+      c.advance(limits.STARTER_RETRY_MS);   // a failure straight after: well within the age at which a run is over
+      await failedAgain(c);
+      expect(c.state.starterFailures.get(WATCHED_ID)).toEqual({ count: 1, at: c.now() });
+      expect(c.state.starterNextAt.get(WATCHED_ID)).toBe(c.now() + limits.STARTER_RETRY_MS);
     });
   });
 

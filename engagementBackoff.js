@@ -1,31 +1,35 @@
 /**
  * engagementBackoff.js
  *
- * How long unprompted work stays quiet after failed model calls: 5 minutes, doubling each time in
- * a row up to an hour, and the next success starts it over. It is told the time by whoever uses
- * it (it never reads the clock), and holds two numbers and nothing else.
+ * How long unprompted work stays quiet after failed model calls: BACKOFF_START_MS after the first,
+ * twice as long after each further one in a row, never more than BACKOFF_MAX_MS. An answer from the
+ * model resets the doubling (the next failure pauses for BACKOFF_START_MS again); it does not cut
+ * short a pause that is already running. It is told the time by whoever uses it (it never reads the
+ * clock), and holds two numbers and nothing else.
  */
 
 'use strict';
 
-const BACKOFF_START_MS = 5 * 60_000;          // pause after a failed model call, doubling up to...
-const BACKOFF_MAX_MS = 60 * 60_000;
+const { MINUTE_MS, HOUR_MS } = require('./engagementLimits');
 
-/** How long unprompted work stays quiet after failed model calls: 5 minutes, doubling each time up to an hour. */
+const BACKOFF_START_MS = 5 * MINUTE_MS;   // the pause after a failed model call, which doubles up to...
+const BACKOFF_MAX_MS = HOUR_MS;           // ...this
+
 function createBackoff() {
-  let stepMs = 0;
-  let until = 0;
+  let stepMs = 0;        // the length of the pause the last failure began; 0 after an answer: the next one starts the doubling over
+  let pausedUntil = 0;   // when that pause ends
   return {
     /** A call failed at time t. Returns the length of the pause that now begins. */
     failed(t) {
       stepMs = Math.min(stepMs ? stepMs * 2 : BACKOFF_START_MS, BACKOFF_MAX_MS);
-      until = t + stepMs;
+      pausedUntil = t + stepMs;
       return stepMs;
     },
+    /** The model answered: the next failure begins the doubling over. A pause already running is left to run out. */
     succeeded() {
       stepMs = 0;
     },
-    pausedAt: (t) => t < until,
+    pausedAt: (t) => t < pausedUntil,
   };
 }
 

@@ -12,19 +12,13 @@ const { createGreeter } = require('./engagementGreeter');
 const { PROACTIVE_PROVIDERS, LLM_OPTIONS } = require('./engagementLimits');
 
 /**
- * @param {object}   ctx
- * @param {object}   ctx.client      discord.js Client
- * @param {object}   ctx.store       engagement.js store (settings and opt-outs)
- * @param {object}   ctx.llm         llm.js (chat, isAvailable)
- * @param {Function} ctx.random      () => a number from 0 up to 1
- * @param {Function} ctx.enabled     () => boolean: the ENGAGEMENT gate
- * @param {Function} ctx.now         () => epoch milliseconds
- * @param {object}   ctx.log         console-like: log, warn, error
- * @param {object}   ctx.traffic     the mention counter (see engagementTraffic.js)
- * @param {object}   ctx.state       the runner's memory (engagementRunnerState.js): shared, not copied
+ * Makes the greeter (engagementGreeter.js) and returns it, ready to be run by the runner: what this
+ * adds is how the greeter asks the model.
+ *
+ * @param {RunnerContext} ctx   what this part uses of it: client, store, llm, random, enabled, now, log, traffic and state (the pause)
  * @param {object}   handlers
  * @param {Function} handlers.modelFailed    engagementOutcomes.js: count a failed model call and begin the pause
- * @param {Function} handlers.modelAnswered  engagementOutcomes.js: count an answer and end the pause
+ * @param {Function} handlers.modelAnswered  engagementOutcomes.js: count an answer and reset the doubling of the pause
  * @returns {{onMemberAdd: Function, onMemberUpdate: Function, tick: Function, status: Function}} the greeter
  */
 function createWelcome(ctx, { modelFailed, modelAnswered }) {
