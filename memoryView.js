@@ -29,6 +29,9 @@ const NAMED_ONLY = 'A summary of a chat you were not in, that only names you, is
 const CANNOT_READ = 'I cannot read what he holds for this server just now, so I cannot tell you what it is. Please try again later.';
 const CANNOT_CHANGE = 'I could not change that just now, so nothing was changed. Please try again later.';
 
+/** Said by /memory remove when the id is a member's own fact, which an admin does not pick out one by one (memoryStore refuses it). */
+const ADMIN_CANNOT_REMOVE = 'That is a member\'s own fact: they can delete it with /mymemory forget, or you can delete everything with /memory clear.';
+
 /** A reply that fits in a Discord message, cut at a line break rather than in the middle of an entry. */
 function fit(text) {
   if (text.length <= MAX_MESSAGE_CHARS) return text;
@@ -83,6 +86,7 @@ module.exports = {
   NAMED_ONLY,
   CANNOT_READ,
   CANNOT_CHANGE,
+  ADMIN_CANNOT_REMOVE,
   fit,
   privateReply,
   entryLine,

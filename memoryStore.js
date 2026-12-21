@@ -17,6 +17,9 @@
  *     (`/quiet`) is never stored (an entry listing them is refused) and never recalled (checked
  *     again on the way out, and an unreadable opt-out list counts as everybody opted out).
  *     `forgetMember` deletes every entry that lists a person, in every server.
+ *   - What an admin may delete one entry at a time is decided here, not by the commands: `remove`
+ *     (/memory remove) refuses an entry of any kind but `ADMIN_KINDS`, whoever calls it. A member's own
+ *     fact is for that member to delete (`removeOwn`); it also goes with `clear` and `forgetMember`.
  *   - Entries are one plain line each (no link, no ping, no spoiler or code marks), are refused
  *     if longer than a limit that depends on their kind, expire after `TTL_DAYS` days, and are
  *     capped per kind, per member and per server (the oldest go first).
@@ -64,7 +67,7 @@ const ENTRY_ID = new RegExp(`^[0-9a-f]{${ENTRY_ID_LENGTH}}$`);
 const ENABLED_VALUES = Object.freeze(['on', '1', 'true', 'yes']);   // as for ENGAGEMENT
 
 const KINDS = Object.freeze(['note', 'fact', 'summary']);
-/** The kinds an admin may see (a member's own facts are shown only to that member). */
+/** The kinds an admin may see, and may delete one at a time (a member's own facts are shown only to that member, and go only with `removeOwn`, `clear` or `forgetMember`). */
 const ADMIN_KINDS = Object.freeze(['note', 'summary']);
 /**
  * First-release numbers: proposals, not decisions.
@@ -92,6 +95,7 @@ const REASONS = Object.freeze({
   OPTED_OUT: 'opted-out',        // someone the entry lists has opted out
   INVALID: 'invalid',            // the request itself is wrong
   UNAVAILABLE: 'unavailable',    // the server's file cannot be read or saved right now
+  NOT_ALLOWED: 'not-allowed',    // the entry is of a kind that this request may not delete (an admin may not pick out a member's own fact)
 });
 const UNAVAILABLE = Object.freeze({ ok: false, reason: REASONS.UNAVAILABLE });
 
@@ -465,12 +469,17 @@ function createMemory({
     },
 
     /**
-     * Deletes one entry of a server (an admin's act, /memory remove).
-     * @returns {{ok: true, removed: boolean}|{ok: false, reason: 'unavailable'}}  removed: whether there was such an entry
+     * Deletes one entry of a server (an admin's act, /memory remove). Only an entry of a kind in `ADMIN_KINDS` goes: an
+     * admin does not pick out a member's own fact (that is `removeOwn`, or `clear`), and nothing is changed if the id is one.
+     * @returns {{ok: true, removed: boolean}|{ok: false, reason: 'not-allowed'|'unavailable'}}  removed: whether there was such an entry
      */
     remove(guildId, entryId) {
-      const result = commit(String(guildId), (data) => deleteWhere(data, (e) => e.id === entryId) > 0);
-      return result.ok ? { ok: true, removed: result.value } : result;
+      const result = commit(String(guildId), (data) => {
+        const held = data.entries.find((e) => e.id === entryId);
+        if (held && !ADMIN_KINDS.includes(held.kind)) return { ok: false, reason: REASONS.NOT_ALLOWED };
+        return { ok: true, removed: deleteWhere(data, (e) => e.id === entryId) > 0 };
+      });
+      return result.ok ? result.value : result;
     },
 
     /**
