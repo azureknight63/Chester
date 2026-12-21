@@ -15,6 +15,7 @@ const engagementRunner = require('./engagementRunner');
 const memoryStore = require('./memoryStore');
 const memoryNotice = require('./memoryNotice');
 const { firstLine } = require('./engagementLog');
+const { componentCommand } = require('./commandReply');
 const dailyQuotes = require('./dailyQuotes');
 
 /**
@@ -60,7 +61,8 @@ const commandsWithDelays = [
 	"library", "ping", "quote", "quiet", "forgetme"
 ];
 
-// The commands that are about one person's own data. The log line for an interaction does not name who ran them:
+// The commands that are about one person's own data: /quiet (opt out), /forgetme (delete everything) and /mymemory (see and
+// delete what is held). The log line for an interaction, a press of one of their controls too, does not name who ran them:
 // a record of who opted out, or who asked to be forgotten, is the thing those commands exist to avoid keeping.
 const commandsThatDoNotNameThePerson = new Set(['quiet', 'forgetme', 'mymemory']);
 
@@ -159,20 +161,27 @@ for (const file of commandFiles) {
 	}
 }
 
-// Create the daily_list ledger
+// Create the daily_list ledger (the development default). Only a file that is definitely missing is written, and with
+// flag 'wx', which refuses to write over a file that is there: a list that could not be checked just now (permissions,
+// a busy disk), or that was made a moment ago by something else, is never replaced by this.
 (async () => {
 	try {
 		await fsp.access(filePath, fs.constants.F_OK);
 		console.log('File daily_list.json exists');
 	} catch (err) {
+		if (err?.code !== 'ENOENT') {
+			console.error('File daily_list.json could not be checked, so it is left as it is:', firstLine(err));
+			return;
+		}
 		console.log('File daily_list.json does not exist');
 		const baseArray = {
 			668868202721312798: ['668868203195400234']
 		};
 		try {
-			await fsp.writeFile('daily_list.json', JSON.stringify(baseArray), 'utf8');
+			await fsp.writeFile(filePath, JSON.stringify(baseArray), { encoding: 'utf8', flag: 'wx' });
 		} catch (writeErr) {
-			console.error('Error creating daily_list.json:', writeErr);
+			if (writeErr?.code === 'EEXIST') console.log('File daily_list.json was made in the meantime, and is left as it is');
+			else console.error('Error creating daily_list.json:', firstLine(writeErr));
 		}
 	}
 })();
@@ -204,9 +213,9 @@ async function sayCommandFailed(interaction) {
  * @returns {{name: string, command: object}|null}  only the name is ever logged: the rest of a custom id may hold a user id
  */
 function componentOwner(interaction) {
-	const match = /^([a-z0-9_-]{1,32}):v\d+:/.exec(String(interaction.customId ?? ''));
-	const command = match ? interaction.client?.commands?.get(match[1]) : null;
-	return typeof command?.handleComponent === 'function' ? { name: match[1], command } : null;
+	const name = componentCommand(interaction.customId);
+	const command = name ? interaction.client?.commands?.get(name) : null;
+	return typeof command?.handleComponent === 'function' ? { name, command } : null;
 }
 
 discordClient.on(Events.InteractionCreate, async interaction => {
@@ -239,7 +248,7 @@ discordClient.on(Events.InteractionCreate, async interaction => {
 	// A button or menu on one of Chester's own replies. Its custom id starts with the command's name and a version
 	// ("library:v1:..."), and the command that made it handles it; the handler checks who may use it.
 	const owner = interaction.isMessageComponent?.() ? componentOwner(interaction) : null;
-	// A press of a control of /quiet or /mymemory is about the person's own data just as the command is.
+	// A press of a control of /quiet or /mymemory is about the person's own data just as the command is (see commandsThatDoNotNameThePerson).
 	const commandName = interaction.isChatInputCommand?.() ? interaction.commandName : owner?.name;
 	const who = commandsThatDoNotNameThePerson.has(commandName) ? 'Someone' : interaction.user.tag;
 	console.log(`${who} in ${where} triggered an interaction.`);
@@ -463,7 +472,7 @@ cron.schedule('0 9 * * 1', async () => {
 
 // ---------------------------------------------------------------------------
 // Daily quotation — at 06:00 in each registered channel's own time zone (see dailyQuotes.js).
-// The job looks every 15 minutes, which every time zone's offset is a multiple of.
+// The job looks every 15 minutes, so a channel's quotation goes out within 15 minutes after its own 06:00 (see dailyQuotes.js).
 // ---------------------------------------------------------------------------
 const dailyJob = dailyQuotes.createDailyJob({ client: discordClient });
 cron.schedule(dailyQuotes.CRON_SCHEDULE, () => dailyJob.run().catch((error) => console.error('[Daily] The daily job failed:', firstLine(error))));

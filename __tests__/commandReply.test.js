@@ -251,6 +251,33 @@ describe('what a memory command says when something unexpected happens (memoryVi
   });
 });
 
+describe('what commandReply.js offers', () => {
+  test('every name it had before the controls were scrubbed, and the ones that scrub added (none was renamed or dropped)', () => {
+    const before = [
+      'ALREADY_DONE', 'EXPIRED', 'MAX_CHOICES', 'MAX_CHOICE_CHARS', 'MAX_MESSAGE_CHARS', 'NOT_YOURS', 'UNKNOWN_SUBCOMMAND',
+      'admitPress', 'answerPress', 'answerPressApart', 'answerPrivately', 'componentId', 'cut', 'disabledRows', 'dispatch', 'fit',
+      'offerChoices', 'privateReply', 'readComponentId', 'replyPrivately', 'replyWithControls', 'withControls',
+    ];
+    const added = [
+      'BROWSE_TTL_MS', 'CONFIRM_TTL_MS', 'NO_PINGS', 'TOKEN_LIFETIME_MS', 'UNKNOWN_CONTROL',
+      'componentCommand', 'editedReply', 'handlePress', 'isWithControls', 'mayManageServer',
+    ];
+    expect(Object.keys(commandReply).sort()).toEqual([...before, ...added].sort());
+  });
+
+  test('a cut never leaves half of a pair, in fit and in cut alike', () => {
+    const smile = String.fromCodePoint(0x1F642);
+    for (let lead = 0; lead < 2; lead++) {
+      const fitted = fit(`${'a'.repeat(lead)}${smile.repeat(MAX_MESSAGE_CHARS)}`);
+      expect(fitted.slice(0, -2)).toMatch(/^a*(\p{Extended_Pictographic})*$/u);
+      const short = commandReply.cut(`${'a'.repeat(lead)}${smile.repeat(80)}`, 100);
+      expect(short.length).toBeLessThanOrEqual(100);
+      expect(short.slice(0, -1)).toMatch(/^a*(\p{Extended_Pictographic})*$/u);
+      expect(short.endsWith('…')).toBe(true);
+    }
+  });
+});
+
 describe('the commands leave the replying to commandReply.js', () => {
   const COMMANDS = ['engage', 'quiet', 'memory', 'mymemory', 'forgetme'];
   const source = (name) => fs.readFileSync(path.join(__dirname, '..', 'commands', `${name}.js`), 'utf8');

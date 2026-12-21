@@ -166,7 +166,7 @@ mistyped `--dry-run` cannot start a real run.
 | `/engage level <off\|quiet\|friendly\|lively>` | How much he joins in (below) |
 | `/engage channel add [channel]` / `remove [channel]` | The channels where he may join in. **Nowhere else**, and age-restricted channels never. A thread counts as its channel. Default: the current channel |
 | `/engage greet enabled:<True\|False> [channel]` | Welcome new members (its own switch, independent of the level), in the channel named, else the one chosen before, else the system channel |
-| `/engage hours [timezone] [start] [end]` | Quiet hours in the server's time zone (default 22:00-08:00 UTC; zone names are suggested as you type). Same start and end means none |
+| `/engage hours [timezone] [start] [end]` | Quiet hours in the server's time zone (default 22:00-08:00 UTC; zone names are suggested as you type, and kept as they are spelt in that list: `europe/london` becomes `Europe/London`). Same start and end means none |
 | `/engage status` | Current settings and what he has done in the last 24 hours |
 
 | Level | What he does |
@@ -363,7 +363,7 @@ Discord refuses the login and the bot stays down (the log says why). `npm run ch
 
 | Command | What it does |
 | --- | --- |
-| `/mymemory list` | Everything he holds in this server that came from you, or from a chat you were in, with an id and a date for each, and a menu to delete one of them (yours only, for ten minutes). |
+| `/mymemory list` | Everything he holds in this server that came from you, or from a chat you were in, with an id and a date for each, and a menu to delete one of those shown (yours only; the newest 25 when more are shown). The menu is put away after ten minutes, and the list stays as it was. |
 | `/mymemory forget id:<id>` | Delete one of them. You cannot delete what is not in your list, and the reply does not say whether it exists. |
 | `/forgetme` | Delete everything he holds that came from you or from chats you were in, **in every server**. |
 | `/quiet` | As before, and now also: he stores nothing new about you, and the same things are deleted, in every server. Running it again asks, with a button, whether to turn the opt-out off; that does not bring anything back. |

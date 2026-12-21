@@ -8,9 +8,9 @@
  * Replies are private to the admin. See memoryStore.js for what is kept and for how long.
  *
  * Its controls (see commandReply.js): `clear` asks first, with two buttons that only the admin who ran it
- * may press, within CLEAR_TTL_MS; `view` has Previous and Next when the list is longer than a message; and
- * `remove` suggests the ids of the notes and summaries as they are typed. Neither a press nor a suggestion
- * goes through the command's default permission, so each checks Manage Server again itself.
+ * may press, within CONFIRM_TTL_MS; `view` has Previous and Next when the list is longer than a message
+ * (BROWSE_TTL_MS); and `remove` suggests the ids of the notes and summaries as they are typed. Neither a press
+ * nor a suggestion goes through the command's default permission, so each checks Manage Server again itself.
  */
 
 const {
@@ -21,16 +21,19 @@ const view = require('../memoryView');
 const privacyNotice = require('../memoryNotice');
 const { firstLine } = require('../engagementLog');
 const {
-	EXPIRED, replyPrivately, answerPrivately, dispatch, componentId, readComponentId, withControls, answerPress, admitPress, offerChoices,
+	CONFIRM_TTL_MS, BROWSE_TTL_MS, MAX_CHOICES, replyPrivately, answerPrivately, dispatch, componentId, withControls, handlePress,
+	mayManageServer, offerChoices,
 } = require('../commandReply');
 
 const { REASONS } = memoryStore;
-const MAX_ID_INPUT = 32;   // an id is 8 hex digits (memoryStore.ENTRY_ID_LENGTH); room for stray spaces
+// The actions of its controls: the third part of a custom id, and the keys of PRESSES.
+const CLEAR = 'clear';
+const KEEP = 'keep';
+const PAGE = 'page';
 const READ_ONLY = new Set(['status', 'view']);   // the subcommands that change nothing: if one fails, nothing was changed to say
+const READ_ONLY_PRESSES = new Set([PAGE]);       // the same for the buttons
 const GATE_OFF_TEXT = 'Memory is not switched on for this bot (its operator has to set MEMORY=on), so it cannot be turned on in a server yet.';
 const NO_PERMISSION = 'You need the Manage Server permission to change what Chester remembers.';
-const CLEAR_TTL_MS = 60_000;          // how long "Clear them all?" waits for an answer
-const VIEW_TTL_MS = 10 * 60_000;      // how long the page buttons of /memory view last
 const KEPT = 'Very well: nothing was cleared.';
 const NOTHING_TO_CLEAR = 'He holds nothing for this server, so there is nothing to clear.';
 
@@ -52,17 +55,10 @@ const data = new SlashCommandBuilder()
 	.addSubcommand((s) => s
 		.setName('remove')
 		.setDescription('Delete one note or summary, by the id shown in /memory view.')
-		.addStringOption((o) => o.setName('id').setDescription('The id shown by /memory view (suggested as you type)').setRequired(true).setMaxLength(MAX_ID_INPUT).setAutocomplete(true)))
+		.addStringOption((o) => o.setName('id').setDescription('The id shown by /memory view (suggested as you type)').setRequired(true).setMaxLength(view.MAX_ID_INPUT).setAutocomplete(true)))
 	.addSubcommand((s) => s
 		.setName('clear')
 		.setDescription('Delete every note, summary and fact he holds for this server.'));
-
-/**
- * Whether the person may use /memory here. Asked again on every press and every suggestion: Discord applies the
- * command's default permission to running it, not to its buttons or to what is suggested as an option is typed.
- */
-const mayManage = (interaction) => interaction.inCachedGuild?.() === true
-	&& interaction.memberPermissions?.has(PermissionFlagsBits.ManageGuild) === true;
 
 /** The notes and summaries (what an admin sees and may delete one by one), or null if they cannot be read. */
 function adminEntries(memory, guildId) {
@@ -72,8 +68,8 @@ function adminEntries(memory, guildId) {
 
 /** Previous and Next, each naming the page it shows; the one that leads nowhere is disabled. */
 const pageButtons = (userId, at, pages) => new ActionRowBuilder().addComponents(
-	new ButtonBuilder().setCustomId(componentId('memory', 'page', userId, String(at - 1))).setLabel('Previous').setStyle(ButtonStyle.Secondary).setDisabled(at <= 0),
-	new ButtonBuilder().setCustomId(componentId('memory', 'page', userId, String(at + 1))).setLabel('Next').setStyle(ButtonStyle.Secondary).setDisabled(at >= pages - 1),
+	new ButtonBuilder().setCustomId(componentId('memory', PAGE, userId, String(at - 1))).setLabel('Previous').setStyle(ButtonStyle.Secondary).setDisabled(at <= 0),
+	new ButtonBuilder().setCustomId(componentId('memory', PAGE, userId, String(at + 1))).setLabel('Next').setStyle(ButtonStyle.Secondary).setDisabled(at >= pages - 1),
 );
 
 /** Page `page` (from 0) of the notes and summaries, with Previous and Next when there is more than one. */
@@ -82,25 +78,57 @@ function viewPage(memory, guildId, userId, page) {
 	if (shown === null) return view.CANNOT_READ;
 	if (shown.length === 0) return 'He holds no server notes or summaries.';
 	const { text, page: at, pages } = view.pageText(shown, page);
-	return pages === 1 ? text : withControls(text, [pageButtons(userId, at, pages)], VIEW_TTL_MS);
+	return pages === 1 ? text : withControls(text, [pageButtons(userId, at, pages)], BROWSE_TTL_MS);
 }
 
 /** "Clear them all?", with the two buttons; or, when there is nothing to clear, just that. */
 function askToClear(memory, guildId, userId) {
 	const counts = memory.counts(guildId);
+	// Entries that have expired are not counted, so a server that holds only those is told there is nothing to clear and
+	// nothing is asked or written: they are never shown, used or counted, and the store's sweep deletes them from the disk within
+	// hours. (Calling clear for them would be a write, on the path whose point is that nothing is asked.)
 	if (counts.readable && counts.total === 0) return NOTHING_TO_CLEAR;
-	const how = counts.readable ? ` (${view.countOf(counts.total, 'entry')})` : '';
-	const text = `This deletes every note, summary and fact he holds for this server${how}, members' own facts included, and it cannot be undone. `
+	const countNote = counts.readable ? ` (${view.countOf(counts.total, 'entry')})` : '';
+	const text = `This deletes every note, summary and fact he holds for this server${countNote}, members' own facts included, and it cannot be undone. `
 		+ 'The on/off setting is unchanged. Clear them all?';
 	return withControls(text, [new ActionRowBuilder().addComponents(
-		new ButtonBuilder().setCustomId(componentId('memory', 'clear', userId)).setLabel('Clear everything').setStyle(ButtonStyle.Danger),
-		new ButtonBuilder().setCustomId(componentId('memory', 'keep', userId)).setLabel('Keep it').setStyle(ButtonStyle.Secondary),
-	)], CLEAR_TTL_MS);
+		new ButtonBuilder().setCustomId(componentId('memory', CLEAR, userId)).setLabel('Clear everything').setStyle(ButtonStyle.Danger),
+		new ButtonBuilder().setCustomId(componentId('memory', KEEP, userId)).setLabel('Keep it').setStyle(ButtonStyle.Secondary),
+	)], CONFIRM_TTL_MS, { once: true });
 }
 
+/**
+ * Deletes everything held for the server (the on/off setting stays), after the admin pressed "Clear everything".
+ * @returns {string} what to tell the admin: how many were deleted, or that nothing was changed (as the store refused)
+ */
 function clearNow(memory, guildId) {
 	const result = memory.clear(guildId);
 	return result.ok ? `Cleared ${view.countOf(result.removed, 'entry')}. The on/off setting is unchanged.` : view.refusedText(result);
+}
+
+/**
+ * An action for a press: it runs only for someone who may still manage the server (Discord applies the command's
+ * default permission to running the command, not to its buttons, and an admin may have lost it since).
+ */
+const forAdmins = (run) => (press) => (mayManageServer(press.interaction) ? run(press) : NO_PERMISSION);
+
+/**
+ * What each button does, by its action. A press whose action is not here does nothing (see commandReply.handlePress), and
+ * nothing here is reached any other way than by its name: "Clear everything" deletes everything, and only `clear` runs it.
+ */
+const PRESSES = {
+	[CLEAR]: { ttlMs: CONFIRM_TTL_MS, once: true, run: forAdmins(({ interaction }) => clearNow(memoryStore.getMemory(), interaction.guildId)) },
+	[KEEP]: { ttlMs: CONFIRM_TTL_MS, once: true, run: forAdmins(() => KEPT) },
+	[PAGE]: {
+		ttlMs: BROWSE_TTL_MS,
+		run: forAdmins(({ interaction, userId, more }) => viewPage(memoryStore.getMemory(), interaction.guildId, userId, Number(more[0]))),
+	},
+};
+
+/** What a button that failed says: it could not read (the pages) or could not change (the rest), and the one line that is logged. */
+function pressFailed(err, press) {
+	console.error('[Memory] A /memory button failed:', firstLine(err));
+	return view.failedText(READ_ONLY_PRESSES, press.action);
 }
 
 /** What this version of the bot does not do yet with memory, said when an admin turns it on. */
@@ -108,6 +136,9 @@ function notYet() {
 	const missing = Object.values(memoryStore.BEHAVIOURS).filter((b) => !b.available).map((b) => b.name);
 	return missing.length === 0 ? '' : ` Not available in this version yet: ${missing.join(', ')}.`;
 }
+
+/** Whether an entry answers what is typed in `remove`'s id option: its id contains it, or its text does; nothing typed answers all. */
+const matchesTyped = (typed) => (e) => !typed || e.id.includes(typed) || e.text.toLowerCase().includes(typed);
 
 const HANDLERS = new Map([
 	['enable', ({ interaction, memory, guildId }) => {
@@ -143,7 +174,7 @@ const HANDLERS = new Map([
 		if (!result.ok) return view.refusedText(result, { [REASONS.NOT_ALLOWED]: view.ADMIN_CANNOT_REMOVE });
 		return result.removed ? 'Deleted.' : 'He holds no note or summary with that id. Use an id shown by /memory view.';
 	}],
-	// Nothing is deleted until the admin presses "Clear everything" (handleComponent).
+	// Nothing is deleted until the admin presses "Clear everything" (PRESSES).
 	['clear', ({ memory, guildId, userId }) => askToClear(memory, guildId, userId)],
 ]);
 
@@ -153,9 +184,7 @@ module.exports = {
 		if (!interaction.inCachedGuild()) return replyPrivately(interaction, 'This works only inside a server.');
 		// The command is hidden from people without Manage Server, but server admins can
 		// change that in Integrations, so check again here.
-		if (!interaction.memberPermissions?.has(PermissionFlagsBits.ManageGuild)) {
-			return replyPrivately(interaction, NO_PERMISSION);
-		}
+		if (!mayManageServer(interaction)) return replyPrivately(interaction, NO_PERMISSION);
 
 		let subcommand;
 		return answerPrivately(interaction, () => {
@@ -172,32 +201,15 @@ module.exports = {
 	/** The ids of the notes and summaries, as `remove`'s id is typed. Nobody without Manage Server is shown any. */
 	async autocomplete(interaction) {
 		const focused = interaction.options.getFocused(true);
-		if (interaction.options.getSubcommand(false) !== 'remove' || focused?.name !== 'id' || !mayManage(interaction)) {
+		if (interaction.options.getSubcommand(false) !== 'remove' || focused?.name !== 'id' || !mayManageServer(interaction)) {
 			return offerChoices(interaction, []);
 		}
 		const typed = String(focused.value ?? '').trim().toLowerCase();
 		const entries = adminEntries(memoryStore.getMemory(), interaction.guildId) ?? [];
-		const matching = entries.filter((e) => !typed || e.id.includes(typed) || e.text.toLowerCase().includes(typed));
+		const matching = entries.filter(matchesTyped(typed)).slice(0, MAX_CHOICES);
 		return offerChoices(interaction, matching.map((e) => ({ name: view.entryLabel(e), value: e.id })));
 	},
 
-	/** "Clear everything" and "Keep it" (once, within CLEAR_TTL_MS), and Previous and Next (within VIEW_TTL_MS). Never throws. */
-	async handleComponent(interaction, { now = Date.now } = {}) {
-		const parsed = readComponentId(interaction.customId, 'memory');
-		if (!parsed || !['clear', 'keep', 'page'].includes(parsed.action)) return answerPress(interaction, EXPIRED);
-		const paging = parsed.action === 'page';
-		const admitted = await admitPress(interaction, { userId: parsed.userId, ttlMs: paging ? VIEW_TTL_MS : CLEAR_TTL_MS, once: !paging, now });
-		if (!admitted) return undefined;
-		if (!mayManage(interaction)) return answerPress(interaction, NO_PERMISSION);
-		if (parsed.action === 'keep') return answerPress(interaction, KEPT);
-		let answer;
-		try {
-			const memory = memoryStore.getMemory();
-			answer = paging ? viewPage(memory, interaction.guildId, parsed.userId, Number(parsed.more[0])) : clearNow(memory, interaction.guildId);
-		} catch (err) {
-			console.error('[Memory] A /memory button failed:', firstLine(err));
-			answer = paging ? view.CANNOT_READ : view.CANNOT_CHANGE;
-		}
-		return typeof answer === 'string' ? answerPress(interaction, answer) : answerPress(interaction, answer.content, answer.components);
-	},
+	/** "Clear everything" and "Keep it" (once, within CONFIRM_TTL_MS), and Previous and Next (within BROWSE_TTL_MS). Never throws. */
+	handleComponent: (interaction, { now = Date.now } = {}) => handlePress(interaction, 'memory', { actions: PRESSES, whenFailed: pressFailed, now }),
 };
