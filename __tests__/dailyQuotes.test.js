@@ -24,6 +24,10 @@ const C1 = '668868203195400234';
 const G2 = '300000000000000002';
 const id = (n) => String(400000000000000000n + BigInt(n));
 
+// The job is run every 15 minutes over days of fake time, with real file writes each run: a few hundred
+// runs, which take longer than Jest's default 5 s when the whole suite is loading the machine.
+jest.setTimeout(30_000);
+
 let dir;
 beforeEach(() => { dir = fs.mkdtempSync(path.join(os.tmpdir(), 'chester-daily-job-')); });
 afterEach(() => { jest.restoreAllMocks(); fs.rmSync(dir, { recursive: true, force: true }); });

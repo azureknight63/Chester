@@ -37,7 +37,7 @@
  *     member who passes it then is reported without anything known of before (as "available", or
  *     an update from a partial member). Such a member is welcomed (through onMemberAdd, so every
  *     rule above applies) only if they joined recently (the privacy notice's window and join-time
- *     check, memoryNotice.joinedRecently), joined after the record of welcomes began to be kept
+ *     check, engagementJoins.joinedRecently), joined after the record of welcomes began to be kept
  *     (`since`: an earlier run, or an older version, may have welcomed them without writing it
  *     down), and are not in that record. While the record is not on disk, or cannot be read or
  *     written, there is no late path at all: a missed welcome is better than a second one.
@@ -53,7 +53,7 @@ const fs = require('fs');
 const path = require('path');
 const { PermissionFlagsBits: Permission, ChannelType, GuildMemberFlags, MessageFlags } = require('discord.js');
 const engagement = require('./engagement');
-const { RECENT_JOIN_MS, CLOCK_SKEW_MS, joinedRecently } = require('./memoryNotice');
+const { RECENT_JOIN_MS, CLOCK_SKEW_MS, joinedRecently } = require('./engagementJoins');
 const judge = require('./engagementJudge');
 const { firstLine, createComplainer, HOUR_MS } = require('./engagementLog');
 

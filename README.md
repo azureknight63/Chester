@@ -251,7 +251,7 @@ named is left. A restart forgets the waiting list (up to two minutes of joins).
 *After a restart.* discord.js does not remember who was still going through the membership screening, so
 someone who passes it after a restart is seen with nothing known of before. Such a member is welcomed, by
 the same rules and limits as everyone else, only if they joined within the last 3 days (the privacy notice's
-window, `RECENT_JOIN_DAYS` in `memoryNotice.js`), joined after the record of welcomes began to be kept, and
+window, `RECENT_JOIN_DAYS` in `engagementJoins.js`), joined after the record of welcomes began to be kept, and
 are not in it: so nobody is welcomed twice, and a member who merely gets a new role or nickname is never
 taken for a newcomer. With `ENGAGEMENT_FILE=off`, or while that record cannot be read or written, there is
 no such late welcome at all (a missed welcome is better than a second one), and members who joined before
@@ -383,7 +383,7 @@ told all of this when they run `/memory enable`, and `/memory status` repeats it
   them passes it, discord.js reports it with nothing known of what came before. Such a member is treated as
   new, and sent the notice through the same queue and the same checks as any other, only if they have no
   notice record in that server, are not a bot, and joined at most 3 days ago (`RECENT_JOIN_DAYS` in
-  `memoryNotice.js`: a newcomer is assumed to accept the rules within a few days, and the window is also how
+  `engagementJoins.js`: a newcomer is assumed to accept the rules within a few days, and the window is also how
   far back a mistake can reach). A member whose join time Discord did not give is not told. Discord reports
   every role and nickname change of every member the same way, so the same test decides those: a
   long-standing member who is given a role is never told, nothing is logged for them, and nobody is told
