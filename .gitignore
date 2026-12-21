@@ -32,6 +32,8 @@ tools/library/.cache/
 /engagement.json
 /engagement.json.tmp
 /engagement.json.corrupt-*
+/engagement.welcomed.json
+/engagement.welcomed.json.tmp
 
 # What Chester remembers, one file per server (personal data; do not commit)
 /memory/
