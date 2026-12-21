@@ -335,10 +335,35 @@ describe('/memory', () => {
     await admin('enable', { enabled: true });
     const { entry } = mem.add(G, fact('Alex secret fact.'));
     const reply = await admin('remove', { id: entry.id });
+    expect(reply.content).toBe(view.ADMIN_CANNOT_REMOVE);
     expect(reply.content).toMatch(/member's own fact/);
     expect(reply.content).toMatch(/\/mymemory forget/);
     expect(reply.content).toMatch(/\/memory clear/);
     expect(mem.list(G)).toHaveLength(1);
+  });
+
+  test.each(memoryStore.KINDS)('remove of a %s: deleted if an admin may see that kind, refused and kept if not', async (kind) => {
+    await admin('enable', { enabled: true });
+    const { entry } = mem.add(G, { kind, text: `An entry of kind ${kind}.`, about: [ALEX] });
+    const allowed = memoryStore.ADMIN_KINDS.includes(kind);
+    expect((await admin('remove', { id: entry.id })).content).toBe(allowed ? 'Deleted.' : view.ADMIN_CANNOT_REMOVE);
+    expect(mem.list(G).map((e) => e.id)).toEqual(allowed ? [] : [entry.id]);
+  });
+
+  test('remove puts into words what the store answers: its refusal of a kind, and anything else that went wrong', async () => {
+    const seen = [];
+    const answer = (result) => { mem.remove = (...args) => { seen.push(args); return result; }; };
+    answer({ ok: false, reason: memoryStore.REASONS.NOT_ALLOWED });
+    expect((await admin('remove', { id: ' ABCDEF01 ' })).content).toBe(view.ADMIN_CANNOT_REMOVE);
+    expect(seen).toEqual([[G, 'abcdef01']]);                                   // the store is asked for the id as typed by the admin, tidied
+    for (const reason of [memoryStore.REASONS.UNAVAILABLE, memoryStore.REASONS.INVALID, memoryStore.REASONS.OFF]) {
+      answer({ ok: false, reason });
+      expect((await admin('remove', { id: 'abcdef01' })).content).toBe(view.CANNOT_CHANGE);
+    }
+    answer({ ok: true, removed: true });
+    expect((await admin('remove', { id: 'abcdef01' })).content).toBe('Deleted.');
+    answer({ ok: true, removed: false });
+    expect((await admin('remove', { id: 'abcdef01' })).content).toMatch(/no note or summary with that id/);
   });
 
   test('remove says when there is no such note or summary, and cannot reach another server', async () => {
@@ -499,6 +524,13 @@ describe('/mymemory', () => {
     mem.add(G, fact('Alex likes cake.'));
     expect((await member('forget', { id: ` ${entry.id.toUpperCase()} ` })).content).toBe('Deleted.');
     expect(mem.list(G).map((e) => e.text)).toEqual(['Alex likes cake.']);
+  });
+
+  test.each(memoryStore.KINDS)('forget deletes the member\'s own %s, whatever the kind', async (kind) => {
+    await admin('enable', { enabled: true });
+    const { entry } = mem.add(G, { kind, text: `An entry of kind ${kind}.`, about: [ALEX] });
+    expect((await member('forget', { id: entry.id })).content).toBe('Deleted.');
+    expect(mem.list(G)).toEqual([]);
   });
 
   test('forget cannot delete what belongs to someone else, and does not say whether it exists', async () => {

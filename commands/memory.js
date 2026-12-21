@@ -81,11 +81,9 @@ const HANDLERS = new Map([
 	}],
 	['remove', ({ interaction, memory, guildId }) => {
 		const id = interaction.options.getString('id', true).trim().toLowerCase();
-		const entry = memory.list(guildId)?.find((e) => e.id === id);
-		// A member's own fact is for that member to remove (or /memory clear), not for an admin to pick out one by one.
-		if (entry && !memoryStore.ADMIN_KINDS.includes(entry.kind)) return 'That is a member\'s own fact: they can delete it with /mymemory forget, or you can delete everything with /memory clear.';
+		// Which kinds an admin may delete one at a time is the store's rule: it refuses a member's own fact itself.
 		const result = memory.remove(guildId, id);
-		if (!result.ok) return view.CANNOT_CHANGE;
+		if (!result.ok) return result.reason === REASONS.NOT_ALLOWED ? view.ADMIN_CANNOT_REMOVE : view.CANNOT_CHANGE;
 		return result.removed ? 'Deleted.' : 'He holds no note or summary with that id. Use an id shown by /memory view.';
 	}],
 	['clear', ({ memory, guildId }) => {

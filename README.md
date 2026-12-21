@@ -323,7 +323,7 @@ Discord refuses the login and the bot stays down (the log says why). `npm run ch
 | `/memory enable enabled:<True\|False>` | Let him keep memories for this server, or stop him (what he holds stays until it expires or is cleared). |
 | `/memory status` | Whether memory is on here, how many notes, facts and summaries he holds, and whether the files are healthy. |
 | `/memory view` | The server notes and summaries he holds, with an id for each. Members' own facts are shown only to them (but `/memory clear` deletes those too). |
-| `/memory remove id:<id>` | Delete one server note or summary by its id. A member's own fact is not picked out this way: it goes with `/memory clear`, or the member deletes it. |
+| `/memory remove id:<id>` | Delete one server note or summary by its id. A member's own fact is not picked out this way: it goes with `/memory clear`, or the member deletes it (the memory store itself refuses it, so no command can get around that). |
 | `/memory clear` | Delete everything he holds for this server (the on/off setting is kept). |
 
 **Members are in charge of what is about them.** Anyone can use, in any server:
