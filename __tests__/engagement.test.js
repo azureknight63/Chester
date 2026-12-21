@@ -748,6 +748,47 @@ describe('the store: saving', () => {
     expect(s.getGuild(G1).level).toBe('off');
   });
 
+  test('a write that stops short is finished, so the file that is renamed into place is whole', () => {
+    const real = fs.writeSync;
+    const calls = [];
+    jest.spyOn(fs, 'writeSync').mockImplementation((fd, bytes, from, length) => {
+      calls.push(length);
+      return real(fd, bytes, from, Math.min(length, 7));            // the disk takes seven bytes at a time
+    });
+    const s = store();
+    s.setLevel(G1, 'friendly');
+    s.addChannel(G1, C1);
+    s.toggleOptOut(U1);
+    expect(calls.length).toBeGreaterThan(3);                        // it really was written in pieces
+    expect(saved()).toMatchObject({ guilds: { [G1]: { level: 'friendly', channels: [C1] } }, optOut: [U1] });
+  });
+
+  test('a write that takes no bytes at all is a failure, not an endless loop, and nothing is renamed over the real file', () => {
+    const s = store();
+    s.setLevel(G1, 'quiet');
+    jest.spyOn(fs, 'writeSync').mockImplementation(() => 0);
+    expect(() => s.setLevel(G1, 'lively')).toThrow(expect.objectContaining({ code: ERROR_CODES.SAVE }));
+    jest.restoreAllMocks();
+    expect(saved().guilds[G1].level).toBe('quiet');
+    expect(fs.readdirSync(dir)).toEqual(['engagement.json']);
+  });
+
+  test('the opt-outs are written before the servers, so a file cut short in the servers still gives them back', () => {
+    const s = store();
+    for (let i = 0; i < 30; i += 1) s.setLevel(`1${String(i).padStart(17, '0')}`, 'quiet');   // a long list of servers
+    s.toggleOptOut(U1);
+    s.toggleOptOut(U2);
+    const text = fs.readFileSync(file, 'utf8');
+    expect(text.indexOf('"optOut"')).toBeGreaterThan(-1);
+    expect(text.indexOf('"optOut"')).toBeLessThan(text.indexOf('"guilds"'));
+
+    fs.writeFileSync(file, text.slice(0, text.length - 40));        // cut short, deep inside the servers
+    expect(() => JSON.parse(fs.readFileSync(file, 'utf8'))).toThrow();
+    const again = store();
+    expect(again.isOptedOut(U1)).toBe(true);
+    expect(again.isOptedOut(U2)).toBe(true);
+  });
+
   test('a failed save says plainly what happened, and keeps the detail in `cause`, not in the message', () => {
     const s = createStore({ file: path.join(dir, 'no-such-folder', 'engagement.json'), log });
     const err = (() => { try { s.setLevel(G1, 'lively'); } catch (e) { return e; } return null; })();
@@ -822,7 +863,7 @@ describe('where the settings live (ENGAGEMENT_FILE)', () => {
 
   test('a blank value never turns into a store that quietly forgets: it writes to the default file', () => {
     jest.spyOn(fs, 'openSync').mockImplementation(() => 99);
-    jest.spyOn(fs, 'writeSync').mockImplementation(() => {});
+    jest.spyOn(fs, 'writeSync').mockImplementation((fd, bytes) => bytes.length);   // a write reports how much it wrote
     jest.spyOn(fs, 'fsyncSync').mockImplementation(() => {});
     jest.spyOn(fs, 'closeSync').mockImplementation(() => {});
     jest.spyOn(fs, 'rmSync').mockImplementation(() => {});
@@ -894,6 +935,8 @@ describe('neededIntents and the login explanation', () => {
     expect(both).toHaveLength(3);
     expect(both[1]).toMatch(/ENGAGEMENT=on/);
     expect(both[2]).toMatch(/MEMORY=on/);
+    expect(both[2]).toMatch(/\bIf\b/);                              // with both on it may not be the Server Members intent that was refused
+    expect(both[2]).not.toMatch(/which is not enabled/);
     expect(explainLoginFailure(new Error('Used disallowed intents'), { env: on, memory: false })).toHaveLength(2);
     expect(explainLoginFailure(new Error('Used disallowed intents'), { env: {} })).toHaveLength(1);
     expect(explainLoginFailure(new Error('An invalid token was provided.'), { env: on, memory: true })).toHaveLength(1);

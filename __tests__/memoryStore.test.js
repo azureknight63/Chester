@@ -5,8 +5,9 @@ const os = require('node:os');
 const path = require('node:path');
 const engagement = require('../engagement');
 const memoryStore = require('../memoryStore');
+const judge = require('../engagementJudge');
 
-const { createMemory, KINDS, LIMITS, TTL_MS, TTL_DAYS } = memoryStore;
+const { createMemory, KINDS, LIMITS, TTL_MS, TTL_DAYS, isReminderDue } = memoryStore;
 
 const G = '300000000000000001';
 const G2 = '300000000000000002';
@@ -1032,6 +1033,7 @@ describe('what is read back from a file is not trusted', () => {
     ['a date more than a day ahead', { at: 0 + Date.UTC(2026, 11, 20, 12, 0, 0) + DAY + 1 }],
     ['a date that is not a number', { at: '2026-12-20' }],
     ['an id that is not eight hex digits', { id: 'xyz' }],
+    ['an id that is a number which only looks like hex digits', { id: 12345678 }],
     ['a person list that is not a list', { about: ALEX }],
     ['no person list', { about: undefined }],
     ['an empty person list', { about: [] }],
@@ -1041,6 +1043,11 @@ describe('what is read back from a file is not trusted', () => {
   ])('an entry with %s is left out', (_name, bad) => {
     write([good(), { ...good(), id: 'abcdef02', ...bad }]);
     expect(make().list(G).map((e) => e.id)).toEqual(['abcdef01']);
+  });
+
+  test('two entries with one id: the first is kept, so that deleting by id cannot take the wrong one', () => {
+    write([good(), { ...good(), text: 'Another.' }]);
+    expect(make().list(G).map((e) => e.text)).toEqual(['Good.']);
   });
 
   test('a date up to a day ahead is believed, since clocks differ', () => {
@@ -1139,6 +1146,20 @@ describe('the text of an entry', () => {
   test('has spoiler and code marks taken out, since they can hide it or break the list it is shown in', () => {
     const { entry } = on().add(G, note('Likes ||secret|| and `code`.'));
     expect(entry.text).toBe("Likes secret and 'code'.");
+  });
+
+  test('that forms spoiler marks only once its hidden characters, angle brackets or think block are removed is refused, not stored and then erased as unreadable', () => {
+    const zeroWidth = String.fromCharCode(0x200B);
+    const forms = ['|<|secret|<|', `|${zeroWidth}|secret|${zeroWidth}|`, '|<think>x</think>|secret|<think>x</think>|'];
+    const mem = on();
+    for (const form of forms) {
+      // they really do come out as marks, so the refusal below is of something
+      expect([form, judge.cleanReply(form, {}, { maxChars: LIMITS.chars.note })]).toEqual([form, '||secret||']);
+      expect([form, mem.add(G, note(form))]).toEqual([form, { ok: false, reason: 'invalid' }]);
+    }
+    expect(mem.list(G)).toEqual([]);
+    expect(mem.add(G, note('Likes tea.')).ok).toBe(true);
+    expect(make().list(G).map((e) => e.text)).toEqual(['Likes tea.']);   // and an ordinary one is still there after a restart
   });
 
   test('is kept so that it reads back exactly as it was stored', () => {
@@ -1244,6 +1265,28 @@ describe('the records of who was sent the privacy notice', () => {
       ]);
     });
 
+    test('`include` is asked before the limit, so records that can never be reminded do not fill it', () => {
+      const mem = make({ dir: null });
+      mem.setOn(G, true);
+      mem.setOn(G2, true);
+      for (let i = 0; i < 5; i++) { mem.noteNotice(G2, idOf(i)); clock += 1000; }          // the longest overdue
+      for (let i = 10; i < 13; i++) { mem.noteNotice(G, idOf(i)); clock += 1000; }
+      clock += REMIND_MS;
+      expect(mem.dueNotices({ limit: 3 }).map((d) => d.guildId)).toEqual([G2, G2, G2]);    // without it, they take every place
+      expect(mem.dueNotices({ limit: 3, include: (guildId) => guildId === G }).map((d) => d.userId)).toEqual([idOf(10), idOf(11), idOf(12)]);
+      const asked = [];
+      mem.dueNotices({ include: (guildId, userId) => { asked.push([guildId, userId]); return true; } });
+      expect(asked).toContainEqual([G2, idOf(0)]);
+      expect(asked).toHaveLength(8);
+    });
+
+    test('isReminderDue is the one rule for it: told REMIND_DAYS ago to the millisecond, and never for someone who asked to stop', () => {
+      const t = 10 * REMIND_MS;
+      expect(isReminderDue({ at: t - REMIND_MS, stop: false }, t)).toBe(true);
+      expect(isReminderDue({ at: t - REMIND_MS + 1, stop: false }, t)).toBe(false);
+      expect(isReminderDue({ at: 0, stop: true }, t)).toBe(false);
+    });
+
     test('at most `limit` of them, 50 unless asked for another number, and none for a limit that is not a number of at least one', () => {
       const mem = make({ dir: null });
       mem.setOn(G, true);
@@ -1287,7 +1330,7 @@ describe('the records of who was sent the privacy notice', () => {
       const mem = on();
       mem.setOn(G2, true);
       for (const [guildId, who] of [[G, ALEX], [G, BO], [G2, ALEX]]) mem.noteNotice(guildId, who);
-      expect(mem.stopReminders(ALEX)).toEqual({ changed: 2, failed: 0, listFailed: false });
+      expect(mem.stopReminders(ALEX)).toEqual({ held: 2, changed: 2, failed: 0, listFailed: false });
       expect(mem.noticeFor(G, ALEX).notice.stop).toBe(true);
       expect(mem.noticeFor(G2, ALEX).notice.stop).toBe(true);
       expect(mem.noticeFor(G, BO).notice.stop).toBe(false);
@@ -1300,14 +1343,34 @@ describe('the records of who was sent the privacy notice', () => {
       mem.stopReminders(ALEX);
       const before = fs.statSync(file()).mtimeMs;
       clock += 1000;
-      expect(mem.stopReminders(ALEX)).toEqual({ changed: 0, failed: 0, listFailed: false });
+      expect(mem.stopReminders(ALEX)).toEqual({ held: 1, changed: 0, failed: 0, listFailed: false });
       expect(fs.statSync(file()).mtimeMs).toBe(before);
+    });
+
+    test('says whether anything of theirs was held: after /forgetme there is nothing to stop', () => {
+      const mem = on();
+      mem.noteNotice(G, ALEX);
+      mem.forgetMember(ALEX);
+      expect(mem.stopReminders(ALEX)).toEqual({ held: 0, changed: 0, failed: 0, listFailed: false });
+      expect(mem.hasStoppedReminders(ALEX)).toBe(false);
+    });
+
+    test('and whether they have asked, in any server', () => {
+      const mem = on();
+      mem.setOn(G2, true);
+      mem.noteNotice(G, ALEX);
+      mem.noteNotice(G2, BO);
+      expect(mem.hasStoppedReminders(ALEX)).toBe(false);
+      mem.stopReminders(ALEX);
+      expect(mem.hasStoppedReminders(ALEX)).toBe(true);
+      expect(mem.hasStoppedReminders(BO)).toBe(false);
+      expect(make().hasStoppedReminders(ALEX)).toBe(true);                                  // it is on disk, not only in memory
     });
 
     test('a person with no records changes nothing', () => {
       const mem = on();
       mem.noteNotice(G, BO);
-      expect(mem.stopReminders(ALEX)).toEqual({ changed: 0, failed: 0, listFailed: false });
+      expect(mem.stopReminders(ALEX)).toEqual({ held: 0, changed: 0, failed: 0, listFailed: false });
       expect(mem.noticeFor(G, BO).notice.stop).toBe(false);
     });
 
@@ -1339,7 +1402,7 @@ describe('the records of who was sent the privacy notice', () => {
       mem.noteNotice(G, ALEX);
       gateOn = false;
       mem.setOn(G, false);
-      expect(mem.stopReminders(ALEX)).toEqual({ changed: 1, failed: 0, listFailed: false });
+      expect(mem.stopReminders(ALEX)).toEqual({ held: 1, changed: 1, failed: 0, listFailed: false });
     });
 
     test('says how many servers could not be changed, and that the folder could not be listed', () => {

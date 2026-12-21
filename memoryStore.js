@@ -130,7 +130,12 @@ function defaultDir(env = process.env, base = __dirname) {
   return path.resolve(base, configured || 'memory');
 }
 
+const SPOILER_OR_CODE_MARKS = /\|\||`/;
+
 const emptyServer = () => ({ version: STORE_VERSION, on: false, entries: [], notices: {} });
+
+/** Whether a member's privacy-notice record says a reminder is due at time `t`: not stopped, and told long enough ago. */
+const isReminderDue = (notice, t) => !notice.stop && t - notice.at >= REMIND_MS;
 
 const isPlainObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 
@@ -158,7 +163,11 @@ const isValidAbout = (kind, about) => Array.isArray(about)
  */
 function cleanEntryText(text, kind) {
   if (typeof text !== 'string') return null;
-  return judge.cleanReply(text.replace(/\|\|/g, '').replace(/`/g, "'"), {}, { maxChars: LIMITS.chars[kind] });
+  const clean = judge.cleanReply(text.replace(/\|\|/g, '').replace(/`/g, "'"), {}, { maxChars: LIMITS.chars[kind] });
+  // cleanReply itself removes things (hidden characters, angle brackets, a <think> block) that can bring the two
+  // halves of a mark together again ("|<|"), so the marks are looked for once more: text that has them is
+  // refused, not stored (it would be rejected, and erased, the next time the file was read).
+  return clean !== null && !SPOILER_OR_CODE_MARKS.test(clean) ? clean : null;
 }
 
 const copy = (e) => ({ ...e, about: [...e.about] });
@@ -218,7 +227,7 @@ function createMemory({
 
   /** An entry as read from a file, or null if it is not one this version understands. Nothing is trusted: the text must already be what `add` would have kept. */
   const readEntry = (raw) => {
-    if (!raw || typeof raw !== 'object' || !ENTRY_ID.test(raw.id ?? '') || !KINDS.includes(raw.kind)) return null;
+    if (!raw || typeof raw !== 'object' || typeof raw.id !== 'string' || !ENTRY_ID.test(raw.id) || !KINDS.includes(raw.kind)) return null;
     if (!isValidAbout(raw.kind, raw.about) || !Number.isFinite(raw.at) || raw.at > now() + MAX_FUTURE_MS) return null;
     if (cleanEntryText(raw.text, raw.kind) !== raw.text) return null;
     return { id: raw.id, kind: raw.kind, text: raw.text, about: [...raw.about], at: raw.at };
@@ -254,7 +263,8 @@ function createMemory({
     if (parsed.notices !== undefined && !isPlainObject(parsed.notices)) {
       return fileProblem(guildId, 'its file is not in a form this version understands');
     }
-    const entries = parsed.entries.map(readEntry).filter(Boolean);
+    const seen = new Set();   // two entries with one id could not be told apart when one is deleted: the first is kept
+    const entries = parsed.entries.map(readEntry).filter((e) => e && !seen.has(e.id) && seen.add(e.id));
     const rawNotices = Object.entries(parsed.notices ?? {});
     const notices = {};
     for (const [userId, raw] of rawNotices) {
@@ -549,42 +559,56 @@ function createMemory({
     /**
      * Who is due a reminder: members told at least REMIND_DAYS ago, in servers where memory is on, who have not
      * asked to stop; the longest ago first, at most `limit`. Empty unless the operator's switch is on.
+     * `include` is asked about each one before the limit is applied: records that can never be reminded (a server
+     * Chester has left) would otherwise be the longest overdue for ever, and fill every batch.
+     * @param {{limit?: number, include?: (guildId: string, userId: string) => boolean}} [options]
      * @returns {{guildId: string, userId: string, at: number}[]}
      */
-    dueNotices({ limit = DUE_NOTICES_LIMIT } = {}) {
+    dueNotices({ limit = DUE_NOTICES_LIMIT, include = () => true } = {}) {
       if (!gate() || !(limit >= 1)) return [];
       const due = [];
       for (const guildId of knownServerIds().ids) {
         const data = load(guildId);
         if (!data?.on) continue;
         for (const [userId, notice] of Object.entries(data.notices)) {
-          if (!notice.stop && now() - notice.at >= REMIND_MS) due.push({ guildId, userId, at: notice.at });
+          if (isReminderDue(notice, now()) && include(guildId, userId)) due.push({ guildId, userId, at: notice.at });
         }
       }
       return due.sort((a, b) => a.at - b.at).slice(0, limit);
     },
 
+    /** Whether a person has asked, in any server whose file can be read, not to be reminded (that is carried to every server that notes them). */
+    hasStoppedReminders(userId) {
+      return stoppedAnywhere(String(userId));
+    },
+
     /**
      * A member asks never to be reminded again: every record of theirs, in every server, is marked
      * (and any server that notes them later copies it). Works whatever the switches say.
-     * @returns {{changed: number, failed: number, listFailed: boolean}}  records marked; servers whose file could not be changed; whether the folder could not be listed
+     * @returns {{held: number, changed: number, failed: number, listFailed: boolean}}  records of theirs there were (none after `/forgetme`, which deletes them: then there is nothing to mark, and it must not be said to be done); records newly marked; servers whose file could not be changed; whether the folder could not be listed
      */
     stopReminders(userId) {
       const who = String(userId);
       const { ids, listFailed } = knownServerIds();
+      let held = 0;
       let changed = 0;
       let failed = 0;
       for (const guildId of ids) {
         const result = commit(guildId, (data) => {
           const notice = data.notices[who];
-          if (!notice || notice.stop) return 0;
+          if (!notice) return { held: 0, changed: 0 };
+          const wasStopped = notice.stop;
           notice.stop = true;
-          return 1;
+          return { held: 1, changed: wasStopped ? 0 : 1 };
         });
-        if (result.ok) changed += result.value;
-        else failed += 1;
+        if (result.ok) {
+          held += result.value.held;
+          changed += result.value.changed;
+        } else {
+          failed += 1;
+        }
       }
-      return { changed, failed, listFailed };
+      return { held, changed, failed, listFailed };
     },
 
     /**
@@ -694,6 +718,7 @@ module.exports = {
   REMIND_MS,
   MAX_NOTICES,
   ENTRY_ID_LENGTH,
+  isReminderDue,
   isEnabled,
   defaultDir,
   createMemory,

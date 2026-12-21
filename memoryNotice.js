@@ -17,8 +17,12 @@
  *     Discord treats a burst of direct messages from a bot as spam. A queue that is full drops the
  *     newest (and says so in the log); reminders are looked for every REMIND_CHECK_MS, a few at a time.
  *   - A notice that was tried counts as sent, whether or not it arrived (closed messages are the usual
- *     reason), so nobody is tried over and over. An attempt that fails before a message could be tried
+ *     reason), so nobody is tried over and over: this process remembers each attempt, so that it holds
+ *     even when the record of it could not be saved. An attempt that fails before a message could be tried
  *     at all (the member could not be looked up) is not counted, and is tried again at the next look.
+ *   - A member who has left by the time their turn comes is not sent anything. A reminder that cannot be
+ *     sent (a server Chester is no longer in, say) is left alone for a day rather than looked at every time,
+ *     and reminders are only looked for in servers Chester is in, so they cannot crowd out the rest.
  *   - Nothing about the person is logged: not their name or id, only counts and server ids.
  *   - The button works whatever the switches say, so nobody is locked out of stopping reminders.
  */
@@ -40,6 +44,9 @@ const REMIND_BATCH = 20;                 // how many are taken from them at a ti
 const MAX_QUEUE = 200;                   // how many notices may wait; more are dropped
 const MAX_NAME_CHARS = 50;               // the longest server name shown in a notice
 const MAX_MESSAGE_CHARS = 2000;          // Discord's limit for a message
+const MAX_ATTEMPTS_KEPT = 5000;          // how many attempts this process remembers (the oldest are forgotten first)
+const SKIP_MS = 24 * 60 * 60_000;        // how long a reminder that could not be sent is left alone
+const SKIPPED_OUTCOMES = new Set(['no-server', 'not-needed', 'unavailable']);   // what makes a reminder wait: nothing changes by looking again soon
 const DM_CLOSED = 50007;                 // Discord: "Cannot send messages to this user"
 const UNKNOWN_MEMBER = 10007;            // Discord: "Unknown Member" (they have left)
 
@@ -54,6 +61,9 @@ const ADMIN_NOTE = `Every member who joins from now on is sent a private message
 const ADMIN_STATUS_NOTE = `New members are sent a private message about this, and a reminder every ${REMIND_DAYS} days.`;
 
 const STOPPED_TEXT = 'Done. I will not remind you about this again. The commands above keep working whenever you want them.';
+// Said instead when there is no record of them to mark: `/forgetme` deletes it, and a stop that is not recorded would be a promise nothing keeps.
+const NOTHING_TO_STOP_TEXT = 'I do not hold a reminder for you in any server (`/forgetme` deletes them), so there is nothing to stop. '
+  + 'If you join a server where my memory is on, I will send this notice again, once; `/quiet` is what stops that for good.';
 const NOT_STOPPED_TEXT = 'I could not save that just now. Please press the button again in a little while.';
 
 /** Control and formatting characters (line breaks, zero-width and direction marks) are not shown in a name. */
@@ -73,10 +83,11 @@ function serverLabel(name) {
 }
 
 /**
- * What the notice says. `reminder` is the second and later times.
- * @param {{ serverName?: string, reminder?: boolean }} [options]
+ * What the notice says. `reminder` is the second and later times. `stopped`: they have already asked, in another
+ * server, not to be reminded, so it does not promise reminders.
+ * @param {{ serverName?: string, reminder?: boolean, stopped?: boolean }} [options]
  */
-function noticeText({ serverName, reminder = false } = {}) {
+function noticeText({ serverName, reminder = false, stopped = false } = {}) {
   const where = serverLabel(serverName);
   return [
     reminder ? `**A reminder about memory in ${where}.**` : `**Welcome to ${where}!** A short note about privacy, from Chester.`,
@@ -93,18 +104,20 @@ function noticeText({ serverName, reminder = false } = {}) {
     '- `/forgetme` deletes everything I hold from you, in every server.',
     '- `/quiet` means I remember nothing about you, and never react to, reply to or welcome you on my own, anywhere (I still answer when you mention me). Run it again to undo it.',
     '',
-    reminder
-      ? `I remind you every ${REMIND_DAYS} days. The button below stops these reminders; the commands above keep working.`
-      : `I will remind you of this every ${REMIND_DAYS} days. The button below stops the reminders.`,
+    stopped
+      ? 'You asked me, in another server, not to remind you about this, so I will not.'
+      : reminder
+        ? `I remind you every ${REMIND_DAYS} days. The button below stops these reminders; the commands above keep working.`
+        : `I will remind you of this every ${REMIND_DAYS} days. The button below stops the reminders.`,
   ].join('\n');
 }
 
-/** The message to send: the text and the button, mentioning nobody and with no link preview. */
+/** The message to send: the text and the button (unless they have stopped the reminders already), mentioning nobody and with no link preview. */
 function noticePayload(options) {
   const button = new ButtonBuilder().setCustomId(STOP_ID).setLabel(STOP_LABEL).setStyle(ButtonStyle.Secondary);
   return {
     content: noticeText(options),
-    components: [new ActionRowBuilder().addComponents(button)],
+    components: options?.stopped ? [] : [new ActionRowBuilder().addComponents(button)],
     allowedMentions: { parse: [] },
     flags: MessageFlags.SuppressEmbeds,
   };
@@ -120,15 +133,18 @@ const isStopButton = (interaction) => interaction?.isButton?.() === true && inte
  */
 async function handleStopButton(interaction, { memory = memoryStore.getMemory(), log = console } = {}) {
   let done = false;
+  let nothingHeld = false;
   try {
     const result = memory.stopReminders(interaction.user.id);
     done = result.failed === 0 && !result.listFailed;
+    nothingHeld = done && !(result.held > 0);
   } catch (err) {
     log.error('[Memory] Could not stop a member\'s reminders:', firstLine(err));
   }
   if (!done) return interaction.reply({ content: NOT_STOPPED_TEXT });
-  const kept = `${interaction.message?.content ?? ''}\n\n${STOPPED_TEXT}`;
-  return interaction.update({ content: kept.length <= MAX_MESSAGE_CHARS ? kept : STOPPED_TEXT, components: [] });
+  const said = nothingHeld ? NOTHING_TO_STOP_TEXT : STOPPED_TEXT;
+  const kept = `${interaction.message?.content ?? ''}\n\n${said}`;
+  return interaction.update({ content: kept.length <= MAX_MESSAGE_CHARS ? kept : said, components: [] });
 }
 
 /**
@@ -153,6 +169,8 @@ function createNotifier({
 } = {}) {
   const queue = [];            // { guildId, userId, member } in the order they will be sent
   const queued = new Set();    // `${guildId}:${userId}` of what is in the queue
+  const attempted = new Map(); // `${guildId}:${userId}` -> when a notice was last tried, in this process (the record of it may not have been saved)
+  const skipUntil = new Map(); // `${guildId}:${userId}` -> until when a reminder that could not be sent is left alone
   const complain = createComplainer({ log });
   let sending = false;
 
@@ -170,13 +188,22 @@ function createNotifier({
     return true;
   }
 
+  const recentlyTried = (guildId, userId) => {
+    const at = attempted.get(keyOf({ guildId, userId }));
+    return at !== undefined && now() - at < REMIND_MS;
+  };
+
   /** Whether this member is due a notice now: never told, or told long enough ago and not asked to stop. null if the server's file cannot be read. */
   function dueFor(guildId, userId) {
+    if (recentlyTried(guildId, userId)) return false;   // tried already, whether or not that could be written down
     const told = memory.noticeFor(guildId, userId);
     if (!told.ok) return null;
     if (told.notice === null) return { reminder: false };
-    return !told.notice.stop && now() - told.notice.at >= REMIND_MS ? { reminder: true } : false;
+    return memoryStore.isReminderDue(told.notice, now()) ? { reminder: true } : false;
   }
+
+  /** Whether notices are wanted for this member now: both switches are on and they have not opted out. */
+  const wanted = (guildId, userId) => enabled() && memory.isOn(guildId) && !isOptedOut(userId);
 
   /** A member joined, or passed the server's membership screening: queue their notice if one is due. */
   function onMemberAdd(member) {
@@ -201,7 +228,13 @@ function createNotifier({
     if (!enabled()) return 0;
     let added = 0;
     try {
-      for (const { guildId, userId } of memory.dueNotices({ limit: REMIND_BATCH })) {
+      for (const [key, until] of skipUntil) if (until <= now()) skipUntil.delete(key);
+      // Only those that could be sent now: a reminder for a server Chester has left, or one waiting out a day, would
+      // otherwise be the longest overdue for ever and take every place in the batch.
+      const include = (guildId, userId) => Boolean(client.guilds?.cache?.get(guildId))
+        && !skipUntil.has(keyOf({ guildId, userId }))
+        && !recentlyTried(guildId, userId);
+      for (const { guildId, userId } of memory.dueNotices({ limit: REMIND_BATCH, include })) {
         if (enqueue({ guildId, userId, member: null })) added += 1;
       }
     } catch (err) {
@@ -212,7 +245,10 @@ function createNotifier({
 
   /** The member to send to: the one who joined, else one this process knows, else one asked for. Null if they have left. */
   async function memberFor(guild, { userId, member }) {
-    const known = member ?? guild.members?.cache?.get(userId);
+    const cache = guild.members?.cache;
+    // The member who joined waited in the queue: if they have left since, they are not sent a notice for a server they are not in.
+    if (member) return cache && !cache.has(userId) ? null : member;
+    const known = cache?.get(userId);
     if (known) return known;
     try {
       return await guild.members.fetch(userId);
@@ -225,7 +261,7 @@ function createNotifier({
   /** Sends one notice, after checking again that it is still wanted: a lot can change while one waits in the queue. */
   async function deliver(item) {
     const { guildId, userId } = item;
-    if (!enabled() || !memory.isOn(guildId) || isOptedOut(userId)) return 'not-needed';
+    if (!wanted(guildId, userId)) return 'not-needed';
     const due = dueFor(guildId, userId);
     if (due === null) return 'unavailable';
     if (due === false) return 'not-needed';
@@ -244,10 +280,13 @@ function createNotifier({
       return 'gone';
     }
     if (member.user?.bot || member.pending) return 'not-needed';
+    if (!wanted(guildId, userId)) return 'not-needed';   // they may have opted out, or an admin switched memory off, while they were looked up
 
     let outcome = 'sent';
+    // Asked in another server not to be reminded: the first notice here is still sent, without the promise or the button.
+    const stopped = !due.reminder && memory.hasStoppedReminders(userId);
     try {
-      await member.send(noticePayload({ serverName: guild.name, reminder: due.reminder }));
+      await member.send(noticePayload({ serverName: guild.name, reminder: due.reminder, stopped }));
     } catch (err) {
       if (err?.code !== DM_CLOSED) {
         complain(`send:${guildId}`, `[Memory] Server ${guildId}: a privacy notice could not be sent (${firstLine(err)}).`, now());
@@ -255,6 +294,10 @@ function createNotifier({
       outcome = err?.code === DM_CLOSED ? 'closed' : 'failed';
     }
     // Tried counts as told, however it went: a person whose messages are closed is not tried again until the next reminder is due.
+    // The process remembers it too, so that a record that cannot be saved does not mean another notice at the next look.
+    attempted.set(keyOf(item), now());
+    while (attempted.size > MAX_ATTEMPTS_KEPT) attempted.delete(attempted.keys().next().value);
+    if (isOptedOut(userId)) return outcome;   // they opted out while it was being sent: no record of them is made
     if (!memory.noteNotice(guildId, userId).ok) {
       complain(`note:${guildId}`, `[Memory] Server ${guildId}: could not note that a privacy notice was sent; that member may be sent another.`, now());
     }
@@ -272,7 +315,9 @@ function createNotifier({
     queued.delete(keyOf(item));
     sending = true;
     try {
-      return await deliver(item);
+      const outcome = await deliver(item);
+      if (SKIPPED_OUTCOMES.has(outcome)) skipUntil.set(keyOf(item), now() + SKIP_MS);
+      return outcome;
     } catch (err) {
       log.error('[Memory] Sending a privacy notice failed:', firstLine(err));
       return 'failed';
@@ -306,6 +351,7 @@ module.exports = {
   ADMIN_NOTE,
   ADMIN_STATUS_NOTE,
   STOPPED_TEXT,
+  NOTHING_TO_STOP_TEXT,
   NOT_STOPPED_TEXT,
   serverLabel,
   noticeText,

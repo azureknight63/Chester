@@ -9,6 +9,9 @@ const notice = require('../memoryNotice');
 const { createMemory, TTL_DAYS, REMIND_DAYS, REMIND_MS } = memoryStore;
 const { createNotifier } = notice;
 
+// Loading every command (to read their names) would load /quote, which fetches web pages as it loads.
+jest.mock('../commands/quote', () => ({ data: { name: 'quote' }, execute: jest.fn() }));
+
 const GUILD = '300000000000000001';
 const OTHER_GUILD = '300000000000000002';
 const ALEX = '200000000000000001';
@@ -54,10 +57,15 @@ function world({ memoryOn = true } = {}) {
   };
   const client = { guilds: { cache: new Map([[GUILD, guild]]) } };
   const notifier = createNotifier({ client, memory, isOptedOut: (id) => optedOut.has(id), enabled: () => gate, now: () => clock, log });
-  const person = (id, over = {}) => ({ id, user: { bot: false }, pending: false, guild, send: jest.fn(async () => ({})), ...over });
-  /** Someone the server can look up (for reminders, which are not about someone who has just joined). */
+  // Someone who has just joined is in the server's member cache, as discord.js puts them there before it tells anyone.
+  const person = (id, over = {}, { cached = true } = {}) => {
+    const member = { id, user: { bot: false }, pending: false, guild, send: jest.fn(async () => ({})), ...over };
+    if (cached) guild.members.cache.set(id, member);
+    return member;
+  };
+  /** Someone the server can look up, but is not cached (for reminders, which are not about someone who has just joined). */
   const known = (id, over) => {
-    const member = person(id, over);
+    const member = person(id, over, { cached: false });
     lookable.set(id, member);
     return member;
   };
@@ -284,6 +292,7 @@ describe('pressing "Don\'t remind me again"', () => {
 
   test('a message too long to add to is replaced by the confirmation alone', async () => {
     const w = world();
+    w.memory.noteNotice(GUILD, ALEX);
     const interaction = press(ALEX, 'x'.repeat(notice.MAX_MESSAGE_CHARS - 10));
     await notice.handleStopButton(interaction, { memory: w.memory, log });
     expect(interaction.update).toHaveBeenCalledWith({ content: notice.STOPPED_TEXT, components: [] });
@@ -291,6 +300,7 @@ describe('pressing "Don\'t remind me again"', () => {
 
   test('a message of exactly the right length is added to', async () => {
     const w = world();
+    w.memory.noteNotice(GUILD, ALEX);
     const room = notice.MAX_MESSAGE_CHARS - notice.STOPPED_TEXT.length - 2;
     const interaction = press(ALEX, 'x'.repeat(room));
     await notice.handleStopButton(interaction, { memory: w.memory, log });
@@ -299,16 +309,38 @@ describe('pressing "Don\'t remind me again"', () => {
 
   test('a message with no text is answered with the confirmation', async () => {
     const w = world();
+    w.memory.noteNotice(GUILD, ALEX);
     const interaction = { user: { id: ALEX }, update: jest.fn(async () => {}), reply: jest.fn() };
     await notice.handleStopButton(interaction, { memory: w.memory, log });
     expect(interaction.update.mock.calls[0][0].content.trim()).toBe(notice.STOPPED_TEXT);
   });
 
-  test('a person with nothing recorded is still told it is done (there is nothing to remind them of)', async () => {
+  test('a person with nothing recorded is told there is nothing to stop, not that it is done', async () => {
     const w = world();
     const interaction = press(CY);
     await notice.handleStopButton(interaction, { memory: w.memory, log });
-    expect(interaction.update).toHaveBeenCalled();
+    expect(interaction.update).toHaveBeenCalledWith({ content: `The notice.\n\n${notice.NOTHING_TO_STOP_TEXT}`, components: [] });
+    expect(notice.NOTHING_TO_STOP_TEXT).toContain('/forgetme');
+    expect(notice.NOTHING_TO_STOP_TEXT).not.toContain('Done');
+    expect(w.memory.noticeFor(GUILD, CY)).toEqual({ ok: true, notice: null });     // and no record is made to keep a promise nothing could keep
+  });
+
+  test('the same for someone who ran /forgetme after the notice, which deleted their record', async () => {
+    const w = world();
+    w.memory.noteNotice(GUILD, ALEX);
+    w.memory.forgetMember(ALEX);
+    const interaction = press(ALEX);
+    await notice.handleStopButton(interaction, { memory: w.memory, log });
+    expect(interaction.update.mock.calls[0][0].content).toContain(notice.NOTHING_TO_STOP_TEXT);
+  });
+
+  test('someone who had stopped already is told it is done, as the record says so', async () => {
+    const w = world();
+    w.memory.noteNotice(GUILD, ALEX);
+    w.memory.stopReminders(ALEX);
+    const interaction = press(ALEX);
+    await notice.handleStopButton(interaction, { memory: w.memory, log });
+    expect(interaction.update.mock.calls[0][0].content).toContain(notice.STOPPED_TEXT);
   });
 });
 
@@ -698,6 +730,119 @@ describe('reminders', () => {
     expect(w.notifier.status().waiting).toBe(1);
     expect(await w.notifier.tick()).toBe('sent');
     expect(await w.notifier.tick()).toBeNull();
+  });
+});
+
+describe('when a notice cannot be written down, and when things change while it waits', () => {
+  const idOf = (i) => `2${String(i).padStart(17, '0')}`;
+  afterEach(() => jest.restoreAllMocks());
+
+  test('a reminder that was sent but could not be recorded is not sent again at every look', async () => {
+    const w = world();
+    w.memory.noteNotice(GUILD, ALEX);
+    const member = w.known(ALEX);
+    clock += REMIND_MS;
+    jest.spyOn(w.memory, 'noteNotice').mockReturnValue({ ok: false, reason: 'unavailable' });
+    expect(w.notifier.remindDue()).toBe(1);
+    expect(await w.notifier.tick()).toBe('sent');
+    for (let look = 0; look < 5; look++) {
+      clock += 30 * 60_000;
+      expect(w.notifier.remindDue()).toBe(0);
+    }
+    expect(await w.notifier.tick()).toBeNull();
+    expect(member.send).toHaveBeenCalledTimes(1);
+    clock += REMIND_MS;                                       // a whole period on, it is due again, as it would be had it been recorded
+    expect(w.notifier.remindDue()).toBe(1);
+  });
+
+  test('and a member who joins again meanwhile is not queued for another', async () => {
+    const w = world();
+    jest.spyOn(w.memory, 'noteNotice').mockReturnValue({ ok: false, reason: 'unavailable' });
+    expect(await joined(w, w.person(ALEX))).toBe('sent');
+    w.notifier.onMemberAdd(w.person(ALEX));
+    expect(w.notifier.status()).toEqual({ waiting: 0 });
+  });
+
+  test('reminders that cannot be sent (a server Chester has left) do not crowd out the ones that can', async () => {
+    const w = world();
+    w.memory.setOn(OTHER_GUILD, true);                        // memory is on there, but Chester is not in it: it is not among the client's servers
+    for (let i = 0; i < notice.REMIND_BATCH + 5; i++) { w.memory.noteNotice(OTHER_GUILD, idOf(i)); clock += 1000; }
+    w.memory.noteNotice(GUILD, ALEX);
+    const member = w.known(ALEX);
+    clock += REMIND_MS;
+    expect(w.memory.dueNotices({ limit: notice.REMIND_BATCH }).every((d) => d.guildId === OTHER_GUILD)).toBe(true);   // they are the longest overdue
+    expect(w.notifier.remindDue()).toBe(1);
+    expect(await w.notifier.tick()).toBe('sent');
+    expect(member.send).toHaveBeenCalledTimes(1);
+  });
+
+  test('a reminder that was not needed is left alone for a day, then looked at again', async () => {
+    const w = world();
+    w.memory.noteNotice(GUILD, BO);
+    w.known(BO);
+    clock += REMIND_MS;
+    optedOut.add(BO);
+    expect(w.notifier.remindDue()).toBe(1);
+    expect(await w.notifier.tick()).toBe('not-needed');
+    clock += 30 * 60_000;
+    expect(w.notifier.remindDue()).toBe(0);
+    clock += DAY;
+    expect(w.notifier.remindDue()).toBe(1);
+  });
+
+  test('a member who joined and left while they waited is not sent a notice, and no record of them is made', async () => {
+    const w = world();
+    const member = w.person(ALEX);
+    w.notifier.onMemberAdd(member);
+    w.guild.members.cache.delete(ALEX);
+    expect(await w.notifier.tick()).toBe('gone');
+    expect(member.send).not.toHaveBeenCalled();
+    expect(w.memory.noticeFor(GUILD, ALEX)).toEqual({ ok: true, notice: null });
+  });
+
+  test.each([
+    ['they opt out', () => optedOut.add(ALEX)],
+    ['an admin switches memory off', (w) => w.memory.setOn(GUILD, false)],
+  ])('nothing is sent if, while they are looked up, %s', async (_name, change) => {
+    const w = world();
+    w.memory.noteNotice(GUILD, ALEX);
+    clock += REMIND_MS;
+    const member = w.known(ALEX);
+    w.guild.members.fetch.mockImplementationOnce(async () => { change(w); return member; });
+    w.notifier.remindDue();
+    expect(await w.notifier.tick()).toBe('not-needed');
+    expect(member.send).not.toHaveBeenCalled();
+  });
+
+  test('if they opt out while it is being sent, no record of them is made', async () => {
+    const w = world();
+    const member = w.person(ALEX, { send: jest.fn(async () => { optedOut.add(ALEX); return {}; }) });
+    const noted = jest.spyOn(w.memory, 'noteNotice');
+    expect(await joined(w, member)).toBe('sent');
+    expect(noted).not.toHaveBeenCalled();
+    expect(w.memory.noticeFor(GUILD, ALEX)).toEqual({ ok: true, notice: null });
+  });
+
+  test('someone who asked, in another server, not to be reminded is sent this one without a promise of reminders or a button', async () => {
+    const w = world();
+    w.memory.setOn(OTHER_GUILD, true);
+    w.memory.noteNotice(OTHER_GUILD, ALEX);
+    w.memory.stopReminders(ALEX);
+    const member = w.person(ALEX);
+    expect(await joined(w, member)).toBe('sent');
+    const [payload] = member.send.mock.calls[0];
+    expect(payload.content).toContain('You asked me, in another server, not to remind you');
+    expect(payload.content).not.toContain('I will remind you');
+    expect(payload.components).toEqual([]);
+    expect(w.memory.noticeFor(GUILD, ALEX).notice.stop).toBe(true);
+  });
+
+  test('anyone else is sent the button', async () => {
+    const w = world();
+    const member = w.person(BO);
+    await joined(w, member);
+    expect(member.send.mock.calls[0][0].components).toHaveLength(1);
+    expect(member.send.mock.calls[0][0].content).toContain('I will remind you of this every');
   });
 });
 

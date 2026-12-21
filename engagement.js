@@ -5,7 +5,8 @@
  * starting conversations without being mentioned). This file holds:
  *
  *   - the global gate: nothing here does anything unless the operator sets
- *     ENGAGEMENT=on in .env, and the extra Discord intents are only requested then;
+ *     ENGAGEMENT=on in .env, and the privileged intents engagement needs are only requested
+ *     then (MEMORY=on asks for the Server Members intent by itself: see gatewayIntents);
  *   - the settings store: each server's level, allowed channels, greeting and quiet
  *     hours, and the global list of members who asked to be left alone.
  *
@@ -126,8 +127,9 @@ function explainLoginFailure(err, { env = process.env, memory = false } = {}) {
       + '`npm run check:engagement` shows what is enabled.');
   }
   if (intentsRefused && memory) {
-    lines.push('[FATAL] MEMORY=on asks for the Server Members intent, which is not enabled in the Discord Developer Portal. '
-      + 'Enable it there (Bot > Privileged Gateway Intents) or unset MEMORY, then restart.');
+    // Discord does not say which intent it refused, and with ENGAGEMENT=on as well it may not be this one.
+    lines.push('[FATAL] MEMORY=on asks for the Server Members intent. If that is not enabled in the Discord Developer Portal, '
+      + 'enable it there (Bot > Privileged Gateway Intents) or unset MEMORY, then restart.');
   }
   return lines;
 }
@@ -244,12 +246,22 @@ function removeQuietly(file) {
   try { fs.rmSync(file, { force: true }); } catch { /* nothing more to do */ }
 }
 
-/** Writes a file that survives a crash: contents flushed to disk before the caller renames it into place. */
+/**
+ * Writes a file that survives a crash: contents flushed to disk before the caller renames it into place.
+ * A write can stop short (the disk fills part-way), and what it did not write must not be renamed over
+ * the real file as if it were whole: so it writes until every byte is out, and throws if it cannot.
+ */
 function writeDurably(file, text) {
   removeQuietly(file);   // never write through a leftover file (or a link someone planted)
   const fd = fs.openSync(file, 'wx', OWNER_ONLY);
   try {
-    fs.writeSync(fd, text);
+    const bytes = Buffer.from(text, 'utf8');
+    let done = 0;
+    while (done < bytes.length) {
+      const wrote = fs.writeSync(fd, bytes, done, bytes.length - done);
+      if (!(wrote > 0)) throw new Error(`wrote ${done} of ${bytes.length} bytes`);
+      done += wrote;
+    }
     fs.fsyncSync(fd);
   } finally {
     fs.closeSync(fd);
@@ -324,7 +336,10 @@ function createStore({ file = defaultFile(), log = console, retryMs = RETRY_AFTE
     if (!file) return;
     const tmp = `${file}.tmp`;
     try {
-      writeDurably(tmp, JSON.stringify({ version: STORE_VERSION, ...data }, null, 2));
+      // The opt-outs go first: if the file is ever cut short, the part that matters most is the part most likely
+      // to be whole (salvageOptOut reads them from a file that is no longer valid JSON).
+      const { optOut, ...rest } = data;
+      writeDurably(tmp, JSON.stringify({ version: STORE_VERSION, optOut, ...rest }, null, 2));
       fs.renameSync(tmp, file);
     } catch (err) {
       removeQuietly(tmp);

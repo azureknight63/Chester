@@ -14,6 +14,7 @@ const engagement = require('./engagement');
 const engagementRunner = require('./engagementRunner');
 const memoryStore = require('./memoryStore');
 const memoryNotice = require('./memoryNotice');
+const { firstLine } = require('./engagementLog');
 
 /**
  * Environment-based Bot Credential Selection
@@ -57,6 +58,10 @@ const commandsWithDelays = [
 	// ("forgetme" goes through every server's file, so it is not for spamming)
 	"library", "ping", "quote", "quiet", "forgetme"
 ];
+
+// The commands that are about one person's own data. The log line for an interaction does not name who ran them:
+// a record of who opted out, or who asked to be forgotten, is the thing those commands exist to avoid keeping.
+const commandsThatDoNotNameThePerson = new Set(['quiet', 'forgetme', 'mymemory']);
 
 function updateTimers() {
 	/*
@@ -155,6 +160,28 @@ for (const file of commandFiles) {
 	}
 })();
 
+// discord.js hands a rejected async listener to the client's 'error' event, and with nobody listening that event is
+// thrown and ends the process: a single reply that Discord refuses (an interaction that has expired, 10062) would
+// stop the bot. So it is listened for, and what is logged is the first line only: a Discord API error carries the
+// interaction's token in its url, and that token can answer as the bot for a quarter of an hour.
+discordClient.on(Events.Error, (error) => console.error('[Discord] The client reported an error:', firstLine(error)));
+
+const logRefusedReply = (error) => console.error('[Discord] Discord refused a reply:', firstLine(error));
+
+/** Tell the person a command failed. It never throws: it runs inside a catch, where the interaction may be what failed. */
+async function sayCommandFailed(interaction) {
+	const reply = { content: 'There was an error while executing this command!', ephemeral: true };
+	try {
+		if (interaction.replied || interaction.deferred) {
+			await interaction.followUp(reply);
+		} else {
+			await interaction.reply(reply);
+		}
+	} catch (error) {
+		logRefusedReply(error);
+	}
+}
+
 discordClient.on(Events.InteractionCreate, async interaction => {
 	// The button on the privacy notice (a direct message). It is handled first, and without the log line below,
 	// which would name the person. It works whatever MEMORY says, so nobody is locked out of stopping the reminders.
@@ -162,14 +189,16 @@ discordClient.on(Events.InteractionCreate, async interaction => {
 		try {
 			await memoryNotice.handleStopButton(interaction);
 		} catch (error) {
-			console.error('[Memory] The "Don\'t remind me again" button failed:', error);
+			console.error('[Memory] The "Don\'t remind me again" button failed:', firstLine(error));
 		}
 		return;
 	}
 	// A command run in a DM has no named channel, and a channel the bot has not cached has none either.
 	const unnamed = interaction.inGuild?.() ? 'an uncached channel' : 'a direct message';
 	const where = interaction.channel?.name ? `#${interaction.channel.name}` : unnamed;
-	console.log(`${interaction.user.tag} in ${where} triggered an interaction.`);
+	const who = interaction.isChatInputCommand?.() && commandsThatDoNotNameThePerson.has(interaction.commandName)
+		? 'Someone' : interaction.user.tag;
+	console.log(`${who} in ${where} triggered an interaction.`);
 	if (interaction.isChatInputCommand()) {
 		const command = interaction.client.commands.get(interaction.commandName);
 		if (!command) {
@@ -184,7 +213,7 @@ discordClient.on(Events.InteractionCreate, async interaction => {
 				userTimers[userID] = Math.floor(Date.now() / 1000); // add user to the userTimers delay list
 				user_ready_for_command = true;
 			} else {
-				await interaction.reply({ content: 'Sorry, but you must wait a few seconds before using this command again.', ephemeral: true });
+				await interaction.reply({ content: 'Sorry, but you must wait a few seconds before using this command again.', ephemeral: true }).catch(logRefusedReply);
 			}
 		} else {
 			user_ready_for_command = true;
@@ -194,16 +223,13 @@ discordClient.on(Events.InteractionCreate, async interaction => {
 				await command.execute(interaction);
 				analytics.recordCommand(interaction.commandName).catch(() => { });
 			} catch (error) {
-				console.error(error);
-				if (interaction.replied || interaction.deferred) {
-					await interaction.followUp({ content: 'There was an error while executing this command!', ephemeral: true });
-				} else {
-					await interaction.reply({ content: 'There was an error while executing this command!', ephemeral: true });
-				}
+				// The stack, not the error object: a Discord API error would print its url, and the token in it.
+				console.error(`The command ${interaction.commandName} failed:`, error?.stack ?? firstLine(error));
+				await sayCommandFailed(interaction);
 			}
 		}
 	} else {
-		console.log(interaction);
+		console.log(`An interaction of type ${interaction.type} was ignored.`);
 		return;
 	}
 });
