@@ -213,6 +213,23 @@ function channelVerdict(guild, info) {
 // The Governor: rate caps over rolling windows
 // ---------------------------------------------------------------------------
 
+/** Whether something of this kind done at `t` is past what the Governor must remember of it, as of `now`. */
+const isForgotten = (now, t, kind) => !(now - t < retentionMs(kind));
+
+/** The time of the oldest event of each kind, Infinity for a kind with none: all that prune() needs to know to tell that nothing has expired. */
+function oldestByKind(events) {
+  const oldest = Object.fromEntries(BEHAVIOURS.map((kind) => [kind, Infinity]));
+  for (const e of events) oldest[e.kind] = Math.min(oldest[e.kind], e.t);
+  return oldest;
+}
+
+/** The events in one server's bucket (none for a server he has no events for), or in every bucket when no server is named. */
+function* eventsIn(buckets, guildId) {
+  for (const bucket of guildId === undefined ? buckets.values() : [buckets.get(guildId)]) {
+    if (bucket) yield* bucket.events;
+  }
+}
+
 /**
  * Remembers what he did and when, and says whether doing more would break a cap.
  * Times are epoch milliseconds, ids are compared as strings. The protocol is: ask with
@@ -223,27 +240,51 @@ function channelVerdict(guild, info) {
  * Asking is forgiving (anything it cannot make sense of is "no", or "not due"); recording is
  * strict (a mistake in what is recorded would silently stop a cap from ever filling, so it
  * throws).
+ *
+ * What he did is kept per server, in a bucket of its own, and every cap is about one server (a
+ * channel belongs to one), so a question or a write only ever reads the events of the server it is
+ * about (and prune() only looks into a bucket in which something has expired): a busy server does
+ * not slow the others down. footprint() shows how much is held.
  */
 class Governor {
   constructor() {
-    this.events = [];             // { t, kind, guildId, channelId }
-    this.evaluated = new Map();   // channelId -> time of its last evaluation
+    // guildId -> { events: [{ t, kind, channelId }], oldest: { [kind]: the time of its oldest event } }
+    this.buckets = new Map();
+    // channelId -> time of its last evaluation, the longest ago first (markEvaluated moves a channel to the end)
+    this.evaluated = new Map();
   }
 
-  /** Forgets what is older than the longest window that looks at it, so memory stays bounded. Runs on every write. */
+  /**
+   * Forgets what is older than the longest window that looks at it, so memory stays bounded. Runs on
+   * every write. A server whose events have all gone loses its bucket, so servers he has left do not
+   * pile up. The work does not grow with the number of events he holds: a bucket is only looked into
+   * when its oldest event of some kind has expired (it remembers those times), and the schedule is
+   * read from its oldest end only, up to the first channel that was evaluated recently enough.
+   */
   prune(now) {
-    this.events = this.events.filter((e) => now - e.t < retentionMs(e.kind));
+    for (const [guildId, bucket] of this.buckets) {
+      if (!BEHAVIOURS.some((kind) => isForgotten(now, bucket.oldest[kind], kind))) continue;
+      bucket.events = bucket.events.filter((e) => !isForgotten(now, e.t, e.kind));
+      if (bucket.events.length === 0) this.buckets.delete(guildId);
+      else bucket.oldest = oldestByKind(bucket.events);
+    }
     for (const [channelId, t] of this.evaluated) {
-      if (now - t >= DAY) this.evaluated.delete(channelId);
+      if (!(now - t >= DAY)) break;
+      this.evaluated.delete(channelId);
     }
   }
 
-  /** How many `kind` events in the last `windowMs`, optionally for one channel and/or one server. */
+  /**
+   * How many `kind` events in the last `windowMs`, optionally for one channel and/or one server.
+   * Naming the server is what keeps this to that server's bucket; without it every bucket is read
+   * (nothing in the bot asks that way).
+   */
   count(kind, now, windowMs, scope) {
-    const inWindow = (e) => e.kind === kind && now - e.t < windowMs;
-    const inScope = (e) => (scope.channelId === undefined || e.channelId === scope.channelId)
-      && (scope.guildId === undefined || e.guildId === scope.guildId);
-    return this.events.filter((e) => inWindow(e) && inScope(e)).length;
+    let n = 0;
+    for (const e of eventsIn(this.buckets, scope.guildId)) {
+      if (e.kind === kind && now - e.t < windowMs && (scope.channelId === undefined || e.channelId === scope.channelId)) n += 1;
+    }
+    return n;
   }
 
   /** Is an active channel due another look (one LLM call) under this level's schedule? */
@@ -259,6 +300,7 @@ class Governor {
   markEvaluated({ channelId }, now = Date.now()) {
     const channel = idOf(channelId);
     if (channel === null || !isTime(now)) throw new TypeError('markEvaluated needs a channel id and a time');
+    this.evaluated.delete(channel);   // set() alone would leave a channel where it was: this puts it at the end, so the schedule stays oldest first
     this.evaluated.set(channel, now);
     this.prune(now);
   }
@@ -277,7 +319,7 @@ class Governor {
     if (guild === null || channel === null) return { ok: false, why: 'no server or channel to count against' };
     if (!isTime(now)) return { ok: false, why: 'the time is unreadable' };
     const rules = rulesFor(level);
-    const inChannel = { channelId: channel };
+    const inChannel = { guildId: guild, channelId: channel };
     const inGuild = { guildId: guild };
 
     switch (behaviour) {
@@ -318,7 +360,13 @@ class Governor {
     if (!BEHAVIOURS.includes(behaviour) || guild === null || channel === null || !isTime(now)) {
       throw new TypeError('record needs a known behaviour, a server id, a channel id and a time');
     }
-    this.events.push({ t: now, kind: behaviour, guildId: guild, channelId: channel });
+    let bucket = this.buckets.get(guild);
+    if (bucket === undefined) {
+      bucket = { events: [], oldest: oldestByKind([]) };
+      this.buckets.set(guild, bucket);
+    }
+    bucket.events.push({ t: now, kind: behaviour, channelId: channel });
+    bucket.oldest[behaviour] = Math.min(bucket.oldest[behaviour], now);
     this.prune(now);
   }
 
@@ -326,6 +374,13 @@ class Governor {
   usage(guildId, now = Date.now()) {
     const where = { guildId: String(guildId) };
     return Object.fromEntries(BEHAVIOURS.map((behaviour) => [behaviour, this.count(behaviour, now, DAY, where)]));
+  }
+
+  /** How much is held in memory, to look at (tests, debugging): servers with a bucket, events in them, channels on the schedule. Changes nothing. */
+  footprint() {
+    let events = 0;
+    for (const bucket of this.buckets.values()) events += bucket.events.length;
+    return { guilds: this.buckets.size, events, channels: this.evaluated.size };
   }
 }
 

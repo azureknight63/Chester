@@ -448,7 +448,7 @@ describe('the Governor: caps', () => {
     expect(g.allow('start', ctx('lively', C2), T0 + 2 * DAY).ok).toBe(false);   // ...but the cap still does
     g.record('react', ctx('lively', C2), T0 + 3 * DAY + HOUR);
     expect(g.allow('start', ctx('lively', C2), T0 + 3 * DAY + HOUR).ok).toBe(true);
-    expect(g.events.filter((e) => e.kind === 'start')).toHaveLength(0);   // and once the window has passed it is forgotten, so memory stays bounded
+    expect(g.count('start', T0 + 3 * DAY + HOUR, Infinity, { guildId: G })).toBe(0);   // and once the window has passed it is forgotten, so memory stays bounded (a window of Infinity counts whatever is still held)
   });
 
   test('a level that does not allow the behaviour refuses it, caps or no caps', () => {
@@ -499,7 +499,7 @@ describe('the Governor: what it cannot make sense of', () => {
     const g = new Governor();
     g.record('react', ctx(), T0);
     expect(() => g.record(behaviour, ctx(scope), now)).toThrow(TypeError);
-    expect(g.events).toHaveLength(1);                              // the earlier one was not wiped by a NaN
+    expect(g.footprint().events).toBe(1);                          // the earlier one was not wiped by a NaN
   });
 
   test('markEvaluated() throws on a missing channel or a time that is not finite; evaluationDue() says "not due"', () => {
@@ -556,11 +556,11 @@ describe('the Governor: schedule and usage', () => {
       g.record('react', { guildId: G, channelId: C1 }, T0 + i);
       g.markEvaluated({ channelId: String(10 ** 15 + i) }, T0 + i);
     }
-    expect(g.events).toHaveLength(50);
+    expect(g.footprint().events).toBe(50);
     expect(g.evaluated.size).toBe(50);
     // Each way of writing prunes by itself (checked on separate governors, so one cannot hide the other).
     g.record('react', { guildId: G, channelId: C1 }, T0 + 2 * DAY);
-    expect(g.events).toHaveLength(1);              // only the new one is left
+    expect(g.footprint().events).toBe(1);          // only the new one is left
     expect(g.evaluated.size).toBe(0);              // and the old schedule entries went with it
   });
 
@@ -572,7 +572,7 @@ describe('the Governor: schedule and usage', () => {
     }
     g.markEvaluated({ channelId: C2 }, T0 + 2 * DAY);
     expect(g.evaluated.size).toBe(1);
-    expect(g.events).toHaveLength(0);
+    expect(g.footprint().events).toBe(0);
   });
 
   test('asking (allow, usage, evaluationDue) never changes what is remembered', () => {
@@ -582,7 +582,7 @@ describe('the Governor: schedule and usage', () => {
     g.allow('react', { guildId: G, channelId: C1, level: 'quiet' }, T0 + 2 * DAY);
     g.usage(G, T0 + 2 * DAY);
     g.evaluationDue({ channelId: C1, level: 'quiet' }, T0 + 2 * DAY);
-    expect(g.events).toHaveLength(1);
+    expect(g.footprint().events).toBe(1);
     expect(g.evaluated.size).toBe(1);
   });
 
@@ -596,6 +596,529 @@ describe('the Governor: schedule and usage', () => {
     expect(getGovernor()).toBe(g);
     _resetGovernor();
     expect(getGovernor()).not.toBe(g);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The Governor with several servers at once. These pin what he does when he is in many servers: they were
+// written against the version that kept one flat list for all of them, and hold unchanged for the version
+// that keeps a bucket per server.
+// ---------------------------------------------------------------------------
+
+describe('what the module offers (the shape of the Governor is not changed by how it stores things)', () => {
+  test('the module exports exactly these names', () => {
+    expect(Object.keys(policy).sort()).toEqual([
+      'BEHAVIOURS', 'Governor', 'LEVEL_BLURB', 'RULES', '_resetGovernor', 'channelInfo', 'channelVerdict', 'decide', 'describeDays',
+      'describeQuietHours', 'getGovernor', 'governedChannelId', 'hasQuietHours', 'inQuietHours', 'isChannelInfo', 'levelAllows',
+      'localHour', 'plural', 'retentionMs', 'rulesFor',
+    ]);
+  });
+
+  test('the Governor has exactly these methods, and a fresh one answers every question with nothing', () => {
+    expect(Object.getOwnPropertyNames(Governor.prototype).sort()).toEqual([
+      'allow', 'constructor', 'count', 'evaluationDue', 'footprint', 'markEvaluated', 'prune', 'record', 'usage',
+    ]);
+    const g = new Governor();
+    expect(g.usage(G, T0)).toEqual({ react: 0, chime: 0, start: 0 });
+    expect(g.count('react', T0, DAY, {})).toBe(0);
+    expect(g.evaluationDue({ channelId: C1, level: 'friendly' }, T0)).toBe(true);
+    expect(g.allow('start', { guildId: G, channelId: C1, level: 'lively' }, T0)).toEqual({ ok: true });
+    expect(() => g.prune(T0)).not.toThrow();
+  });
+});
+
+describe('the Governor across several servers', () => {
+  const guilds = ['111111111111111111', '222222222222222222', '333333333333333333', '555555555555555555'];
+  // Channel ids are unique across Discord, so each server here has channels of its own.
+  const channelOf = (guild, n) => `${guild.slice(0, 4)}${String(n).padStart(14, '0')}`;
+  const where = (guild, n = 1) => ({ guildId: guild, channelId: channelOf(guild, n) });
+  const ctxOf = (guild, level, n = 1) => ({ ...where(guild, n), level });
+
+  // What he still remembers, whatever its age: a window of Infinity looks back for ever, so this counts every
+  // event that has not been forgotten yet. (It is how these tests see pruning without looking inside.)
+  const retained = (g, now) => BEHAVIOURS.reduce((sum, kind) => sum + g.count(kind, now, Infinity, {}), 0);
+  const retainedIn = (g, guild, now) => BEHAVIOURS.reduce((sum, kind) => sum + g.count(kind, now, Infinity, { guildId: guild }), 0);
+
+  test('each server has its own caps: filling one leaves the others as they were', () => {
+    const g = new Governor();
+    const [busy, ...others] = guilds;
+    for (let i = 0; i < RULES.lively.reactionsPerHour; i++) g.record('react', where(busy), T0 + i);
+    for (let i = 0; i < RULES.lively.chimesPerDay; i++) g.record('chime', where(busy, 2 + i), T0 + i);
+    g.record('start', where(busy, 9), T0);
+    const later = T0 + 5 * MIN;
+    expect(g.allow('react', ctxOf(busy, 'lively'), later).ok).toBe(false);
+    expect(g.allow('chime', ctxOf(busy, 'lively', 7), later).ok).toBe(false);            // the server's daily cap, a channel that never replied
+    expect(g.allow('start', ctxOf(busy, 'lively', 8), later).ok).toBe(false);
+    for (const guild of others) {
+      for (const behaviour of BEHAVIOURS) expect([guild, behaviour, g.allow(behaviour, ctxOf(guild, 'lively'), later)]).toEqual([guild, behaviour, { ok: true }]);
+    }
+  });
+
+  test('count answers for one server, one channel, both, or everything, and only for the kind and the window asked', () => {
+    const g = new Governor();
+    const [a, b] = guilds;
+    g.record('react', where(a, 1), T0);
+    g.record('react', where(a, 1), T0 + MIN);
+    g.record('react', where(a, 2), T0 + MIN);
+    g.record('chime', where(a, 1), T0 + MIN);
+    g.record('react', where(b, 1), T0 + MIN);
+    const now = T0 + 10 * MIN;
+    expect(g.count('react', now, HOUR, { guildId: a })).toBe(3);
+    expect(g.count('react', now, HOUR, { guildId: b })).toBe(1);
+    expect(g.count('react', now, HOUR, { guildId: a, channelId: channelOf(a, 1) })).toBe(2);
+    expect(g.count('react', now, HOUR, { guildId: a, channelId: channelOf(a, 2) })).toBe(1);
+    expect(g.count('react', now, HOUR, { channelId: channelOf(b, 1) })).toBe(1);
+    expect(g.count('react', now, HOUR, {})).toBe(4);
+    expect(g.count('chime', now, HOUR, {})).toBe(1);
+    expect(g.count('start', now, HOUR, {})).toBe(0);
+    expect(g.count('react', now, 9 * MIN + 1, { guildId: a })).toBe(2);                   // the first one is 10 minutes old
+    expect(g.count('react', now, 9 * MIN, { guildId: a })).toBe(0);
+    expect(g.count('react', now, HOUR, { guildId: '999999999999999999' })).toBe(0);       // a server he has never been in
+  });
+
+  test('an event is in a window up to, not including, its age; one from after the question counts too', () => {
+    const g = new Governor();
+    g.record('react', where(guilds[0]), T0);
+    expect(g.count('react', T0 + HOUR - 1, HOUR, { guildId: guilds[0] })).toBe(1);
+    expect(g.count('react', T0 + HOUR, HOUR, { guildId: guilds[0] })).toBe(0);
+    expect(g.count('react', T0 - MIN, HOUR, { guildId: guilds[0] })).toBe(1);             // asked about a moment before it happened
+  });
+
+  test('ids are compared as they are stored (strings): a number does not match the string it prints as', () => {
+    const g = new Governor();
+    g.record('react', { guildId: 5, channelId: 6 }, T0);
+    expect(g.count('react', T0, HOUR, { guildId: '5' })).toBe(1);
+    expect(g.count('react', T0, HOUR, { channelId: '6' })).toBe(1);
+    expect(g.count('react', T0, HOUR, { guildId: 5 })).toBe(0);
+    expect(g.count('react', T0, HOUR, { channelId: 6 })).toBe(0);
+    expect(g.usage(5, T0)).toEqual({ react: 1, chime: 0, start: 0 });                    // usage asks with the id as text
+    expect(g.usage('5', T0)).toEqual({ react: 1, chime: 0, start: 0 });
+  });
+
+  test('usage is one server\'s last 24 hours, and an unknown or missing server has none', () => {
+    const g = new Governor();
+    const [a, b] = guilds;
+    g.record('react', where(a), T0);
+    g.record('chime', where(a), T0 + MIN);
+    g.record('start', where(a, 2), T0 + 2 * MIN);
+    g.record('react', where(b), T0 + 3 * MIN);
+    expect(g.usage(a, T0 + HOUR)).toEqual({ react: 1, chime: 1, start: 1 });
+    expect(g.usage(b, T0 + HOUR)).toEqual({ react: 1, chime: 0, start: 0 });
+    expect(g.usage('999999999999999999', T0 + HOUR)).toEqual({ react: 0, chime: 0, start: 0 });
+    expect(g.usage(undefined, T0 + HOUR)).toEqual({ react: 0, chime: 0, start: 0 });
+    expect(g.usage(a, T0 + DAY + 2 * MIN)).toEqual({ react: 0, chime: 0, start: 0 });     // the 24 hours have rolled past them
+    expect(g.usage(a, NaN)).toEqual({ react: 0, chime: 0, start: 0 });                    // a time that is no time counts nothing
+  });
+
+  test('each kind is remembered for its own retention, and a write in one server forgets what has expired in the others', () => {
+    const g = new Governor();
+    for (const guild of guilds) for (const kind of BEHAVIOURS) g.record(kind, where(guild), T0);
+    const everything = guilds.length * BEHAVIOURS.length;
+    expect(retained(g, T0)).toBe(everything);
+    g.record('react', where(guilds[3], 2), T0 + DAY - 1);                                 // a hair short of a day on: nothing has expired yet
+    expect(retained(g, T0 + DAY - 1)).toBe(everything + 1);
+    g.record('react', where(guilds[3], 2), T0 + DAY);                                     // a day on: reactions and replies go, in every server; starters stay
+    expect(retained(g, T0 + DAY)).toBe(guilds.length + 2);
+    for (const guild of guilds.slice(0, 3)) expect(retainedIn(g, guild, T0 + DAY)).toBe(1);   // just its starter
+    g.record('chime', where(guilds[0]), T0 + 3 * DAY - 1);                                // starters have one more millisecond
+    expect(retained(g, T0 + 3 * DAY - 1)).toBe(guilds.length + 1);
+    g.record('chime', where(guilds[0]), T0 + 3 * DAY);
+    expect(retained(g, T0 + 3 * DAY)).toBe(2);                                            // the starters are gone; the two replies are a millisecond apart
+    expect(retainedIn(g, guilds[0], T0 + 3 * DAY)).toBe(2);
+    expect(retainedIn(g, guilds[1], T0 + 3 * DAY)).toBe(0);
+  });
+
+  test('prune() on its own forgets exactly what a write would, in every server, and records nothing', () => {
+    const g = new Governor();
+    for (const guild of guilds) for (const kind of BEHAVIOURS) g.record(kind, where(guild), T0);
+    g.prune(T0 + DAY - 1);
+    expect(retained(g, T0)).toBe(guilds.length * BEHAVIOURS.length);
+    g.prune(T0 + DAY);
+    expect(retained(g, T0 + DAY)).toBe(guilds.length);                                    // the starters
+    g.prune(T0 + 3 * DAY - 1);
+    expect(retained(g, T0 + DAY)).toBe(guilds.length);
+    g.prune(T0 + 3 * DAY);
+    expect(retained(g, T0 + 3 * DAY)).toBe(0);
+    expect(g.usage(guilds[0], T0 + 3 * DAY)).toEqual({ react: 0, chime: 0, start: 0 });
+  });
+
+  test('a server he has left, and so never writes in again, is forgotten once its events expire', () => {
+    const g = new Governor();
+    g.record('react', where(guilds[0]), T0);
+    g.record('start', where(guilds[1]), T0);
+    g.record('react', where(guilds[2]), T0 + DAY + HOUR);
+    expect(retainedIn(g, guilds[0], T0 + DAY + HOUR)).toBe(0);
+    expect(retainedIn(g, guilds[1], T0 + DAY + HOUR)).toBe(1);                            // still inside a starter's three days
+    g.record('react', where(guilds[2]), T0 + 4 * DAY);
+    expect(retainedIn(g, guilds[1], T0 + 4 * DAY)).toBe(0);
+    expect(retained(g, T0 + 4 * DAY)).toBe(1);
+  });
+
+  test('events recorded out of order are counted and forgotten by their own time, not by when they arrived', () => {
+    const g = new Governor();
+    g.record('react', where(guilds[0]), T0 + 2 * HOUR);
+    g.record('react', where(guilds[0]), T0);                                              // arrives later, happened earlier
+    expect(g.count('react', T0 + 2 * HOUR + MIN, HOUR, { guildId: guilds[0] })).toBe(1);
+    expect(g.count('react', T0 + 2 * HOUR + MIN, 3 * HOUR, { guildId: guilds[0] })).toBe(2);
+    g.record('chime', where(guilds[1]), T0 + DAY + HOUR);                                 // the earlier of the two reactions expired, the other has not
+    expect(retainedIn(g, guilds[0], T0 + DAY + HOUR)).toBe(1);
+  });
+
+  test('the schedule does not depend on the server: channels are looked at on their own clocks', () => {
+    const g = new Governor();
+    for (const [i, guild] of guilds.entries()) g.markEvaluated({ channelId: channelOf(guild, 1) }, T0 + i * MIN);
+    expect(g.evaluated.size).toBe(guilds.length);
+    expect(g.evaluationDue({ channelId: channelOf(guilds[0], 1), level: 'friendly' }, T0 + 9 * MIN)).toBe(false);
+    expect(g.evaluationDue({ channelId: channelOf(guilds[0], 1), level: 'friendly' }, T0 + 10 * MIN)).toBe(true);
+    expect(g.evaluationDue({ channelId: channelOf(guilds[3], 1), level: 'friendly' }, T0 + 10 * MIN)).toBe(false);   // marked 3 minutes later
+    expect(g.evaluationDue({ channelId: channelOf(guilds[3], 2), level: 'friendly' }, T0)).toBe(true);                // never marked
+    g.record('react', where(guilds[0]), T0 + 2 * DAY);                                                                  // a write forgets schedules a day old
+    expect(g.evaluated.size).toBe(0);
+  });
+
+  test('strictness is unchanged: recording junk throws and leaves every server as it was, asking about junk is a plain no', () => {
+    const g = new Governor();
+    for (const guild of guilds) g.record('react', where(guild), T0);
+    for (const bad of [
+      () => g.record('react', { guildId: undefined, channelId: '1' }, T0),
+      () => g.record('react', { guildId: '', channelId: '1' }, T0),
+      () => g.record('react', { guildId: guilds[0], channelId: null }, T0),
+      () => g.record('nope', where(guilds[0]), T0),
+      () => g.record('react', where(guilds[0]), NaN),
+      () => g.record('react', where(guilds[0]), '5'),
+    ]) expect(bad).toThrow(TypeError);
+    expect(retained(g, T0)).toBe(guilds.length);
+    expect(g.allow('react', { guildId: guilds[0], channelId: undefined, level: 'quiet' }, T0).ok).toBe(false);
+    expect(g.allow('react', ctxOf(guilds[0], 'quiet'), NaN).ok).toBe(false);
+    expect(g.allow('react', ctxOf(guilds[0], 'nonsense'), T0).ok).toBe(false);
+    expect(g.allow('react', ctxOf(guilds[0], 'quiet'), T0).ok).toBe(true);
+  });
+
+  test('asking about a server (allow, count, usage) leaves nothing behind for it, however many servers are asked about', () => {
+    const g = new Governor();
+    g.record('react', where(guilds[0]), T0);
+    for (let i = 0; i < 50; i++) {
+      const stranger = `7${String(i).padStart(17, '0')}`;
+      g.allow('react', { guildId: stranger, channelId: `${stranger}1`, level: 'lively' }, T0);
+      g.allow('start', { guildId: stranger, channelId: `${stranger}1`, level: 'lively' }, T0);
+      g.usage(stranger, T0);
+      g.count('chime', T0, DAY, { guildId: stranger });
+      g.prune(T0);
+    }
+    expect(retained(g, T0)).toBe(1);
+  });
+
+  // The same questions put to a deliberately naive model: one flat list, filtered on every question and every write.
+  // This is the whole contract of the Governor in a few lines, and a long, seeded run of mixed traffic must never
+  // make the Governor and the model disagree.
+  test('a long run of mixed traffic in several servers always agrees with a naive model of the contract', () => {
+    const naive = () => {
+      let events = [];
+      const schedule = new Map();
+      const model = {
+        record(kind, { guildId, channelId }, t) { events.push({ t, kind, guildId, channelId }); model.prune(t); },
+        prune(now) {
+          events = events.filter((e) => now - e.t < retentionMs(e.kind));
+          for (const [channelId, t] of schedule) if (now - t >= DAY) schedule.delete(channelId);
+        },
+        size: () => events.length,
+        mark(channelId, t) { schedule.set(channelId, t); model.prune(t); },
+        scheduled: () => schedule.size,
+        due(channelId, level, now) {
+          const { evalEveryMs } = rulesFor(level);
+          const last = schedule.get(channelId);
+          return Boolean(evalEveryMs) && (last === undefined || now - last >= evalEveryMs);
+        },
+        count(kind, now, windowMs, { guildId, channelId }) {
+          return events.filter((e) => e.kind === kind && now - e.t < windowMs
+            && (guildId === undefined || e.guildId === guildId) && (channelId === undefined || e.channelId === channelId)).length;
+        },
+        allows(behaviour, { guildId, channelId, level }, now) {
+          if (!levelAllows(level, behaviour)) return false;
+          const rules = rulesFor(level);
+          if (behaviour === 'react') return model.count('react', now, HOUR, { guildId, channelId }) < rules.reactionsPerHour;
+          if (behaviour === 'chime') {
+            return model.count('chime', now, rules.chimeCooldownMs, { guildId, channelId }) === 0
+              && model.count('chime', now, DAY, { guildId }) < rules.chimesPerDay;
+          }
+          return model.count('start', now, rules.starterEveryMs, { guildId }) === 0;
+        },
+      };
+      return model;
+    };
+    const levels = ['quiet', 'friendly', 'lively', 'lively', 'off'];
+    // Runs mixed traffic through the Governor and the model side by side, checking every answer. `stepsBack` lets the clock step back now and then.
+    const drive = ({ seed, steps, stepsBack }) => {
+      const rand = () => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return seed / 2 ** 32; };
+      const pick = (list) => list[Math.floor(rand() * list.length)];
+      const g = new Governor();
+      const model = naive();
+      const seen = { allowed: new Set(), refused: new Set(), forgot: 0, backwards: 0 };
+      let now = T0;
+      let before = 0;
+      for (let step = 0; step < steps; step++) {
+        const mode = rand();
+        if (stepsBack && mode < 0.03) { now -= pick([MIN, HOUR, 2 * DAY]); seen.backwards += 1; }
+        else if (mode < 0.78) now += Math.floor(rand() * 3 * MIN);
+        else if (mode < 0.97) now += Math.floor(rand() * 8 * HOUR);
+        else now += pick([DAY, 2 * DAY, 4 * DAY]);
+
+        const guild = pick(guilds);
+        const channel = pick([1, 2, 3]);
+        const scope = ctxOf(guild, pick(levels), channel);
+        const behaviour = pick(BEHAVIOURS);
+        const op = rand();
+        if (op < 0.4) {                                                                 // the real flow: ask, and act if allowed
+          const verdict = g.allow(behaviour, scope, now).ok;
+          expect([step, behaviour, scope, verdict]).toEqual([step, behaviour, scope, model.allows(behaviour, scope, now)]);
+          (verdict ? seen.allowed : seen.refused).add(`${scope.level}/${behaviour}`);
+          if (verdict) { g.record(behaviour, where(guild, channel), now); model.record(behaviour, where(guild, channel), now); }
+        } else if (op < 0.65) {                                                         // recorded whatever the caps say
+          g.record(behaviour, where(guild, channel), now);
+          model.record(behaviour, where(guild, channel), now);
+        } else if (op < 0.7) {
+          g.prune(now);
+          model.prune(now);
+        } else if (op < 0.78) {
+          const asked = pick([{ guildId: guild }, { guildId: guild, channelId: channelOf(guild, channel) }, { channelId: channelOf(guild, channel) }, {}]);
+          const window = pick([MIN, HOUR, DAY, 3 * DAY, Infinity]);
+          expect([step, g.count(behaviour, now, window, asked)]).toEqual([step, model.count(behaviour, now, window, asked)]);
+        } else if (op < 0.88) {
+          const usage = g.usage(guild, now);
+          for (const kind of BEHAVIOURS) expect([step, kind, usage[kind]]).toEqual([step, kind, model.count(kind, now, DAY, { guildId: guild })]);
+        } else {                                                                        // the schedule of channels to look at
+          const channelId = channelOf(guild, channel);
+          if (rand() < 0.5) { g.markEvaluated({ channelId }, now); model.mark(channelId, now); }
+          expect([step, g.evaluationDue({ channelId, level: scope.level }, now)]).toEqual([step, model.due(channelId, scope.level, now)]);
+        }
+        expect([step, retained(g, now)]).toEqual([step, model.size()]);                  // and it has forgotten exactly as much
+        // The schedule is dropped oldest first, up to the first entry that is still fresh: with a clock that only moves forward
+        // that is exactly the model's, and when the clock stepped back an entry marked out of order may outlast it a little.
+        if (stepsBack) expect(g.evaluated.size).toBeGreaterThanOrEqual(model.scheduled());
+        else expect([step, g.evaluated.size]).toEqual([step, model.scheduled()]);
+        if (model.size() < before) seen.forgot += 1;
+        before = model.size();
+      }
+      return seen;
+    };
+    // Not vacuous: each run asked, was refused and was allowed for every behaviour, and forgot things.
+    const sawEverything = (seen) => {
+      for (const behaviour of BEHAVIOURS) {
+        expect([behaviour, [...seen.allowed].some((s) => s.endsWith(`/${behaviour}`))]).toEqual([behaviour, true]);
+        expect([behaviour, [...seen.refused].some((s) => s.endsWith(`/${behaviour}`))]).toEqual([behaviour, true]);
+      }
+      expect(seen.forgot).toBeGreaterThan(20);
+    };
+
+    sawEverything(drive({ seed: 20261220, steps: 1500, stepsBack: false }));
+    const withBackSteps = drive({ seed: 20261221, steps: 1500, stepsBack: true });
+    sawEverything(withBackSteps);
+    expect(withBackSteps.backwards).toBeGreaterThan(10);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// One bucket per server: what the Governor holds, and how much of it a question or a write has to read
+// ---------------------------------------------------------------------------
+
+describe('the Governor: one bucket per server', () => {
+  const A = '111111111111111111';
+  const B = '222222222222222222';
+  const SHARED = '999999999999999999';   // one channel id in two servers: Discord never does that, but the caps are per server and must not rely on it
+  const nobody = { react: 0, chime: 0, start: 0 };
+
+  test('what one server did never affects another\'s caps or counts, even when both name the same channel id', () => {
+    const g = new Governor();
+    const cap = RULES.lively.reactionsPerHour;
+    for (let i = 0; i < cap; i++) g.record('react', { guildId: A, channelId: SHARED }, T0 + i);
+    g.record('chime', { guildId: A, channelId: SHARED }, T0);
+    g.record('start', { guildId: A, channelId: SHARED }, T0);
+    const later = T0 + MIN;
+    const inA = { guildId: A, channelId: SHARED, level: 'lively' };
+    const inB = { guildId: B, channelId: SHARED, level: 'lively' };
+    for (const behaviour of BEHAVIOURS) expect([behaviour, g.allow(behaviour, inA, later).ok]).toEqual([behaviour, false]);   // A is full on every count, so the next lines are not vacuous
+    for (const behaviour of BEHAVIOURS) expect([behaviour, g.allow(behaviour, inB, later)]).toEqual([behaviour, { ok: true }]);
+    expect(g.usage(B, later)).toEqual(nobody);
+    expect(g.count('react', later, DAY, { guildId: B, channelId: SHARED })).toBe(0);
+    expect(g.count('react', later, DAY, { guildId: A, channelId: SHARED })).toBe(cap);
+
+    g.record('chime', { guildId: B, channelId: SHARED }, later);                            // and B's own events do not show up in A's
+    expect(g.usage(A, later)).toEqual({ react: cap, chime: 1, start: 1 });
+    expect(g.usage(B, later)).toEqual({ react: 0, chime: 1, start: 0 });
+    expect(g.count('chime', later, DAY, { guildId: A, channelId: SHARED })).toBe(1);
+  });
+
+  test('a server whose events have all expired has no bucket any more, whether a write elsewhere or prune() clears it', () => {
+    const g = new Governor();
+    g.record('react', { guildId: A, channelId: C1 }, T0);
+    g.record('chime', { guildId: B, channelId: C2 }, T0 + HOUR);
+    expect(g.footprint()).toEqual({ guilds: 2, events: 2, channels: 0 });
+    g.record('react', { guildId: B, channelId: C2 }, T0 + DAY);                             // A's reaction is exactly a day old: gone, and with it A's bucket
+    expect(g.footprint()).toEqual({ guilds: 1, events: 2, channels: 0 });
+    g.prune(T0 + DAY + HOUR);                                                               // B's chime is a day old now
+    expect(g.footprint()).toEqual({ guilds: 1, events: 1, channels: 0 });
+    g.prune(T0 + 2 * DAY);
+    expect(g.footprint()).toEqual({ guilds: 0, events: 0, channels: 0 });
+    expect(g.usage(A, T0 + 2 * DAY)).toEqual(nobody);
+    g.record('react', { guildId: A, channelId: C1 }, T0 + 2 * DAY);                         // a server that comes back simply starts a new bucket
+    expect(g.footprint()).toEqual({ guilds: 1, events: 1, channels: 0 });
+  });
+
+  test('a bucket stays while anything in it is still remembered: a starter outlives what was recorded beside it', () => {
+    const g = new Governor();
+    g.record('react', { guildId: A, channelId: C1 }, T0);
+    g.record('start', { guildId: A, channelId: C1 }, T0);
+    g.prune(T0 + 2 * DAY);
+    expect(g.footprint()).toEqual({ guilds: 1, events: 1, channels: 0 });
+    g.prune(T0 + 3 * DAY - 1);
+    expect(g.footprint().guilds).toBe(1);
+    g.prune(T0 + 3 * DAY);
+    expect(g.footprint().guilds).toBe(0);
+  });
+
+  test('asking about servers he has never heard of leaves nothing behind (no bucket, no schedule entry)', () => {
+    const g = new Governor();
+    g.record('react', { guildId: A, channelId: C1 }, T0);
+    const before = g.footprint();
+    for (let i = 0; i < 200; i++) {
+      const stranger = `8${String(i).padStart(17, '0')}`;
+      for (const behaviour of BEHAVIOURS) g.allow(behaviour, { guildId: stranger, channelId: `${stranger}0`, level: 'lively' }, T0);
+      g.usage(stranger, T0);
+      g.count('react', T0, DAY, { guildId: stranger, channelId: `${stranger}0` });
+      g.evaluationDue({ channelId: `${stranger}0`, level: 'lively' }, T0);
+    }
+    expect(g.footprint()).toEqual(before);
+  });
+
+  test('servers he has left do not pile up: over weeks of servers coming and going, only the recent ones are held', () => {
+    const g = new Governor();
+    const stay = 2 * DAY;                         // each server is posted in, hourly, for two days and then left
+    let mostGuilds = 0;
+    let mostEvents = 0;
+    for (let h = 0; h < 60 * 24; h++) {
+      const now = T0 + h * HOUR;
+      for (let server = 0; server < 150; server++) {
+        const joined = server * 6 * HOUR;       // a new server every six hours
+        if (now - T0 >= joined && now - T0 < joined + stay) g.record('react', { guildId: `5${String(server).padStart(17, '0')}`, channelId: `6${String(server).padStart(17, '0')}` }, now);
+      }
+      mostGuilds = Math.max(mostGuilds, g.footprint().guilds);
+      mostEvents = Math.max(mostEvents, g.footprint().events);
+    }
+    // Servers are held for their stay plus the day the reactions are remembered; every one of them posted at most 24 an hour-long day.
+    const overlapping = Math.ceil((stay + DAY) / (6 * HOUR)) + 1;
+    expect(mostGuilds).toBeLessThanOrEqual(overlapping);
+    expect(mostGuilds).toBeGreaterThan(5);        // so many servers did come and go
+    expect(mostEvents).toBeLessThanOrEqual(overlapping * 24);
+    g.prune(T0 + 70 * DAY);
+    expect(g.footprint()).toEqual({ guilds: 0, events: 0, channels: 0 });
+  });
+
+  describe('work is bounded by the server asked about, not by how many servers there are', () => {
+    // These look inside, like the tests above that read `evaluated`: each bucket's event list is wrapped so that every
+    // read of it is counted, which is the one way to see what a question or a write did not look at.
+    const NOW = T0 + 12 * HOUR + MIN;
+    const idOf = (i) => `4${String(i).padStart(17, '0')}`;
+    const chanOf = (i) => `5${String(i).padStart(17, '0')}`;
+    const retainedOf = (g, guild, now) => BEHAVIOURS.reduce((sum, kind) => sum + g.count(kind, now, Infinity, { guildId: guild }), 0);   // what a server holds, whatever its age
+    const hold = (n, extra = () => {}) => {
+      const g = new Governor();
+      extra(g);
+      for (let i = 0; i < n; i++) for (let j = 0; j < 5; j++) g.record('react', { guildId: idOf(i), channelId: chanOf(i) }, T0 + j * MIN);
+      return g;
+    };
+    const watch = (g) => {
+      const reads = new Map();
+      for (const [guild, bucket] of g.buckets) {
+        reads.set(guild, 0);
+        bucket.events = new Proxy(bucket.events, { get(target, key, receiver) { reads.set(guild, reads.get(guild) + 1); return Reflect.get(target, key, receiver); } });
+      }
+      return reads;
+    };
+    const readsOutside = (reads, guild) => [...reads].filter(([id]) => id !== guild).reduce((sum, [, n]) => sum + n, 0);
+
+    test('asking and recording read only the events of the server they are about', () => {
+      const g = hold(300);
+      const reads = watch(g);
+      const mine = idOf(7);
+      const scope = { guildId: mine, channelId: chanOf(7), level: 'lively' };
+      for (const behaviour of BEHAVIOURS) g.allow(behaviour, scope, NOW);
+      g.usage(mine, NOW);
+      g.count('react', NOW, HOUR, { guildId: mine, channelId: chanOf(7) });
+      g.record('react', scope, NOW);
+      g.markEvaluated({ channelId: chanOf(7) }, NOW);
+      g.evaluationDue({ channelId: chanOf(7), level: 'lively' }, NOW);
+      expect(reads.get(mine)).toBeGreaterThan(0);                // it did read its own
+      expect(readsOutside(reads, mine)).toBe(0);                 // and nobody else's
+      expect(g.footprint().guilds).toBe(300);
+
+      g.count('react', NOW, HOUR, {});                           // asking about no server in particular does read them all: the watching works
+      expect(readsOutside(reads, mine)).toBeGreaterThan(300);
+    });
+
+    test('a write reads inside a bucket only when something in it has expired, and only that bucket', () => {
+      const old = idOf(9999);
+      const g = hold(300, (governor) => governor.record('react', { guildId: old, channelId: chanOf(9999) }, T0 - 12 * HOUR));   // a day old at NOW
+      expect(g.footprint().guilds).toBe(301);
+      const reads = watch(g);
+      g.record('react', { guildId: idOf(7), channelId: chanOf(7) }, NOW);
+      expect(reads.get(old)).toBeGreaterThan(0);                 // the one with an expired event was looked into...
+      expect(reads.get(idOf(7))).toBeGreaterThan(0);             // ...so was the one written to (to add the event)...
+      expect([...reads].filter(([id]) => id !== old && id !== idOf(7)).every(([, n]) => n === 0)).toBe(true);   // ...and no other
+      expect(g.footprint().guilds).toBe(300);                    // the old one was dropped, being empty
+    });
+
+    test('a bucket that has been cleaned out is not looked into again until something else in it expires', () => {
+      const slow = idOf(777);
+      const g = hold(50, (governor) => {
+        governor.record('react', { guildId: slow, channelId: chanOf(777) }, T0 - 12 * HOUR);   // expires at T0 + 12 hours
+        governor.record('react', { guildId: slow, channelId: chanOf(777) }, T0 - 2 * HOUR);    // expires at T0 + 22 hours
+      });
+      expect(g.footprint().guilds).toBe(51);
+      let reads = watch(g);
+      g.record('react', { guildId: idOf(2), channelId: chanOf(2) }, NOW);                    // the first one has expired, the second has not
+      expect(reads.get(slow)).toBeGreaterThan(0);
+      expect(retainedOf(g, slow, NOW)).toBe(1);
+      reads = watch(g);
+      g.record('react', { guildId: idOf(2), channelId: chanOf(2) }, NOW + MIN);
+      g.record('react', { guildId: idOf(3), channelId: chanOf(3) }, NOW + 2 * MIN);
+      expect(reads.get(slow)).toBe(0);                                                       // not looked into again...
+      g.record('react', { guildId: idOf(3), channelId: chanOf(3) }, T0 + 22 * HOUR + MIN);   // ...until its second one has expired too
+      expect(g.footprint().guilds).toBe(50);
+    });
+
+    class CountingMap extends Map {
+      static tally = { n: 0 };
+      *[Symbol.iterator]() { for (const entry of super.entries()) { CountingMap.tally.n += 1; yield entry; } }
+      entries() { return this[Symbol.iterator](); }
+      *keys() { for (const [key] of this) yield key; }
+      *values() { for (const [, value] of this) yield value; }
+      forEach(fn, thisArg) { for (const [key, value] of this) fn.call(thisArg, value, key, this); }
+    }
+
+    test('the schedule is read from its oldest end, up to the first channel that is still fresh', () => {
+      const g = new Governor();
+      for (let i = 0; i < 500; i++) g.markEvaluated({ channelId: chanOf(i) }, T0 + i * 1000);
+      g.evaluated = new CountingMap(g.evaluated);
+      CountingMap.tally.n = 0;
+      g.record('react', { guildId: A, channelId: C1 }, T0 + HOUR);                          // all 500 are fresh
+      expect(CountingMap.tally.n).toBeLessThanOrEqual(1);
+      expect(g.footprint().channels).toBe(500);
+      g.prune(T0 + 2 * DAY);                                                                // all expired: this is work that has to be done
+      expect(CountingMap.tally.n).toBeGreaterThanOrEqual(500);
+      expect(g.footprint().channels).toBe(0);
+    });
+  });
+
+  test('a channel he looks at again goes to the back of the schedule, so one he keeps looking at cannot hold back the pruning of the rest', () => {
+    const g = new Governor();
+    g.markEvaluated({ channelId: C1 }, T0);
+    g.markEvaluated({ channelId: C2 }, T0 + MIN);
+    g.markEvaluated({ channelId: C1 }, T0 + HOUR);                                          // C1 again: no longer the oldest
+    g.markEvaluated({ channelId: T1 }, T0 + DAY + 2 * MIN);                                 // C2 is now over a day old, C1 is not
+    expect([...g.evaluated.keys()]).toEqual([C1, T1]);
+    expect(g.evaluationDue({ channelId: C2, level: 'quiet' }, T0 + DAY + 2 * MIN)).toBe(true);
+    expect(g.evaluationDue({ channelId: C1, level: 'quiet' }, T0 + DAY + 2 * MIN)).toBe(true);   // a day on, due again either way
+    expect(g.evaluationDue({ channelId: T1, level: 'quiet' }, T0 + DAY + 3 * MIN)).toBe(false);
   });
 });
 
