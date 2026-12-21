@@ -64,6 +64,9 @@ const STOPPED_TEXT = 'Done. I will not remind you about this again. The commands
 // Said instead when there is no record of them to mark: `/forgetme` deletes it, and a stop that is not recorded would be a promise nothing keeps.
 const NOTHING_TO_STOP_TEXT = 'I do not hold a reminder for you in any server (`/forgetme` deletes them), so there is nothing to stop. '
   + 'If you join a server where my memory is on, I will send this notice again, once; `/quiet` is what stops that for good.';
+// Said instead to someone who ran `/quiet`: that deletes their records too, and it already keeps every notice from them. Pointing them at
+// `/quiet` here would be wrong, since running it again turns the opt-out off.
+const NOTHING_TO_STOP_OPTED_OUT_TEXT = 'I hold no reminder for you, and since you ran `/quiet` I send you no notice, so there is nothing to stop. Running `/quiet` again would undo that.';
 const NOT_STOPPED_TEXT = 'I could not save that just now. Please press the button again in a little while.';
 
 /** Control and formatting characters (line breaks, zero-width and direction marks) are not shown in a name. */
@@ -131,18 +134,25 @@ const isStopButton = (interaction) => interaction?.isButton?.() === true && inte
  * the message (keeping what it said). If that could not be saved they are told, and the button stays.
  * Works whatever the switches say.
  */
-async function handleStopButton(interaction, { memory = memoryStore.getMemory(), log = console } = {}) {
+async function handleStopButton(interaction, {
+  memory = memoryStore.getMemory(),
+  isOptedOut = (userId) => engagement.getStore().isOptedOut(userId),
+  log = console,
+} = {}) {
   let done = false;
   let nothingHeld = false;
+  let optedOut = false;
   try {
     const result = memory.stopReminders(interaction.user.id);
     done = result.failed === 0 && !result.listFailed;
     nothingHeld = done && !(result.held > 0);
+    optedOut = nothingHeld && isOptedOut(interaction.user.id) === true;
   } catch (err) {
     log.error('[Memory] Could not stop a member\'s reminders:', firstLine(err));
   }
   if (!done) return interaction.reply({ content: NOT_STOPPED_TEXT });
-  const said = nothingHeld ? NOTHING_TO_STOP_TEXT : STOPPED_TEXT;
+  let said = STOPPED_TEXT;
+  if (nothingHeld) said = optedOut ? NOTHING_TO_STOP_OPTED_OUT_TEXT : NOTHING_TO_STOP_TEXT;
   const kept = `${interaction.message?.content ?? ''}\n\n${said}`;
   return interaction.update({ content: kept.length <= MAX_MESSAGE_CHARS ? kept : said, components: [] });
 }
@@ -158,6 +168,7 @@ async function handleStopButton(interaction, { memory = memoryStore.getMemory(),
  * @param {Function} [options.enabled]     () => boolean: the operator's switch (MEMORY)
  * @param {Function} [options.now]         () => epoch milliseconds
  * @param {object}   [options.log]         console-like: warn, error
+ * @param {number}   [options.maxAttempts] how many attempts to remember (the tests make it small)
  */
 function createNotifier({
   client,
@@ -166,6 +177,7 @@ function createNotifier({
   enabled = memoryStore.isEnabled,
   now = Date.now,
   log = console,
+  maxAttempts = MAX_ATTEMPTS_KEPT,
 } = {}) {
   const queue = [];            // { guildId, userId, member } in the order they will be sent
   const queued = new Set();    // `${guildId}:${userId}` of what is in the queue
@@ -295,8 +307,9 @@ function createNotifier({
     }
     // Tried counts as told, however it went: a person whose messages are closed is not tried again until the next reminder is due.
     // The process remembers it too, so that a record that cannot be saved does not mean another notice at the next look.
+    attempted.delete(keyOf(item));   // so that a key tried again counts as the newest, not as the place it first had in the map
     attempted.set(keyOf(item), now());
-    while (attempted.size > MAX_ATTEMPTS_KEPT) attempted.delete(attempted.keys().next().value);
+    while (attempted.size > maxAttempts) attempted.delete(attempted.keys().next().value);
     if (isOptedOut(userId)) return outcome;   // they opted out while it was being sent: no record of them is made
     if (!memory.noteNotice(guildId, userId).ok) {
       complain(`note:${guildId}`, `[Memory] Server ${guildId}: could not note that a privacy notice was sent; that member may be sent another.`, now());
@@ -352,6 +365,7 @@ module.exports = {
   ADMIN_STATUS_NOTE,
   STOPPED_TEXT,
   NOTHING_TO_STOP_TEXT,
+  NOTHING_TO_STOP_OPTED_OUT_TEXT,
   NOT_STOPPED_TEXT,
   serverLabel,
   noticeText,

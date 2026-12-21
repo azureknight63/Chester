@@ -272,7 +272,39 @@ describe('MEMORY=on asks for the Server Members intent by itself', () => {
   });
 });
 
+describe('which switch is to blame', () => {
+  test('only the switches that ask for what is missing are named', async () => {
+    const both = { ...ENV, MEMORY: 'on', ENGAGEMENT: 'on' };
+    const noContent = await inspect({ env: both, http: fakeHttp(app(F.GatewayGuildMembersLimited)), available: EVERYTHING });
+    expect(noContent.missingNow).toEqual(['messageContent']);
+    expect(noContent.asking).toEqual(['ENGAGEMENT']);                              // turning MEMORY off would not help
+    expect(noContent.detail).toMatch(/^ENGAGEMENT is on but Message Content intent is not enabled/);
+    expect(render(noContent)).toMatch(/or leave ENGAGEMENT off\./);
+    expect(render(noContent)).not.toMatch(/leave ENGAGEMENT and MEMORY/);
+    const noMembers = await inspect({ env: both, http: fakeHttp(app(F.GatewayMessageContentLimited)), available: EVERYTHING });
+    expect(noMembers.asking).toEqual(['ENGAGEMENT', 'MEMORY']);                    // either of them asks for Server Members
+    expect(render(noMembers)).toMatch(/or leave ENGAGEMENT and MEMORY off\./);
+  });
+
+  test('MEMORY alone, for a build whose behaviours do not need Server Members, is the only one named', async () => {
+    const r = await inspect({ env: { ...ENV, MEMORY: 'on', ENGAGEMENT: 'on' }, http: fakeHttp(app(0)), available: { react: true } });
+    expect(r.missingNow).toEqual(['messageContent', 'guildMembers']);
+    expect(r.asking).toEqual(['ENGAGEMENT', 'MEMORY']);
+    const memoryOnlyNeedsIt = await inspect({ env: { ...ENV, MEMORY: 'on', ENGAGEMENT: 'on' }, http: fakeHttp(app(F.GatewayMessageContentLimited)), available: { react: true } });
+    expect(memoryOnlyNeedsIt.asking).toEqual(['MEMORY']);
+    expect(memoryOnlyNeedsIt.detail).toMatch(/^MEMORY is on but Server Members intent is not enabled/);
+  });
+});
+
 describe('what an error message may say', () => {
+  test('a token that is cut in the middle by the length limit does not leave its first part showing', async () => {
+    const leaky = Object.assign(new Error(`${'x'.repeat(195)}${ENV.PROD_DISCORD_TOKEN} and more`), { code: 'ECONNRESET' });
+    const r = await inspect({ env: ENV, http: fakeHttp(async () => { throw leaky; }), available: NOTHING });
+    expect(r.detail).toMatch(/^ECONNRESET: x{195}/);                                   // the cut falls inside where the token was
+    expect(r.detail).not.toMatch(/prod|secret/);                                       // no first part of it showing
+    expect(r.detail).toContain('[toke');                                               // it was taken out first, and the line then cut
+  });
+
   test('a message that quotes the token, or runs over several lines, is cut to one line without it', async () => {
     const leaky = Object.assign(new Error('connect failed for Bot prod-secret-token\n  at Socket (net.js:1)'), { code: 'ECONNREFUSED' });
     const r = await inspect({ env: ENV, http: fakeHttp(async () => { throw leaky; }), available: NOTHING });

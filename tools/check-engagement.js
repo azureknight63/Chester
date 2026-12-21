@@ -90,6 +90,7 @@ const nameList = (keys) => keys.map((k) => INTENT_NAMES[k]).join(' and ');
  * @property {object}  [eventually] which the finished feature will need
  * @property {string[]} [missing]  the intents in `needed` that the portal does not allow
  * @property {string[]} [missingNow] those of `missing` that the bot asks for as it is switched now, so login fails
+ * @property {string[]} [asking]     the switches that are on and ask for them (ENGAGEMENT, MEMORY)
  */
 
 /** The bot token as Client.login would use it: discord.js removes a leading "Bot " or "Bearer ", and nothing else. */
@@ -114,7 +115,8 @@ async function inspect({ env = process.env, http = axios, available = engagement
     const status = err.response?.status;
     if (status === 401) return { ok: false, state: STATE.BAD_TOKEN, enabled, memory, detail: 'Discord rejected the bot token (HTTP 401)' };
     // One line, and never the token: an error message may quote the request it came from.
-    const why = firstLine(err).split(token).join('[token]');
+    // The token is taken out of the whole message first, so that a cut in the middle of it cannot leave part of it showing.
+    const why = firstLine({ message: String(err?.message ?? '').split(token).join('[token]'), code: err?.code, name: err?.name });
     return { ok: false, state: STATE.UNREACHABLE, enabled, memory, detail: status ? `HTTP ${status} from Discord` : `${err.code ?? 'error'}: ${why}` };
   }
 
@@ -130,21 +132,27 @@ async function inspect({ env = process.env, http = axios, available = engagement
   const now = { messageContent: requested.includes(GatewayIntentBits.MessageContent), guildMembers: requested.includes(GatewayIntentBits.GuildMembers) };
   // What it will need once the switches that are off are on: MEMORY asks for Server Members whatever the build's behaviours say.
   const needed = engagement.neededIntents(available);
+  const engagementNeeds = { ...needed };
   needed.guildMembers = needed.guildMembers || memory;
   const eventually = engagement.neededIntents(FULL_FEATURE);
   const lacking = (wanted) => Object.keys(wanted).filter((k) => wanted[k] && !portal[k]);
   const missing = lacking(needed);
   const missingNow = lacking(now);
-  const found = { enabled, memory, portal, needed, eventually, missing, missingNow };
+  // Which of the switches that are on ask for what is missing now: turning off any other would not help.
+  const askedBy = {
+    messageContent: enabled && engagementNeeds.messageContent ? ['ENGAGEMENT'] : [],
+    guildMembers: [enabled && engagementNeeds.guildMembers && 'ENGAGEMENT', memory && 'MEMORY'].filter(Boolean),
+  };
+  const asking = ['ENGAGEMENT', 'MEMORY'].filter((name) => missingNow.some((k) => askedBy[k].includes(name)));
+  const found = { enabled, memory, portal, needed, eventually, missing, missingNow, asking };
 
   if (missing.length) {
     // The point of running this before switching ENGAGEMENT on is to hear about this beforehand.
     const verb = (keys) => (keys.length > 1 ? 'are' : 'is');
-    const switchedOn = [enabled && 'ENGAGEMENT', memory && 'MEMORY'].filter(Boolean);
     const later = missing.filter((k) => !missingNow.includes(k));
     let detail;
     if (missingNow.length) {
-      detail = `${switchedOn.join(' and ')} ${switchedOn.length > 1 ? 'are' : 'is'} on but ${nameList(missingNow)} ${verb(missingNow)} not enabled in the Developer Portal: login would fail`;
+      detail = `${asking.join(' and ')} ${asking.length > 1 ? 'are' : 'is'} on but ${nameList(missingNow)} ${verb(missingNow)} not enabled in the Developer Portal: login would fail`;
       if (later.length) detail += `, and turning ENGAGEMENT on would also need ${nameList(later)}`;
     } else {
       detail = `ENGAGEMENT is off, but ${nameList(missing)} ${verb(missing)} not enabled in the Developer Portal: turning it on would make login fail`;
@@ -175,8 +183,7 @@ function render(result) {
   const needNow = result.missingNow ?? [];
   const needLater = (result.missing ?? []).filter((k) => !needNow.includes(k));
   if (needNow.length) {
-    const switchedOn = [result.enabled && 'ENGAGEMENT', result.memory && 'MEMORY'].filter(Boolean);
-    lines.push(`To fix: enable ${nameList(needNow)} in the ${HOW_TO_FIX}, or leave ${switchedOn.join(' and ')} off.`);
+    lines.push(`To fix: enable ${nameList(needNow)} in the ${HOW_TO_FIX}, or leave ${result.asking.join(' and ')} off.`);
   }
   if (needLater.length) lines.push(`Before setting ENGAGEMENT=on: enable ${nameList(needLater)} in the ${HOW_TO_FIX}.`);
   if (result.portal) {

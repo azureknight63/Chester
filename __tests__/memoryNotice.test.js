@@ -40,7 +40,7 @@ beforeEach(() => {
 const apiError = (code, message = 'Discord said no') => Object.assign(new Error(message), { code });
 
 /** A server, with memory on, and a notifier for it. */
-function world({ memoryOn = true } = {}) {
+function world({ memoryOn = true, maxAttempts } = {}) {
   const memory = createMemory({ dir: null, now: () => clock, log, isOptedOut: (id) => optedOut.has(id), gate: () => gate });
   if (memoryOn) memory.setOn(GUILD, true);
   const lookable = new Map();
@@ -56,7 +56,7 @@ function world({ memoryOn = true } = {}) {
     },
   };
   const client = { guilds: { cache: new Map([[GUILD, guild]]) } };
-  const notifier = createNotifier({ client, memory, isOptedOut: (id) => optedOut.has(id), enabled: () => gate, now: () => clock, log });
+  const notifier = createNotifier({ client, memory, isOptedOut: (id) => optedOut.has(id), enabled: () => gate, now: () => clock, log, maxAttempts });
   // Someone who has just joined is in the server's member cache, as discord.js puts them there before it tells anyone.
   const person = (id, over = {}, { cached = true } = {}) => {
     const member = { id, user: { bot: false }, pending: false, guild, send: jest.fn(async () => ({})), ...over };
@@ -323,6 +323,29 @@ describe('pressing "Don\'t remind me again"', () => {
     expect(notice.NOTHING_TO_STOP_TEXT).toContain('/forgetme');
     expect(notice.NOTHING_TO_STOP_TEXT).not.toContain('Done');
     expect(w.memory.noticeFor(GUILD, CY)).toEqual({ ok: true, notice: null });     // and no record is made to keep a promise nothing could keep
+  });
+
+  test('someone who ran /quiet is not told to run it: it deletes their records, so nothing is held, and running it again would undo it', async () => {
+    const w = world();
+    w.memory.noteNotice(GUILD, ALEX);
+    w.memory.forgetMember(ALEX);                                    // what /quiet does to their records
+    const interaction = press(ALEX);
+    await notice.handleStopButton(interaction, { memory: w.memory, isOptedOut: (id) => id === ALEX, log });
+    const said = interaction.update.mock.calls[0][0].content;
+    expect(said).toBe(`The notice.\n\n${notice.NOTHING_TO_STOP_OPTED_OUT_TEXT}`);
+    expect(said).not.toContain(notice.NOTHING_TO_STOP_TEXT);
+    expect(notice.NOTHING_TO_STOP_OPTED_OUT_TEXT).toMatch(/again would undo that/);
+    const other = press(CY);                                       // and someone who has not opted out is told as before
+    await notice.handleStopButton(other, { memory: w.memory, isOptedOut: (id) => id === ALEX, log });
+    expect(other.update.mock.calls[0][0].content).toContain(notice.NOTHING_TO_STOP_TEXT);
+  });
+
+  test('a person who has opted out but whose record is held is told it is done, as before', async () => {
+    const w = world();
+    w.memory.noteNotice(GUILD, ALEX);
+    const interaction = press(ALEX);
+    await notice.handleStopButton(interaction, { memory: w.memory, isOptedOut: () => true, log });
+    expect(interaction.update.mock.calls[0][0].content).toContain(notice.STOPPED_TEXT);
   });
 
   test('the same for someone who ran /forgetme after the notice, which deleted their record', async () => {
@@ -753,6 +776,23 @@ describe('when a notice cannot be written down, and when things change while it 
     expect(member.send).toHaveBeenCalledTimes(1);
     clock += REMIND_MS;                                       // a whole period on, it is due again, as it would be had it been recorded
     expect(w.notifier.remindDue()).toBe(1);
+  });
+
+  test('when the memory of attempts is full, it is the one tried longest ago that is forgotten, even if it was tried again since', async () => {
+    const w = world({ maxAttempts: 2 });
+    jest.spyOn(w.memory, 'noteNotice').mockReturnValue({ ok: false, reason: 'unavailable' });
+    const [a, b, c] = [w.person(ALEX), w.person(BO), w.person(CY)];
+    expect(await joined(w, a)).toBe('sent');
+    clock += 12_000;
+    expect(await joined(w, b)).toBe('sent');
+    clock += REMIND_MS - 12_000;                              // A is due again (nothing was ever recorded); B was tried less than a period ago
+    expect(await joined(w, a)).toBe('sent');                  // A is tried again, so B is now the one tried longest ago
+    clock += 6_000;
+    expect(await joined(w, c)).toBe('sent');                  // the memory holds two: B is forgotten, not A
+    w.notifier.onMemberAdd(a);
+    expect(w.notifier.status()).toEqual({ waiting: 0 });      // A was tried a moment ago, and is remembered as such
+    w.notifier.onMemberAdd(b);
+    expect(w.notifier.status()).toEqual({ waiting: 1 });      // B was tried less than a period ago too, but has been forgotten, so another would be sent
   });
 
   test('and a member who joins again meanwhile is not queued for another', async () => {
