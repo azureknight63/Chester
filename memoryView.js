@@ -2,18 +2,18 @@
  * memoryView.js
  *
  * How the memory commands (/memory, /mymemory, /forgetme, and /quiet's part) show entries and talk
- * about what exists, so that they say the same things the same way: the shape of every reply,
- * the list of entries, the counts, and the one phrase that says whose entries are whose.
+ * about what exists, so that they say the same things the same way: the list of entries, the counts,
+ * the one phrase that says whose entries are whose, and what is said when something goes wrong. How a
+ * reply is sent (private, cut to fit, pinging nobody) is commandReply.js's business; `fit`,
+ * `privateReply` and `MAX_MESSAGE_CHARS` are re-exported from there, so there is one of each.
  */
 
 'use strict';
 
-const { MessageFlags } = require('discord.js');
 const policy = require('./engagementPolicy');
+const { MAX_MESSAGE_CHARS, fit, privateReply } = require('./commandReply');
 
-const MAX_MESSAGE_CHARS = 2000;   // Discord refuses a longer message outright
 const MORE_LINE_RESERVE = 60;     // room kept for the "...and N more" line
-const ELLIPSIS = '…';
 
 /**
  * The phrase for which entries a member's commands reach, to follow "that" ("everything he held that
@@ -32,21 +32,23 @@ const CANNOT_CHANGE = 'I could not change that just now, so nothing was changed.
 /** Said by /memory remove when the id is a member's own fact, which an admin does not pick out one by one (memoryStore refuses it). */
 const ADMIN_CANNOT_REMOVE = 'That is a member\'s own fact: they can delete it with /mymemory forget, or you can delete everything with /memory clear.';
 
-/** A reply that fits in a Discord message, cut at a line break rather than in the middle of an entry. */
-function fit(text) {
-  if (text.length <= MAX_MESSAGE_CHARS) return text;
-  const room = text.slice(0, MAX_MESSAGE_CHARS - 2);
-  const lineBreak = room.lastIndexOf('\n');
-  const cut = (lineBreak > 0 ? room.slice(0, lineBreak) : room).replace(/[\uD800-\uDBFF]$/, '');   // never half of a pair
-  return `${cut.trimEnd()}\n${ELLIPSIS}`;
-}
+/**
+ * What a memory command says when it failed in a way nobody planned for. A command that only reads
+ * (`readOnly` holds those subcommands) changed nothing, so it says it could not read; any other says it
+ * could not change anything.
+ * @param {Set<string>} readOnly
+ * @param {string|undefined} subcommand  undefined when it could not even be read
+ */
+const failedText = (readOnly, subcommand) => (readOnly.has(subcommand) ? CANNOT_READ : CANNOT_CHANGE);
 
-/** The options for a reply that only the person who asked sees, and that cannot ping anyone. */
-const privateReply = (content) => ({
-  content: fit(content),
-  flags: MessageFlags.Ephemeral,
-  allowedMentions: { parse: [] },
-});
+/**
+ * What a memory command says when the store refused a change (a result with `ok: false`): what `known`
+ * has for the reason, and for any other reason, or none, that nothing was changed. A reason itself is
+ * never shown to anyone.
+ * @param {{ok: false, reason?: string}} result
+ * @param {Object<string, string>} [known]  reason -> what to say for it
+ */
+const refusedText = (result, known = {}) => (Object.hasOwn(known, result.reason) ? known[result.reason] : CANNOT_CHANGE);
 
 const dayOf = (at) => new Date(at).toISOString().slice(0, 10);
 
@@ -89,6 +91,8 @@ module.exports = {
   ADMIN_CANNOT_REMOVE,
   fit,
   privateReply,
+  failedText,
+  refusedText,
   entryLine,
   formatEntries,
   countOf,

@@ -12,6 +12,7 @@ const { SlashCommandBuilder, PermissionFlagsBits, InteractionContextType } = req
 const memoryStore = require('../memoryStore');
 const view = require('../memoryView');
 const privacyNotice = require('../memoryNotice');
+const { replyPrivately, answerPrivately, dispatch } = require('../commandReply');
 
 const { REASONS } = memoryStore;
 const MAX_ID_INPUT = 32;   // an id is 8 hex digits (memoryStore.ENTRY_ID_LENGTH); room for stray spaces
@@ -51,7 +52,7 @@ const HANDLERS = new Map([
 	['enable', ({ interaction, memory, guildId }) => {
 		const enabled = interaction.options.getBoolean('enabled', true);
 		const result = memory.setOn(guildId, enabled);
-		if (!result.ok) return result.reason === REASONS.GATE_OFF ? GATE_OFF_TEXT : view.CANNOT_CHANGE;
+		if (!result.ok) return view.refusedText(result, { [REASONS.GATE_OFF]: GATE_OFF_TEXT });
 		if (!enabled) {
 			return 'Done. He will not keep or use memories in this server, and new members are no longer sent the privacy message. What he already holds stays until it expires after '
 				+ `${memoryStore.TTL_DAYS} days, or until you run /memory clear.`;
@@ -83,40 +84,32 @@ const HANDLERS = new Map([
 		const id = interaction.options.getString('id', true).trim().toLowerCase();
 		// Which kinds an admin may delete one at a time is the store's rule: it refuses a member's own fact itself.
 		const result = memory.remove(guildId, id);
-		if (!result.ok) return result.reason === REASONS.NOT_ALLOWED ? view.ADMIN_CANNOT_REMOVE : view.CANNOT_CHANGE;
+		if (!result.ok) return view.refusedText(result, { [REASONS.NOT_ALLOWED]: view.ADMIN_CANNOT_REMOVE });
 		return result.removed ? 'Deleted.' : 'He holds no note or summary with that id. Use an id shown by /memory view.';
 	}],
 	['clear', ({ memory, guildId }) => {
 		const result = memory.clear(guildId);
-		return result.ok ? `Cleared ${view.countOf(result.removed, 'entry')}. The on/off setting is unchanged.` : view.CANNOT_CHANGE;
+		return result.ok ? `Cleared ${view.countOf(result.removed, 'entry')}. The on/off setting is unchanged.` : view.refusedText(result);
 	}],
 ]);
 
 module.exports = {
 	data,
 	async execute(interaction) {
-		const reply = (content) => interaction.reply(view.privateReply(content));
-
-		if (!interaction.inCachedGuild()) return reply('This works only inside a server.');
+		if (!interaction.inCachedGuild()) return replyPrivately(interaction, 'This works only inside a server.');
 		// The command is hidden from people without Manage Server, but server admins can
 		// change that in Integrations, so check again here.
 		if (!interaction.memberPermissions?.has(PermissionFlagsBits.ManageGuild)) {
-			return reply('You need the Manage Server permission to change what Chester remembers.');
+			return replyPrivately(interaction, 'You need the Manage Server permission to change what Chester remembers.');
 		}
 
-		let content;
 		let subcommand;
-		try {
+		return answerPrivately(interaction, () => {
 			subcommand = interaction.options.getSubcommand();
-			const handler = HANDLERS.get(subcommand);
-			content = handler
-				? await handler({ interaction, memory: memoryStore.getMemory(), guildId: interaction.guildId })
-				: 'I do not know that subcommand.';
-		} catch (err) {
+			return dispatch(HANDLERS, subcommand, () => ({ interaction, memory: memoryStore.getMemory(), guildId: interaction.guildId }));
+		}, (err) => {
 			console.error('[Memory] /memory failed:', err);
-			content = READ_ONLY.has(subcommand) ? view.CANNOT_READ : view.CANNOT_CHANGE;
-		}
-		// Outside the try: a failure to send the reply must not be reported as a failure to save.
-		return reply(content);
+			return view.failedText(READ_ONLY, subcommand);
+		});
 	},
 };

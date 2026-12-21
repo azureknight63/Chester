@@ -8,6 +8,7 @@
 const { SlashCommandBuilder, InteractionContextType } = require('discord.js');
 const memoryStore = require('../memoryStore');
 const view = require('../memoryView');
+const { replyPrivately, answerPrivately, dispatch } = require('../commandReply');
 
 const MAX_ID_INPUT = 32;   // an id is 8 hex digits (memoryStore.ENTRY_ID_LENGTH); room for stray spaces
 const READ_ONLY = new Set(['list']);   // the subcommands that change nothing: if one fails, nothing was changed to say
@@ -35,7 +36,7 @@ const HANDLERS = new Map([
 	['forget', ({ interaction, memory, guildId, userId }) => {
 		const id = interaction.options.getString('id', true).trim().toLowerCase();
 		const result = memory.removeOwn(guildId, userId, id);
-		if (!result.ok) return view.CANNOT_CHANGE;
+		if (!result.ok) return view.refusedText(result);
 		return result.removed ? 'Deleted.' : 'He holds nothing with that id that came from you or from a chat you were in. Use the id shown by /mymemory list.';
 	}],
 ]);
@@ -43,22 +44,17 @@ const HANDLERS = new Map([
 module.exports = {
 	data,
 	async execute(interaction) {
-		const reply = (content) => interaction.reply(view.privateReply(content));
-
-		if (!interaction.inCachedGuild()) return reply('This works only inside a server, since what he remembers is kept for each server apart.');
-
-		let content;
-		let subcommand;
-		try {
-			subcommand = interaction.options.getSubcommand();
-			const handler = HANDLERS.get(subcommand);
-			content = handler
-				? await handler({ interaction, memory: memoryStore.getMemory(), guildId: interaction.guildId, userId: interaction.user.id })
-				: 'I do not know that subcommand.';
-		} catch (err) {
-			console.error('[Memory] /mymemory failed:', err);
-			content = READ_ONLY.has(subcommand) ? view.CANNOT_READ : view.CANNOT_CHANGE;
+		if (!interaction.inCachedGuild()) {
+			return replyPrivately(interaction, 'This works only inside a server, since what he remembers is kept for each server apart.');
 		}
-		return reply(content);
+
+		let subcommand;
+		return answerPrivately(interaction, () => {
+			subcommand = interaction.options.getSubcommand();
+			return dispatch(HANDLERS, subcommand, () => ({ interaction, memory: memoryStore.getMemory(), guildId: interaction.guildId, userId: interaction.user.id }));
+		}, (err) => {
+			console.error('[Memory] /mymemory failed:', err);
+			return view.failedText(READ_ONLY, subcommand);
+		});
 	},
 };

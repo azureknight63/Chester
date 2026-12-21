@@ -17,6 +17,7 @@ const { SlashCommandBuilder } = require('discord.js');
 const engagement = require('../engagement');
 const memoryStore = require('../memoryStore');
 const view = require('../memoryView');
+const { answerPrivately } = require('../commandReply');
 
 const OPTED_OUT_START = [
 	'Understood. In every server, Chester will no longer react to you, reply to you or greet you on his own,',
@@ -53,23 +54,17 @@ module.exports = {
 		.setName('quiet')
 		.setDescription('Ask Chester to leave you alone unless you mention him (run again to undo).'),
 	async execute(interaction) {
-		let content;
-		try {
+		return answerPrivately(interaction, () => {
 			const store = engagement.getStore();
 			const optedOut = store.toggleOptOut(interaction.user.id);
-			if (optedOut) {
-				// After the opt-out is saved, so that nothing new can be stored while the old is deleted.
-				const allGone = forgetMemories(interaction.user.id);
-				content = [OPTED_OUT_START, allGone ? MEMORY_FORGOTTEN : MEMORY_NOT_ALL_FORGOTTEN, view.NAMED_ONLY, OPTED_OUT_END].join(' ');
-				if (!store.health().persistent) content += ` ${NOT_REMEMBERED}`;
-			} else {
-				content = OPTED_IN;
-			}
-		} catch (err) {
+			if (!optedOut) return OPTED_IN;
+			// After the opt-out is saved, so that nothing new can be stored while the old is deleted.
+			const allGone = forgetMemories(interaction.user.id);
+			const content = [OPTED_OUT_START, allGone ? MEMORY_FORGOTTEN : MEMORY_NOT_ALL_FORGOTTEN, view.NAMED_ONLY, OPTED_OUT_END].join(' ');
+			return store.health().persistent ? content : `${content} ${NOT_REMEMBERED}`;
+		}, (err) => {
 			console.error('[Engagement] /quiet failed:', err);
-			content = NOT_SAVED;
-		}
-		// Outside the try: a failure to send the reply must not be reported as a failure to save.
-		return interaction.reply(view.privateReply(content));
+			return NOT_SAVED;
+		});
 	},
 };
