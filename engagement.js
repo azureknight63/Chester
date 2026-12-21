@@ -8,8 +8,9 @@
  *   - engagementConfig.js       the global gate (nothing here does anything unless the operator sets
  *                               ENGAGEMENT=on in .env), the levels and limits, which behaviours exist in
  *                               this build, the error codes, where the settings file lives;
- *   - engagementIntents.js      the privileged intents engagement needs, requested only then (MEMORY=on
- *                               asks for the Server Members intent by itself: see gatewayIntents);
+ *   - engagementIntents.js      the privileged intents engagement needs, requested only when the gate is
+ *                               on (MEMORY=on asks for the Server Members intent by itself: see
+ *                               gatewayIntents);
  *   - engagementRecords.js      what a valid setting, id, hour and time zone are;
  *   - engagementPersistence.js  the settings file: durable writes, and what is done with a damaged one;
  *   - engagementStore.js        the settings store: each server's level, allowed channels, greeting and

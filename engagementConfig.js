@@ -6,7 +6,8 @@
  * errors the settings store throws, and where the settings file lives (ENGAGEMENT_FILE). It requires
  * nothing from the other engagement files, so every one of them can read it.
  *
- * Callers use these through engagement.js.
+ * Callers use these through engagement.js, except MAX_HOUR: engagement.js does not export it, and only
+ * engagementRecords.js and engagementStore.js use it.
  */
 
 'use strict';
@@ -42,10 +43,12 @@ function isEnabled(env = process.env) {
 }
 
 /**
- * Where the settings live: engagement.json beside the app, or ENGAGEMENT_FILE (relative paths
- * are taken from the app's folder). Only the exact value "off" keeps everything in memory: a
- * blank value (an empty line in .env) is the same as unset, never a way to lose settings
- * silently. Read lazily, after dotenv has run.
+ * Where the settings live: engagement.json in the app's folder, or ENGAGEMENT_FILE. The app's
+ * folder is the one this file is in (__dirname), where all of the bot's files sit together, so a
+ * relative ENGAGEMENT_FILE does not depend on where the bot was started from; an absolute one is
+ * used as it is. Only the exact value "off" keeps everything in memory: a blank value (an empty
+ * line in .env) is the same as unset, never a way to lose settings silently. Read lazily, after
+ * dotenv has run.
  */
 function defaultFile(env = process.env) {
   const configured = (env.ENGAGEMENT_FILE ?? '').trim();

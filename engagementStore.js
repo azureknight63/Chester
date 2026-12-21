@@ -32,13 +32,14 @@ function assertSnowflake(value, what) {
  * The first call that needs the settings reads the file, and may move a damaged one aside.
  *
  * @param {object} [options]
- * @param {string|null} [options.file]     Where to persist; null keeps it in memory only.
- * @param {object} [options.log]           console-like, for tests.
- * @param {number} [options.retryMs]       How long to leave an unreadable file alone before looking again.
+ * @param {string|null} [options.file]     Where to persist; null keeps it in memory only. Defaults to defaultFile().
+ * @param {object} [options.log]           console-like: only error() is used. Defaults to console; tests pass a stub.
+ * @param {number} [options.retryMs]       How long (ms) to leave an unreadable file alone before looking again.
+ *                                         Left out, the default is the one engagementPersistence.js sets (5000).
  */
 function createStore({ file = defaultFile(), log = console, retryMs } = {}) {
   const settings = createSettingsFile({ file, log, retryMs });
-  const { load, commit } = settings;
+  const { load, commit } = settings;   // the two used all through; the others are read as settings.x where needed
 
   /** A copy of the server's settings (the defaults if it has none). */
   const getGuild = (guildId) => {
@@ -129,15 +130,16 @@ function createStore({ file = defaultFile(), log = console, retryMs } = {}) {
     },
 
     /**
-     * Fails closed: while the settings cannot be read, and for anything that is not a Discord
-     * user id (so who it is cannot be told), the answer is "opted out".
+     * Fails closed: for anything that is not a Discord user id (so who it is cannot be told), and
+     * while there is no opt-out list to look in (the settings file gives none while it cannot be
+     * trusted: see health()), the answer is "opted out".
      */
     isOptedOut(userId) {
       load();
-      if (settings.problem() !== null) return true;
       const id = String(userId);
       if (!isSnowflake(id)) return true;
-      return settings.optOutIds().has(id);
+      const optedOut = settings.optOutIds();
+      return optedOut === null || optedOut.has(id);
     },
 
     /** Flips a member's opt-out. @returns {boolean} true if they are now opted out. */
