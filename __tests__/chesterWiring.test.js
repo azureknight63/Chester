@@ -32,6 +32,7 @@ let handler;
 let out;       // everything written to the log, one string per call, objects included as they were given
 
 const asked = [];   // the intents the fake client was built with
+const scheduled = [];   // what chester.js handed node-cron: { expression, job }
 let withMemory = false;   // whether the bot is started with MEMORY=on (the tests of the privacy notice's listeners say so)
 
 function load() {
@@ -47,7 +48,8 @@ function load() {
     login() { return new Promise(() => {}); }
   }
   jest.doMock('discord.js', () => ({ ...jest.requireActual('discord.js'), Client: FakeClient }));
-  jest.doMock('node-cron', () => ({ schedule: () => ({ stop() {} }) }));
+  scheduled.length = 0;
+  jest.doMock('node-cron', () => ({ schedule: (expression, job) => { scheduled.push({ expression, job }); return { stop() {} }; } }));
   jest.doMock('../llm', () => ({ chat: jest.fn(), isAvailable: () => true, LLM_ERROR_CODES: {} }));
   // the statistics are written to a file a few seconds after a command is counted: not what is being tested
   jest.doMock('../analytics', () => new Proxy({}, { get: () => () => Promise.resolve() }));
@@ -375,6 +377,36 @@ describe('chester.js: answering a mention pings nobody but the person answered',
     const { message } = mention('   ');
     await client.listeners('messageCreate')[0](message);
     expect(message.reply).toHaveBeenCalledWith(expect.objectContaining({ allowedMentions: { parse: [], repliedUser: true } }));
+  });
+});
+
+describe('chester.js: the daily quotation', () => {
+  test('the job is scheduled every 15 minutes (each channel is sent its own 06:00), and a failing run ends quietly', async () => {
+    const daily = scheduled.filter((s) => s.expression === require('../dailyQuotes').CRON_SCHEDULE);
+    expect(daily).toHaveLength(1);
+    expect(require('../dailyQuotes').CRON_SCHEDULE).toBe('*/15 * * * *');
+    expect(scheduled.some((s) => s.expression === '0 6 * * *')).toBe(false);   // the old once-a-day job, in the host's zone, is gone
+    client.isReady = () => true;
+    client.channels = { cache: new Map() };
+    await expect(Promise.resolve(daily[0].job())).resolves.not.toThrow();
+  });
+});
+
+describe('chester.js: with ENGAGEMENT=on, a member first seen after a restart reaches the greeter', () => {
+  afterEach(() => { delete process.env.ENGAGEMENT; jest.dontMock('../engagementRunner'); });
+
+  test('the "available" event is listened for and handed on with nothing known of before', () => {
+    process.env.ENGAGEMENT = 'on';
+    const onMemberUpdate = jest.fn();
+    jest.doMock('../engagementRunner', () => ({
+      createRunner: () => ({ onMessage() {}, onChannelDeleted() {}, onMemberAdd() {}, onMemberUpdate, start() {} }),
+      mentionTraffic: { begin: () => () => {} },
+    }));
+    load();
+    expect(client.listenerCount('guildMemberAvailable')).toBe(1);
+    const member = { id: '200000000000000001' };
+    client.emit('guildMemberAvailable', member);
+    expect(onMemberUpdate).toHaveBeenCalledWith(null, member);
   });
 });
 

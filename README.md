@@ -3,6 +3,10 @@
 I am a bot who can provide users with random quotes on demand or daily in addition 
 to my capacity as a LLM chat agent with GK Chesterton's personality. 
 
+(`/daily` registers a channel for a quotation every morning at 6 o'clock, in the time zone given with its
+`timezone` option, America/New_York by default; running it again in that channel stops them. The list,
+and the last day each channel was sent one, is kept in `daily_list.json`; see `dailyQuotes.js`.)
+
 I'm designed to answer queries and engage in conversation. 
 As a chat bot I am trained on GK Chesterton's writings and teachings and aim to 
 provide helpful and insightful answers to the questions and discussions my users 
@@ -218,8 +222,10 @@ hours. If the welcome channel is deleted, greetings stay on but have no channel 
 them is kept or logged), after checking that they are a person, have not opted out with `/quiet`, are not
 still going through the server's membership screening (they are welcomed when they pass it), have not been
 quarantined by AutoMod or timed out by a moderator, and have not been welcomed in the last 24 hours (so that
-leaving and rejoining does not earn another welcome; his memory of this is their id and the time, in memory
-only, and it is forgotten on a restart).
+leaving and rejoining does not earn another welcome). His record of who was welcomed is their id and the
+time, written down just before the welcome is posted (and taken back if posting fails); when the settings
+are kept on disk it is kept too, beside them in `engagement.welcomed.json`, for a little over three days and
+for 20,000 welcomes at most, so that it outlasts a restart.
 
 *What is said.* Joins are gathered for two minutes and then welcomed together, in **one** message:
 *"Welcome @a, @b and @c! ..."*, followed by a sentence or two in Chesterton's voice. Only the newcomers
@@ -240,8 +246,16 @@ is an hour old.
 the model has answered**, which can take a while: if a member has opted out or left, been quarantined or
 timed out, or been welcomed already, or greetings were switched off, or the channel is no longer usable (it
 is complained about in the log once an hour), they are left out, and nothing is posted if no one who could be
-named is left. A restart forgets the waiting list (up to two minutes of joins), and someone who passes
-screening after a restart, before the bot has seen them again, is not welcomed.
+named is left. A restart forgets the waiting list (up to two minutes of joins).
+
+*After a restart.* discord.js does not remember who was still going through the membership screening, so
+someone who passes it after a restart is seen with nothing known of before. Such a member is welcomed, by
+the same rules and limits as everyone else, only if they joined within the last 3 days (the privacy notice's
+window, `RECENT_JOIN_DAYS` in `memoryNotice.js`), joined after the record of welcomes began to be kept, and
+are not in it: so nobody is welcomed twice, and a member who merely gets a new role or nickname is never
+taken for a newcomer. With `ENGAGEMENT_FILE=off`, or while that record cannot be read or written, there is
+no such late welcome at all (a missed welcome is better than a second one), and members who joined before
+the first start with this version are not welcomed late either.
 
 **Mentions come first.** Unprompted work uses only the fast providers (Groq, Cerebras), never OpenRouter and
 never a model that is resting. He counts a mention from the moment he notices it until its reply is sent,
@@ -272,7 +286,9 @@ moves it, and `ENGAGEMENT_FILE=off` keeps everything in memory, which is for tes
 both say so when that is the case, since nothing would outlast a restart; if you point `ENGAGEMENT_FILE`,
 or `LLM_HEALTH_FILE`, at a place inside the repository, add it to `.gitignore` yourself) holds each server's
 level, channel ids, greeting channel and quiet hours, plus the user ids of members who ran `/quiet`. It
-never holds message text. A blank `ENGAGEMENT_FILE` means the default file, not "off".
+never holds message text. A blank `ENGAGEMENT_FILE` means the default file, not "off". Beside it,
+`engagement.welcomed.json` holds the record of welcomes above (server id, member id and time, for a little
+over three days); git-ignore it as you do `engagement.json`.
 
 **If the file goes wrong.** Settings, above all opt-outs, are never silently overwritten:
 

@@ -764,3 +764,267 @@ describe('when something goes wrong in a listener', () => {
     expect(w.log.error).toHaveBeenCalledWith('[Engagement] Could not take note of a new member:', 'opt-outs unreadable');
   });
 });
+
+describe('a member who passes the screening after a restart (the late path)', () => {
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+  const { RECENT_JOIN_MS } = require('../memoryNotice');
+  const { KEEP_WELCOMED_MS, welcomedFileFor } = require('../engagementGreeter');
+  const DAY = 24 * HOUR;
+  let dir;
+
+  beforeEach(() => { dir = fs.mkdtempSync(path.join(os.tmpdir(), 'chester-welcomed-')); });
+  afterEach(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  /**
+   * The world of makeWorld, with a greeter that keeps its record of welcomes in `file` (a "restart" is a new
+   * greeter on the same file). `start` is when that greeter first looks at the record.
+   */
+  function lateWorld({ file = path.join(dir, 'engagement.welcomed.json'), maxWelcomed } = {}) {
+    const w = makeWorld();
+    const start = () => createGreeter({
+      client: w.client, store: w.store, ask: w.ask, enabled: () => true, now: () => w.t(), log: w.log, random: () => 0,
+      welcomedFile: file, ...(maxWelcomed ? { maxWelcomed } : {}),
+    });
+    let greeter = start();
+    greeter.welcomedStatus();   // the record is begun (read, or started) now
+    /** A member already in the server, who joined `joinedAgo` ms ago and has passed the screening. */
+    const member = (n, { joinedAgo = HOUR, ...extra } = {}) => {
+      const m = { id: memberId(n), user: { bot: false }, pending: false, guild: w.guild, joinedTimestamp: w.t() - joinedAgo, ...extra };
+      w.guild.members.cache.set(m.id, m);
+      return m;
+    };
+    const tick = async (ms = GATHER_MS) => { w.advance(ms); return greeter.tick(w.t()); };
+    return {
+      ...w, file, member, tick,
+      greeter: () => greeter,
+      restart: () => { greeter = start(); return greeter; },
+      /** The three ways discord.js reports a member it knows nothing of before. */
+      seeLate: (m) => {
+        greeter.onMemberUpdate(null, m);                                          // chester.js: "available"
+        greeter.onMemberUpdate({ pending: null, joinedTimestamp: null, partial: true }, m);
+        greeter.onMemberUpdate(undefined, m);
+      },
+    };
+  }
+
+  test('the default record lives beside the settings file, and nowhere when the settings are kept in memory only', () => {
+    expect(welcomedFileFor(path.join('data', 'engagement.json'))).toBe(path.join('data', 'engagement.welcomed.json'));
+    expect(welcomedFileFor(null)).toBeNull();
+    const w = makeWorld();   // its store keeps nothing on disk
+    expect(w.greeter.welcomedStatus()).toEqual(expect.objectContaining({ trouble: true }));
+  });
+
+  test('a member who joined after the record began, and passes the screening after a restart, is welcomed once', async () => {
+    const w = lateWorld();
+    w.advance(10 * MINUTE);
+    const alex = w.member(1, { joinedAgo: 5 * MINUTE });   // joined after the record began
+    w.restart();
+    w.seeLate(alex);
+    expect(await w.tick()).toBe('greeted');
+    expect(sent(w.channel).content).toContain(`<@${alex.id}>`);
+    expect(w.channel.send).toHaveBeenCalledTimes(1);
+  });
+
+  test('a storm of role and nickname changes, before and after the welcome, does not welcome them again', async () => {
+    const w = lateWorld();
+    w.advance(MINUTE);
+    const alex = w.member(1, { joinedAgo: 0 });
+    for (let i = 0; i < 10; i++) w.seeLate(alex);
+    expect(await w.tick()).toBe('greeted');
+    for (let i = 0; i < 10; i++) { w.seeLate(alex); w.advance(HOUR); }
+    expect(await w.tick()).toBeNull();
+    expect(w.channel.send).toHaveBeenCalledTimes(1);
+  });
+
+  test('welcomed before a restart, seen late after it (a role given within the window): not welcomed a second time', async () => {
+    const w = lateWorld();
+    w.advance(MINUTE);
+    const alex = w.member(1, { joinedAgo: 0 });
+    w.greeter().onMemberAdd(alex);
+    expect(await w.tick()).toBe('greeted');
+    w.advance(2 * DAY);                      // past the day of the in-memory rule, inside the late window
+    expect(2 * DAY).toBeLessThan(RECENT_JOIN_MS);
+    w.restart();
+    w.seeLate(alex);
+    expect(await w.tick()).toBeNull();
+    expect(w.channel.send).toHaveBeenCalledTimes(1);
+  });
+
+  test('a member who joined before the record began (an earlier run, or an older version, may have welcomed them) is not', async () => {
+    const w = lateWorld();
+    const old = w.member(1, { joinedAgo: MINUTE });   // joined a minute before this record was begun
+    w.restart();
+    w.seeLate(old);
+    expect(await w.tick()).toBeNull();
+    expect(w.channel.send).not.toHaveBeenCalled();
+  });
+
+  test('a long-standing member, and one whose join time is not known, are never welcomed late', async () => {
+    const w = lateWorld();
+    w.advance(RECENT_JOIN_MS + DAY);
+    const veteran = w.member(1, { joinedAgo: RECENT_JOIN_MS + HOUR });   // joined after the record began, but too long ago
+    const unknown = w.member(2, { joinedTimestamp: null });
+    const nan = w.member(3, { joinedTimestamp: Number.NaN });
+    w.restart();
+    for (const m of [veteran, unknown, nan]) w.seeLate(m);
+    expect(await w.tick()).toBeNull();
+    expect(w.channel.send).not.toHaveBeenCalled();
+  });
+
+  test('a member quarantined by AutoMod, or timed out, is held back on the late path as on any other', async () => {
+    const w = lateWorld();
+    w.advance(MINUTE);
+    const quarantined = w.member(1, { joinedAgo: 0, flags: bits(QUARANTINE_FLAGS[0]) });
+    const timedOut = w.member(2, { joinedAgo: 0, isCommunicationDisabled: () => true });
+    const bot = w.member(3, { joinedAgo: 0, user: { bot: true } });
+    w.seeLate(quarantined);
+    w.seeLate(timedOut);
+    w.seeLate(bot);
+    expect(await w.tick()).toBeNull();
+    const fine = w.member(4, { joinedAgo: 0 });
+    w.seeLate(fine);
+    expect(await w.tick()).toBe('greeted');
+    expect(sent(w.channel).allowedMentions.users).toEqual([fine.id]);
+  });
+
+  test('someone who opted out, or a server with greetings off, gets nothing on the late path either', async () => {
+    const w = lateWorld();
+    w.advance(MINUTE);
+    const quiet = w.member(1, { joinedAgo: 0 });
+    w.store.toggleOptOut(quiet.id);
+    w.seeLate(quiet);
+    expect(await w.tick()).toBeNull();
+    w.store.setGreet(GUILD_ID, { on: false });
+    w.seeLate(w.member(2, { joinedAgo: 0 }));
+    expect(await w.tick()).toBeNull();
+    expect(w.channel.send).not.toHaveBeenCalled();
+  });
+
+  test('the late path is held to the per-server limit of welcomes an hour, like every other', async () => {
+    const w = lateWorld();
+    w.advance(MINUTE);
+    for (let n = 1; n <= MAX_WELCOMES_PER_HOUR + 1; n++) {
+      w.seeLate(w.member(n, { joinedAgo: 0 }));
+      await w.tick();
+    }
+    expect(w.channel.send).toHaveBeenCalledTimes(MAX_WELCOMES_PER_HOUR);
+  });
+
+  test('still waiting (pending), or an ordinary change of a member known before: no late path', async () => {
+    const w = lateWorld();
+    w.advance(MINUTE);
+    const pending = w.member(1, { joinedAgo: 0, pending: true });
+    w.seeLate(pending);
+    const known = w.member(2, { joinedAgo: 0 });
+    w.greeter().onMemberUpdate({ pending: false }, known);
+    expect(await w.tick()).toBeNull();
+  });
+
+  test('with no record on disk there is no late path at all (a missed welcome is better than a second one)', async () => {
+    const w = lateWorld({ file: null });
+    w.advance(MINUTE);
+    w.seeLate(w.member(1, { joinedAgo: 0 }));
+    expect(await w.tick()).toBeNull();
+    // the ordinary path is not affected
+    w.greeter().onMemberUpdate({ pending: true }, w.member(2, { joinedAgo: 0 }));
+    expect(await w.tick()).toBe('greeted');
+  });
+
+  test('a record that cannot be read turns the late path off; one that cannot be understood is begun afresh', async () => {
+    const kept = path.join(dir, 'kept.json');
+    const record = JSON.stringify({ version: 1, since: NOON - HOUR, welcomed: { [`${GUILD_ID}:${memberId(1)}`]: NOON - MINUTE } });
+    fs.writeFileSync(kept, record);
+    const realRead = fs.readFileSync;
+    jest.spyOn(fs, 'readFileSync').mockImplementation((file, ...rest) => {
+      if (file === kept) throw Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' });
+      return realRead(file, ...rest);
+    });
+    const unreadable = lateWorld({ file: kept });   // it is there, but cannot be read
+    jest.restoreAllMocks();
+    unreadable.advance(MINUTE);
+    unreadable.seeLate(unreadable.member(2, { joinedAgo: 0 }));
+    expect(await unreadable.tick()).toBeNull();
+    expect(unreadable.greeter().welcomedStatus().trouble).toBe(true);
+    expect(fs.readFileSync(kept, 'utf8')).toBe(record);   // not started afresh over it
+
+    const file = path.join(dir, 'damaged.json');
+    fs.writeFileSync(file, '{"since": 1, "welcomed": {"300000000000000001:2000');
+    const damaged = lateWorld({ file });
+    expect(damaged.greeter().welcomedStatus()).toEqual({ since: damaged.t(), kept: 0, trouble: false });
+    expect(JSON.parse(fs.readFileSync(file, 'utf8')).since).toBe(damaged.t());   // written down at once
+    const before = damaged.member(1, { joinedAgo: MINUTE });   // could have been in the damaged record
+    damaged.seeLate(before);
+    expect(await damaged.tick()).toBeNull();
+  });
+
+  test('a record that cannot be saved turns the late path off for the rest of the run, without stopping welcomes', async () => {
+    const file = path.join(dir, 'no-such-folder', 'engagement.welcomed.json');
+    const w = lateWorld({ file });
+    expect(w.greeter().welcomedStatus().trouble).toBe(true);   // the first save, of `since`, failed
+    w.advance(MINUTE);
+    w.seeLate(w.member(1, { joinedAgo: 0 }));
+    expect(await w.tick()).toBeNull();
+    w.greeter().onMemberAdd(w.member(2, { joinedAgo: 0 }));
+    expect(await w.tick()).toBe('greeted');
+    expect(w.allLogged()).not.toContain(memberId(2));
+  });
+
+  test('a welcome is written down before it is posted, and taken back if the post fails', async () => {
+    const w = lateWorld();
+    w.advance(MINUTE);
+    const alex = w.member(1, { joinedAgo: 0 });
+    let onDisk = null;
+    w.channel.send.mockImplementationOnce(async () => { onDisk = JSON.parse(fs.readFileSync(w.file, 'utf8')); throw new Error('Missing Access'); });
+    w.seeLate(alex);
+    expect(await w.tick()).toBe('send-failed');
+    expect(Object.keys(onDisk.welcomed)).toEqual([`${GUILD_ID}:${alex.id}`]);
+    expect(JSON.parse(fs.readFileSync(w.file, 'utf8')).welcomed).toEqual({});
+    w.seeLate(alex);   // not welcomed, so not a second welcome: tried again
+    expect(await w.tick()).toBe('greeted');
+  });
+
+  test('old welcomes are forgotten after KEEP_WELCOMED_MS, and when the cap is passed `since` moves up, so nobody forgotten is welcomed again', async () => {
+    const w = lateWorld({ maxWelcomed: 2 });
+    w.advance(MINUTE);
+    const first = w.member(1, { joinedAgo: 0 });
+    w.seeLate(first);
+    await w.tick();
+    w.advance(HOUR);
+    for (const n of [2, 3]) { w.seeLate(w.member(n, { joinedAgo: 0 })); await w.tick(); w.advance(HOUR); }
+    const { since, kept } = w.greeter().welcomedStatus();
+    expect(kept).toBe(2);
+    expect(since).toBeGreaterThan(first.joinedTimestamp);   // the first was forgotten: their join is now before `since`
+    w.restart();
+    w.seeLate(first);
+    expect(await w.tick()).toBeNull();
+    expect(w.channel.send).toHaveBeenCalledTimes(3);
+
+    w.advance(KEEP_WELCOMED_MS);
+    w.restart();
+    expect(w.greeter().welcomedStatus().kept).toBe(0);
+  });
+
+  test('in a long run, welcomes older than KEEP_WELCOMED_MS are let go as new ones are written', async () => {
+    const w = lateWorld();
+    w.advance(MINUTE);
+    w.seeLate(w.member(1, { joinedAgo: 0 }));
+    await w.tick();
+    expect(w.greeter().welcomedStatus().kept).toBe(1);
+    w.advance(KEEP_WELCOMED_MS);
+    w.seeLate(w.member(2, { joinedAgo: 0 }));
+    await w.tick();
+    expect(w.greeter().welcomedStatus().kept).toBe(1);
+    expect(Object.keys(JSON.parse(fs.readFileSync(w.file, 'utf8')).welcomed)).toEqual([`${GUILD_ID}:${memberId(2)}`]);
+  });
+
+  test('nothing about a member is logged on the late path', async () => {
+    const w = lateWorld();
+    w.advance(MINUTE);
+    const alex = w.member(1, { joinedAgo: 0 });
+    w.seeLate(alex);
+    await w.tick();
+    expect(w.allLogged()).not.toContain(alex.id);
+  });
+});

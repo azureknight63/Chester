@@ -104,9 +104,11 @@ describe('/quote', () => {
 describe('/daily', () => {
   const GUILD = '300000000000000001';
   const CHANNEL = '400000000000000001';
+  const NOW = Date.UTC(2026, 11, 20, 20, 7);
   let scratch;
   let originalCwd;
   let daily;
+  let dailyQuotes;
 
   beforeEach(() => {
     originalCwd = process.cwd();
@@ -115,7 +117,10 @@ describe('/daily', () => {
     fs.writeFileSync('daily_list.json', JSON.stringify({ 1: ['2'] }));
     jest.spyOn(console, 'log').mockImplementation(() => {});
     jest.spyOn(console, 'error').mockImplementation(() => {});
-    jest.isolateModules(() => { daily = require('../commands/daily'); });
+    jest.isolateModules(() => {
+      daily = require('../commands/daily');
+      dailyQuotes = require('../dailyQuotes');
+    });
   });
   afterEach(async () => {
     jest.restoreAllMocks();
@@ -124,61 +129,98 @@ describe('/daily', () => {
     fs.rmSync(scratch, { recursive: true, force: true });
   });
 
-  function run(extra = {}) {
-    return {
+  function run({ timezone = null, ...extra } = {}) {
+    const i = {
       inGuild: () => true,
       guildId: GUILD,
       channelId: CHANNEL,
       guild: { name: '@everyone\'s server' },
       channel: { name: 'general' },
+      options: { getString: (name) => (name === 'timezone' ? timezone : null) },
       reply: jest.fn().mockResolvedValue(),
       ...extra,
     };
+    return daily.execute(i, { now: () => NOW }).then(() => i);
   }
   const saved = () => JSON.parse(fs.readFileSync('daily_list.json', 'utf8'));
+  const said = (i) => i.reply.mock.calls[0][0];
 
-  test('the first run adds the channel and says so with a channel link, pinging nobody; the second takes it off', async () => {
-    const { TEXT } = daily._internal;
-    const first = run();
-    await daily.execute(first);
+  test('registering with a zone: the zone is stored and named, the first delivery is a Discord timestamp, nobody is pinged', async () => {
+    const i = await run({ timezone: 'asia/kolkata' });
     expect(saved()[GUILD]).toEqual([CHANNEL]);
-    expect(first.reply).toHaveBeenCalledWith({ content: TEXT.added(CHANNEL), allowedMentions: { parse: [] } });
-    expect(TEXT.added(CHANNEL)).toContain(`<#${CHANNEL}>`);
-    expect(first.reply.mock.calls[0][0].content).not.toContain('@everyone');   // the server's name is not repeated
+    expect(saved()[dailyQuotes.SETTINGS_KEY]).toEqual([{ channel: CHANNEL, timeZone: 'Asia/Kolkata' }]);
+    const next = dailyQuotes.nextDelivery(NOW, 'Asia/Kolkata');
+    expect(said(i)).toEqual({ content: daily._internal.TEXT.added(CHANNEL, 'Asia/Kolkata', next), allowedMentions: { parse: [] } });
+    expect(said(i).content).toContain('Asia/Kolkata time');
+    expect(said(i).content).toContain(`<#${CHANNEL}>`);
+    expect(said(i).content).toContain(`<t:${Math.floor(next / 1000)}:R>`);
+    expect(said(i).content).not.toContain('@everyone');   // the server's name is not repeated
+  });
 
-    const second = run();
-    await daily.execute(second);
-    expect(saved()[GUILD]).toBeUndefined();
-    expect(saved()[1]).toEqual(['2']);   // the other servers' channels are untouched
-    expect(second.reply).toHaveBeenCalledWith({ content: TEXT.removed(CHANNEL), allowedMentions: { parse: [] } });
+  test('registering without one: America/New_York, as /daily has always promised, and nothing extra is stored', async () => {
+    const i = await run();
+    expect(said(i).content).toContain(`${dailyQuotes.DEFAULT_TIME_ZONE} time`);
+    expect(saved()).toEqual({ 1: ['2'], [GUILD]: [CHANNEL] });
+  });
+
+  test('running it again takes the channel off (the toggle is kept), whatever zone is given', async () => {
+    await run({ timezone: 'Europe/London' });
+    const second = await run({ timezone: 'Asia/Tokyo' });
+    expect(saved()).toEqual({ 1: ['2'] });
+    expect(said(second)).toEqual({ content: daily._internal.TEXT.removed(CHANNEL), allowedMentions: { parse: [] } });
+  });
+
+  test('an unknown zone is refused kindly, nothing is written, and what was typed is repeated safely', async () => {
+    const typed = 'Mars/`Olympus`\n@everyone' + 'x'.repeat(80);
+    const i = await run({ timezone: typed });
+    expect(saved()).toEqual({ 1: ['2'] });
+    const { content } = said(i);
+    expect(content).toBe(daily._internal.TEXT.unknownZone(typed));
+    expect(content).toMatch(/do not know a time zone/);
+    expect(content.match(/`[A-Z][a-z]+\/[A-Za-z_]+`/g)).toHaveLength(2);   // two examples, no more
+    // the line break and the backticks are gone (they could break the code span), and it is cut to 40 characters
+    expect(content).toContain(`called \`Mars/'Olympus' @everyone${'x'.repeat(15)}…\`.`);
+    expect(said(i).allowedMentions).toEqual({ parse: [] });
   });
 
   test('a list that cannot be read is answered with an apology, not silence, and nothing is written', async () => {
     fs.writeFileSync('daily_list.json', '{not json');
-    const i = run();
-    await daily.execute(i);
-    expect(i.reply).toHaveBeenCalledWith({ content: daily._internal.TEXT.failed, allowedMentions: { parse: [] } });
+    const i = await run();
+    expect(said(i)).toEqual({ content: daily._internal.TEXT.failed, allowedMentions: { parse: [] } });
     expect(fs.readFileSync('daily_list.json', 'utf8')).toBe('{not json');
   });
 
   test('a list that cannot be written is answered with the apology too', async () => {
-    jest.spyOn(fs.promises, 'writeFile').mockRejectedValueOnce(new Error('disk full'));
-    const i = run();
-    await daily.execute(i);
-    expect(i.reply).toHaveBeenCalledWith({ content: daily._internal.TEXT.failed, allowedMentions: { parse: [] } });
+    jest.spyOn(fs.promises, 'rename').mockRejectedValueOnce(new Error('disk full'));
+    const i = await run();
+    expect(said(i)).toEqual({ content: daily._internal.TEXT.failed, allowedMentions: { parse: [] } });
   });
 
   test('outside a server it does nothing but say where it works', async () => {
-    const i = run({ inGuild: () => false, guildId: null });
-    await daily.execute(i);
-    expect(i.reply).toHaveBeenCalledWith({ content: daily._internal.TEXT.guildOnly, allowedMentions: { parse: [] } });
+    const i = await run({ inGuild: () => false, guildId: null });
+    expect(said(i)).toEqual({ content: daily._internal.TEXT.guildOnly, allowedMentions: { parse: [] } });
     expect(saved()).toEqual({ 1: ['2'] });
   });
 
-  test('it is offered only in servers, still only to those who can manage messages by default', () => {
+  test('the timezone option suggests zones as you type, and nothing for any other option', async () => {
+    const respond = jest.fn().mockResolvedValue();
+    await daily.autocomplete({ options: { getFocused: () => ({ name: 'timezone', value: 'kolk' }) }, respond });
+    expect(respond).toHaveBeenCalledWith([{ name: 'Asia/Kolkata', value: 'Asia/Kolkata' }]);
+    await daily.autocomplete({ options: { getFocused: () => ({ name: 'other', value: 'kolk' }) }, respond });
+    expect(respond).toHaveBeenLastCalledWith([]);
+  });
+
+  test('it is offered only in servers, to those who can manage messages by default, with an optional time zone', () => {
     const json = daily.data.toJSON();
     expect(json.contexts).toEqual([InteractionContextType.Guild]);
     expect(json.default_member_permissions).toBe(String(PermissionFlagsBits.ManageMessages));
     expect(json.description.length).toBeLessThanOrEqual(100);
+    expect(json.description).not.toMatch(/EST/);
+    const [zone] = json.options;
+    expect(zone).toEqual(expect.objectContaining({ name: 'timezone', autocomplete: true, max_length: daily._internal.MAX_ZONE_INPUT }));
+    expect(zone.required).toBeFalsy();
+    expect(zone.description.length).toBeLessThanOrEqual(100);
+    const longest = Math.max(...dailyQuotes.allZones().map((z) => z.length));
+    expect(longest).toBeLessThanOrEqual(daily._internal.MAX_ZONE_INPUT);
   });
 });

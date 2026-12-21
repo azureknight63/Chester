@@ -82,6 +82,18 @@ const NOTHING_TO_STOP_TEXT = 'I do not hold a reminder for you in any server (`/
 const NOTHING_TO_STOP_OPTED_OUT_TEXT = 'I hold no reminder for you, and since you ran `/quiet` I send you no notice, so there is nothing to stop. Running `/quiet` again would undo that.';
 const NOT_STOPPED_TEXT = 'I could not save that just now. Please press the button again in a little while.';
 
+/**
+ * Whether Discord's time for when a member joined says they are new at `t`: at most RECENT_JOIN_MS ago. Nothing else is asked of
+ * the clock, so a member whose join time is not known (a partial member has none) is not new, and nor is one whose time is further
+ * ahead than a clock could be out. Shared with the greeter (engagementGreeter.js), which has the same gap after a restart.
+ */
+function joinedRecently(member, t) {
+  const joined = member?.joinedTimestamp;
+  if (!Number.isFinite(joined)) return false;
+  const age = t - joined;
+  return age >= -CLOCK_SKEW_MS && age <= RECENT_JOIN_MS;
+}
+
 /** Control and formatting characters (line breaks, zero-width and direction marks) are not shown in a name. */
 const HIDDEN = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu;
 
@@ -230,16 +242,7 @@ function createNotifier({
   /** Whether notices are wanted for this member now: both switches are on and they have not opted out. */
   const wanted = (guildId, userId) => enabled() && memory.isOn(guildId) && !isOptedOut(userId);
 
-  /**
-   * Whether Discord's time for when they joined says they are new. Nothing else is asked of the clock, so a member whose join
-   * time is not known (a partial member has none) is not new, and nor is one whose time is further ahead than a clock could be out.
-   */
-  function joinedRecently(member) {
-    const joined = member.joinedTimestamp;
-    if (!Number.isFinite(joined)) return false;
-    const age = now() - joined;
-    return age >= -CLOCK_SKEW_MS && age <= RECENT_JOIN_MS;
-  }
+  // (whether they joined recently: joinedRecently, beside the constants, which the greeter uses too)
 
   /**
    * Queues a member's notice if one is due. The one way in for every kind of member (a join, a pass of the screening, a member seen
@@ -250,7 +253,7 @@ function createNotifier({
   function queueIfDue(member, { seenLate = false } = {}) {
     try {
       if (!enabled() || !member?.id || member.user?.bot || member.pending) return;
-      if (seenLate && !joinedRecently(member)) return;
+      if (seenLate && !joinedRecently(member, now())) return;
       const guildId = String(member.guild?.id ?? member.guildId ?? '');
       const userId = String(member.id);
       if (!memory.isOn(guildId) || isOptedOut(userId)) return;
@@ -405,6 +408,7 @@ module.exports = {
   STOP_LABEL,
   RECENT_JOIN_DAYS,
   RECENT_JOIN_MS,
+  CLOCK_SKEW_MS,
   SEND_GAP_MS,
   REMIND_CHECK_MS,
   REMIND_BATCH,
@@ -417,6 +421,7 @@ module.exports = {
   NOTHING_TO_STOP_TEXT,
   NOTHING_TO_STOP_OPTED_OUT_TEXT,
   NOT_STOPPED_TEXT,
+  joinedRecently,
   serverLabel,
   noticeText,
   noticePayload,
