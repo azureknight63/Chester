@@ -66,11 +66,12 @@ function canonicalEmoji(value) {
  * formatting or bidirectional-control characters, trimmed and cut.
  */
 function tidy(value, max) {
-  return String(value ?? '')
+  const flat = String(value ?? '')
     .replace(/\p{Cf}/gu, '')
     .replace(/[\s\u0085\p{Cc}]+/gu, ' ')
-    .trim()
-    .slice(0, max);
+    .trim();
+  // Cut by characters, not by UTF-16 units: a cut between the two halves of an emoji would leave half of one, which some providers refuse.
+  return flat.length <= max ? flat : [...flat].slice(0, max).join('');
 }
 
 /** A name as it appears in front of a message. The characters that frame a line are taken out of it. */
@@ -316,9 +317,12 @@ function looksLikeLink(text) {
   return LINK_SCHEME.test(plain) || WEB_ADDRESS.test(plain);
 }
 
-// Characters that hide or reorder text (zero-width and bidirectional controls). The zero-width joiner
-// is left in, because emoji such as family or profession sequences are built with it.
-const HIDING_CHARS = /[\u200B\u200C\u200E\u200F\u202A-\u202E\u2060-\u2064\u2066-\u2069\uFEFF]/g;
+// Characters that hide or reorder text: every invisible formatting character (zero-width, bidirectional controls,
+// soft hyphens, the "tag" characters that can carry a hidden message), however new. The zero-width joiner is left
+// in, because emoji such as family or profession sequences are built with it. The control characters are
+// dealt with with the white space, below.
+const HIDING_CHARS = /(?!\u200D)\p{Cf}/gu;
+const SOMETHING_TO_READ = /[\p{L}\p{N}]/u;   // text with no letter or digit in it ("...", "!!", an emoji alone) says nothing
 
 /**
  * The text of a reply, made safe to post, or null if it should not be posted at all.
@@ -336,11 +340,11 @@ function cleanReply(text, ctx = {}, { maxChars = MAX_REPLY_CHARS } = {}) {
   if (typeof text !== 'string') return null;
   const cleaned = cleanMessageContent(chatContext.humanizeIds(text, ctx))
     .replace(HIDING_CHARS, '')
-    .replace(/[\s\u0085]+/g, ' ')
+    .replace(/[\s\u0085\p{Cc}]+/gu, ' ')
     .trim()
     .replace(/^(?:(?:Chester|G\.?\s?K\.?\s?Chesterton)\s*:\s*|\[\d{1,3}\]\s*|#+\s*)+/i, '')
     .replace(/@(everyone|here)/gi, `@${ZERO_WIDTH_SPACE}$1`);   // last, so nothing above can strip the break
-  if (!cleaned || cleaned.length > maxChars || looksLikeLink(cleaned)) return null;
+  if (!cleaned || cleaned.length > maxChars || !SOMETHING_TO_READ.test(cleaned) || looksLikeLink(cleaned)) return null;
   return cleaned;
 }
 

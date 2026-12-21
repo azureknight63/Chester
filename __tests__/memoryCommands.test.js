@@ -387,13 +387,25 @@ describe('/memory', () => {
     expect((await admin('mystery')).content).toMatch(/do not know that subcommand/);
   });
 
-  test('a failure is logged and reported without details', async () => {
+  test('a failure is logged and reported without details: of reading, for a command that only reads', async () => {
     const err = new Error('secret internals');
     mem.counts = () => { throw err; };
     const reply = await admin('status');
     expect(reply.content).not.toMatch(/secret internals/);
-    expect(reply.content).toBe(view.CANNOT_CHANGE);
+    expect(reply.content).toBe(view.CANNOT_READ);                    // nothing was being changed, so nothing is said not to have been
     expect(console.error).toHaveBeenCalledWith('[Memory] /memory failed:', err);
+    mem.list = () => { throw err; };
+    expect((await admin('view')).content).toBe(view.CANNOT_READ);
+  });
+
+  test('and of changing, for one that changes', async () => {
+    const err = new Error('secret internals');
+    mem.clear = () => { throw err; };
+    mem.remove = () => { throw err; };
+    expect((await admin('clear')).content).toBe(view.CANNOT_CHANGE);
+    expect((await admin('remove', { id: 'abcdef01' })).content).toBe(view.CANNOT_CHANGE);
+    mem.setOn = () => { throw err; };
+    expect((await admin('enable', { enabled: true })).content).toBe(view.CANNOT_CHANGE);
   });
 
   test('if the reply cannot be sent, that is not reported as a save failure', async () => {
@@ -466,7 +478,7 @@ describe('/mymemory', () => {
     mem.setOn(G2, true);
     mem.add(G2, fact('Elsewhere.'));
     const text = (await member('list')).content;
-    expect(text).toMatch(/holds nothing in this server that is anything that came from you, or from a chat you were in/);
+    expect(text).toMatch(/holds nothing in this server that came from you or from a chat you were in\./);
     expect(text).not.toContain('Elsewhere.');
   });
 
@@ -521,8 +533,10 @@ describe('/mymemory', () => {
     mem.list = () => { throw err; };
     const reply = await member('list');
     expect(reply.content).not.toMatch(/secret internals/);
-    expect(reply.content).toBe(view.CANNOT_CHANGE);
+    expect(reply.content).toBe(view.CANNOT_READ);                    // listing changes nothing
     expect(console.error).toHaveBeenCalledWith('[Memory] /mymemory failed:', err);
+    mem.removeOwn = () => { throw err; };
+    expect((await member('forget', { id: 'abcdef01' })).content).toBe(view.CANNOT_CHANGE);
   });
 });
 
@@ -541,7 +555,7 @@ describe('/forgetme', () => {
   });
 
   test('says so when it held nothing, and says "1 entry" for one', async () => {
-    expect((await run(forgetMe, {})).content).toMatch(/held nothing that was anything that came from you, or from a chat you were in/);
+    expect((await run(forgetMe, {})).content).toMatch(/held nothing that came from you or from a chat you were in\./);
     await admin('enable', { enabled: true });
     mem.add(G, fact('Alex likes tea.'));
     expect((await run(forgetMe, {})).content).toMatch(/Deleted 1 entry that came from you/);
@@ -634,9 +648,16 @@ describe('/quiet and memory', () => {
     expect(engagement.getStore().isOptedOut(ALEX)).toBe(true);
     expect(mem.list(G)).toEqual([]);
     expect(mem.list(G2).map((e) => e.text)).toEqual(['Bo likes coffee.']);
-    expect(reply.content).toMatch(/remember nothing new about you, and anything that came from you, or from a chat you were in that he held has been deleted/);
+    expect(reply.content).toMatch(/remember nothing new about you, and everything he held that came from you or from a chat you were in has been deleted\./);
+    expect(reply.content).toContain(view.NAMED_ONLY);                 // what the promise does not reach, as /forgetme says too
     expect(reply.content).toMatch(/If you mention him he will still answer/);
     expect(reply.content).toMatch(/Run `\/quiet` again to undo this/);
+  });
+
+  test('what it does not reach is said when some could not be deleted too, and not when opting back in', async () => {
+    mem.forgetMember = () => ({ removed: 0, failed: 1, listFailed: false });
+    expect((await run(quiet, {})).content).toContain(view.NAMED_ONLY);
+    expect((await run(quiet, {})).content).not.toContain(view.NAMED_ONLY);   // the second run opts back in
   });
 
   test('after opting out, nothing about the member can be stored', async () => {

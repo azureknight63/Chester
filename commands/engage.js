@@ -126,13 +126,13 @@ function notes(store, settings, { levelJustSwitchedOff = false } = {}) {
 	if (recoveredFrom) {
 		out.push('My saved settings were damaged at some point and had to be reset. Check that this server is set up the way you left it; members who opted out with `/quiet` may need to do so again.');
 	}
-	if (settings.level !== 'off' && settings.channels.length === 0) {
+	if (settings.level !== engagement.LEVEL_OFF && settings.channels.length === 0) {
 		out.push('No channels are on the list yet, so he will stay silent until you add one with `/engage channel add`.');
 	}
-	if (settings.level === 'off' && settings.channels.length > 0 && !levelJustSwitchedOff) {
+	if (settings.level === engagement.LEVEL_OFF && settings.channels.length > 0 && !levelJustSwitchedOff) {
 		out.push('The level is off, so he stays silent in these channels until you raise it with `/engage level`.');
 	}
-	if (settings.level !== 'off' || settings.greet.on) out.push(OPT_OUT_NOTE);
+	if (settings.level !== engagement.LEVEL_OFF || settings.greet.on) out.push(OPT_OUT_NOTE);
 	const missing = policy.BEHAVIOURS.filter((b) => policy.levelAllows(settings.level, b) && !engagement.AVAILABLE[b]);
 	if (settings.greet.on && !engagement.AVAILABLE.greet) missing.push('greet');
 	if (missing.length) {

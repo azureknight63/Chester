@@ -16,11 +16,12 @@ const MORE_LINE_RESERVE = 60;     // room kept for the "...and N more" line
 const ELLIPSIS = '…';
 
 /**
- * The phrase for which entries a member's commands reach. An entry lists the people whose words
- * went into it, and only those people can see it, delete it or are covered by /quiet. Someone who
- * is merely named in a chat they were not in is not listed, and the commands must not say otherwise.
+ * The phrase for which entries a member's commands reach, to follow "that" ("everything he held that
+ * came from you or from a chat you were in"). An entry lists the people whose words went into it, and
+ * only those people can see it, delete it or are covered by /quiet. Someone who is merely named in a
+ * chat they were not in is not listed, and the commands must not say otherwise.
  */
-const YOURS = 'anything that came from you, or from a chat you were in';
+const CAME_FROM_YOU = 'came from you or from a chat you were in';
 
 /** Said by /forgetme and /quiet: what their promise does not reach. */
 const NAMED_ONLY = 'A summary of a chat you were not in, that only names you, is not covered by this: a server admin can remove it with /memory remove, or clear that server\'s memory with /memory clear.';
@@ -78,7 +79,7 @@ const countOf = (n, noun) => policy.plural(n, noun, PLURALS[noun]);
 
 module.exports = {
   MAX_MESSAGE_CHARS,
-  YOURS,
+  CAME_FROM_YOU,
   NAMED_ONLY,
   CANNOT_READ,
   CANNOT_CHANGE,

@@ -254,7 +254,9 @@ describe('noticing messages (onMessage)', () => {
     expect(m.reply).toHaveBeenCalledTimes(1);
 
     const { ViewChannel, ReadMessageHistory, AddReactions, SendMessagesInThreads } = PermissionFlagsBits;
-    expect(asked.map(sortedFlags)).toEqual([sortedFlags([ViewChannel, ReadMessageHistory, AddReactions]), sortedFlags([ViewChannel, ReadMessageHistory, SendMessagesInThreads])]);
+    // (asked once when the channel is picked and again before the model is, so each appears twice: it is the set that counts)
+    const distinct = [...new Map(asked.map((flags) => [JSON.stringify(sortedFlags(flags)), sortedFlags(flags)])).values()];
+    expect(distinct).toEqual([sortedFlags([ViewChannel, ReadMessageHistory, AddReactions]), sortedFlags([ViewChannel, ReadMessageHistory, SendMessagesInThreads])]);
     expect(record.mock.calls.map(([behaviour, where]) => [behaviour, where.channelId])).toEqual([['react', CHANNEL_ID], ['chime', CHANNEL_ID]]);
   });
 
@@ -835,6 +837,36 @@ describe('things that change while the model is thinking', () => {
     await thinkingWhile(w, () => w.store.toggleOptOut(ALEX), { reactions: [{ message: 1, emoji: '👍' }, { message: 2, emoji: '👍' }], reply: null });
     expect(a.react).not.toHaveBeenCalled();
     expect(b.react).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('things that change while the channel is being read', () => {
+  async function changedWhileReading(world, change) {
+    const original = world.channel.messages.fetch.getMockImplementation();
+    world.channel.messages.fetch.mockImplementation(async (...args) => { change(world); return original(...args); });
+    world.settle();
+    return world.runner.tick();
+  }
+
+  test.each([
+    ['the server switches him off', (w) => w.store.setLevel(GUILD_ID, 'off')],
+    ['the channel is taken off the list', (w) => w.store.removeChannel(GUILD_ID, CHANNEL_ID)],
+    ['quiet hours begin', (w) => w.store.setHours(GUILD_ID, { tz: 'UTC', start: 11, end: 13 })],
+  ])('nothing is sent to the model if %s', async (_name, change) => {
+    const w = makeWorld();
+    w.arrives(alex, 'hi');
+    w.answers({ reactions: [], reply: null });
+    expect(await changedWhileReading(w, change)).toBe('not-allowed');
+    expect(w.llm.chat).not.toHaveBeenCalled();
+  });
+
+  test('and what the model is told he may do follows the change', async () => {
+    const w = makeWorld({ level: 'friendly' });
+    w.arrives(alex, 'hi');
+    w.answers({ reactions: [], reply: null });
+    await changedWhileReading(w, (x) => x.store.setLevel(GUILD_ID, 'quiet'));
+    expect(systemPromptOf(w)).toContain('Reactions: at most');
+    expect(systemPromptOf(w)).toContain('A reply is not allowed this time');
   });
 });
 
@@ -1518,6 +1550,23 @@ describe('conversation-starters', () => {
     await expect(w.runner.tick()).rejects.toThrow('cannot count');
     expect(w.channel.send).toHaveBeenCalledTimes(1);
     expect(w.log.warn).not.toHaveBeenCalled();
+  });
+
+  describe('things that change while the channel is being read', () => {
+    test.each([
+      ['the server drops to "friendly"', (w) => w.store.setLevel(GUILD_ID, 'friendly')],
+      ['the channel is taken off the list', (w) => w.store.removeChannel(GUILD_ID, CHANNEL_ID)],
+      ['quiet hours begin', (w) => w.store.setHours(GUILD_ID, { tz: 'UTC', start: 11, end: 13 })],
+      ['he loses the permission to send', (w) => w.channel.permissionsFor.mockImplementation(() => ({ has: () => false }))],
+    ])('nothing is sent to the model if %s', async (_name, change) => {
+      const w = quietWorld();
+      w.answers(starter());
+      const original = w.channel.messages.fetch.getMockImplementation();
+      w.channel.messages.fetch.mockImplementation(async (...args) => { change(w); return original(...args); });
+      expect(await w.runner.tick()).toBe('not-allowed');
+      expect(w.llm.chat).not.toHaveBeenCalled();
+      expect(w.channel.send).not.toHaveBeenCalled();
+    });
   });
 
   describe('things that change while the model is thinking', () => {

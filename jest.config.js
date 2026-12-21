@@ -14,6 +14,7 @@ module.exports = {
     'engagementGreeter.js',
     'engagementLog.js',
     'memoryStore.js',
+    'memoryNotice.js',
     'memoryView.js',
     'commands/engage.js',
     'commands/quiet.js',

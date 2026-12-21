@@ -74,7 +74,11 @@ async function readableText(msg, botId, book, { hide = () => false } = {}) {
       : user
         ? await displayNameOf(msg.guild, user, msg.mentions?.members?.get(id), book)
         : (book.names.get(id) ?? 'someone');
-    text = text.replaceAll(new RegExp(`<@!?${id}>`, 'g'), `@${name}`);
+    // A name is written by its owner and is put into text that discord.js then reads for mentions: one with angle
+    // brackets in it could spell the mention of somebody who must not be named (cleanContent would put their name
+    // in), so they are taken out. A function, not a string: "$&" in a name would otherwise be filled in.
+    const shown = String(name).replace(/[<>]/g, '');
+    text = text.replaceAll(new RegExp(`<@!?${id}>`, 'g'), () => `@${shown}`);
   }
 
   // Roles, channels, emoji and slash-command mentions.

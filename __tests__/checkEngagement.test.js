@@ -210,6 +210,79 @@ describe('inspect', () => {
   });
 });
 
+describe('MEMORY=on asks for the Server Members intent by itself', () => {
+  const MEMBERS = F.GatewayGuildMembersLimited;
+  const memoryOnly = { ...ENV, MEMORY: 'on' };
+
+  test('the tool asks for what chester.js asks for: with MEMORY on and ENGAGEMENT off, only Server Members', async () => {
+    const r = await inspect({ env: memoryOnly, http: fakeHttp(app(MEMBERS)), available: EVERYTHING });
+    const requested = engagement.gatewayIntents({ Guilds: 1, GuildMessages: 2, MessageContent: 4, GuildMembers: 8 }, { env: memoryOnly, available: EVERYTHING, members: true });
+    expect(requested).toEqual([1, 2, 8]);                                           // the rule the bot logs in by
+    expect(r.memory).toBe(true);
+    expect(r.missingNow).toEqual([]);                                               // so login works
+  });
+
+  test('a person who runs only memory is not told that login would fail: the missing intent is only for ENGAGEMENT, and it says so', async () => {
+    const r = await inspect({ env: memoryOnly, http: fakeHttp(app(MEMBERS)), available: EVERYTHING });
+    expect(r).toMatchObject({ ok: false, state: STATE.MISSING_INTENT, enabled: false, missing: ['messageContent'], missingNow: [] });
+    expect(r.detail).toMatch(/turning it on would make login fail/);
+    expect(r.detail).toMatch(/logs in fine as it is now, with MEMORY on/);
+    const text = render(r);
+    expect(text).toContain('MEMORY: on');
+    expect(text).toMatch(/Before setting ENGAGEMENT=on: enable Message Content intent/);
+    expect(text).not.toMatch(/To fix/);
+  });
+
+  test('with MEMORY on and the Server Members intent not enabled, login fails, whatever ENGAGEMENT says', async () => {
+    const r = await inspect({ env: memoryOnly, http: fakeHttp(app(F.GatewayMessageContentLimited)), available: EVERYTHING });
+    expect(r).toMatchObject({ ok: false, state: STATE.MISSING_INTENT, missingNow: ['guildMembers'] });
+    expect(r.detail).toMatch(/^MEMORY is on but Server Members intent is not enabled in the Developer Portal: login would fail/);
+    expect(render(r)).toMatch(/To fix: enable Server Members intent in the Developer Portal \(Bot > Privileged Gateway Intents\), or leave MEMORY off\./);
+  });
+
+  test('and it is caught even for a build whose behaviours need no intent of their own', async () => {
+    const r = await inspect({ env: memoryOnly, http: fakeHttp(app(0)), available: NOTHING });
+    expect(r).toMatchObject({ ok: false, state: STATE.MISSING_INTENT, missingNow: ['guildMembers'] });
+    expect(r.needed).toEqual({ messageContent: false, guildMembers: true });
+    expect(exitCodeFor(r)).toBe(EXIT_NOT_READY);
+    const fine = await inspect({ env: memoryOnly, http: fakeHttp(app(MEMBERS)), available: NOTHING });
+    expect(fine).toMatchObject({ ok: true, state: STATE.OK, memory: true });
+  });
+
+  test('both switches on: both are named, and what only ENGAGEMENT needs is said to be needed too', async () => {
+    const r = await inspect({ env: { ...memoryOnly, ENGAGEMENT: 'on' }, http: fakeHttp(app(0)), available: EVERYTHING });
+    expect(r.detail).toMatch(/^ENGAGEMENT and MEMORY are on but Message Content intent and Server Members intent are not enabled/);
+    expect(r.missingNow).toEqual(['messageContent', 'guildMembers']);
+    const some = await inspect({ env: memoryOnly, http: fakeHttp(app(0)), available: EVERYTHING });
+    expect(some.missingNow).toEqual(['guildMembers']);
+    expect(some.detail).toMatch(/login would fail, and turning ENGAGEMENT on would also need Message Content intent/);
+    expect(render(some)).toMatch(/Before setting ENGAGEMENT=on: enable Message Content intent/);
+  });
+
+  test('with MEMORY off nothing changes: the intents are exactly what the build needs', async () => {
+    const r = await inspect({ env: ENV, http: fakeHttp(app(0)), available: NOTHING });
+    expect(r).toMatchObject({ ok: true, memory: false });
+    expect(r.needed).toEqual(engagement.neededIntents(NOTHING));
+    expect(render(r)).toContain('MEMORY: off');
+  });
+
+  test.each(['1', 'true', 'YES', ' on '])('MEMORY=%j counts as on, as it does in chester.js', async (value) => {
+    const r = await inspect({ env: { ...ENV, MEMORY: value }, http: fakeHttp(app(0)), available: NOTHING });
+    expect(r.memory).toBe(true);
+  });
+});
+
+describe('what an error message may say', () => {
+  test('a message that quotes the token, or runs over several lines, is cut to one line without it', async () => {
+    const leaky = Object.assign(new Error('connect failed for Bot prod-secret-token\n  at Socket (net.js:1)'), { code: 'ECONNREFUSED' });
+    const r = await inspect({ env: ENV, http: fakeHttp(async () => { throw leaky; }), available: NOTHING });
+    expect(r.state).toBe('unreachable');
+    expect(r.detail).toBe('ECONNREFUSED: connect failed for Bot [token]');
+    expect(JSON.stringify(r)).not.toMatch(/secret/);
+    expect(render(r)).not.toMatch(/secret/);
+  });
+});
+
 describe('render', () => {
   test('lists both intents with their portal state and who needs them', async () => {
     const r = await inspect({ env: ENV, http: fakeHttp(app(F.GatewayMessageContentLimited)), available: NOTHING });

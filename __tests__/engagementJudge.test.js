@@ -183,6 +183,34 @@ describe('cleanReply', () => {
     expect(cleanReply('Quite\u0085so.', ctx)).toBe('Quite so.');
   });
 
+  test('every invisible formatting character there is, however new, is removed, except the joiner that emoji are built with', () => {
+    // The population comes from Unicode itself (the category the regex engine knows), not from a list written here.
+    const invisible = [];
+    for (let code = 0; code <= 0x10FFFF; code += 1) {
+      if (code >= 0xD800 && code <= 0xDFFF) continue;
+      const char = String.fromCodePoint(code);
+      if (/\p{Cf}/u.test(char)) invisible.push(char);
+    }
+    expect(invisible.length).toBeGreaterThan(100);                       // the scan found them: the loop below is not looking at nothing
+    expect(invisible).toContain(String.fromCodePoint(0xE0041));          // a "tag" character, which can carry a hidden message
+    expect(invisible).toContain(String.fromCodePoint(0xAD));             // a soft hyphen
+    const survivors = invisible.filter((char) => cleanReply(`a${char}b`, ctx) !== 'ab');
+    expect(survivors.map((char) => char.codePointAt(0).toString(16))).toEqual(['200d']);
+  });
+
+  test('a control character is white space like any other', () => {
+    expect(cleanReply(`Quite${String.fromCharCode(7)}so${String.fromCharCode(27)}.`, ctx)).toBe('Quite so .');
+  });
+
+  test.each(['...', '!!', '???', '- -', String.fromCodePoint(0x1F642)])('a reply with no letter or digit in it (%j) is not posted', (text) => {
+    expect(cleanReply(text, ctx)).toBeNull();
+  });
+
+  test('one letter or digit is enough', () => {
+    expect(cleanReply('7', ctx)).toBe('7');
+    expect(cleanReply('Ah!', ctx)).toBe('Ah!');
+  });
+
   test('drops a leading "Chester:" label, a "[2]" marker or a heading mark, and flattens line breaks', () => {
     expect(cleanReply('Chester: Quite so.', ctx)).toBe('Quite so.');
     expect(cleanReply('G. K. Chesterton: Quite so.', ctx)).toBe('Quite so.');
@@ -229,6 +257,15 @@ describe('buildPrompt', () => {
     expect(numbered).toHaveLength(1);
     expect(numbered[0].startsWith('[1] ')).toBe(true);
     expect(lines.filter((l) => l.startsWith('New'))).toHaveLength(1);
+  });
+
+  test('a long message is cut between characters, never through the middle of an emoji (half of one is refused by some providers)', () => {
+    const smile = String.fromCodePoint(0x1F642);
+    const text = `${'x'.repeat(399)}${smile}tail`;                       // a line is 400 characters: counting in UTF-16 units, the cut falls inside the emoji
+    const { content } = buildPrompt({ ...base, fresh: [{ name: 'Alex', text }] })[1];
+    expect(content).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/);   // no half of a pair, front or back
+    expect(content).toContain(`[1] Alex: ${'x'.repeat(399)}${smile}`);
+    expect(content).not.toContain('tail');
   });
 
   test('invisible and direction-changing characters, and the next-line character, cannot hide or forge anything either', () => {

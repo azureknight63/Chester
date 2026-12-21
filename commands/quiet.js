@@ -22,7 +22,7 @@ const OPTED_OUT_START = [
 	'Understood. In every server, Chester will no longer react to you, reply to you or greet you on his own,',
 	'and your messages will not be sent to an AI model for that purpose.',
 ].join(' ');
-const MEMORY_FORGOTTEN = `He will also remember nothing new about you, and ${view.YOURS} that he held has been deleted.`;
+const MEMORY_FORGOTTEN = `He will also remember nothing new about you, and everything he held that ${view.CAME_FROM_YOU} has been deleted.`;
 // Said when the opt-out was saved but the old memories could not all be deleted just now: the opt-out already
 // keeps them from being used, and /forgetme finishes the job (running /quiet again would undo the opt-out).
 const MEMORY_NOT_ALL_FORGOTTEN = 'He will also remember nothing new about you and will not use what he already held, but I could not delete all of it just now. Please run `/forgetme` in a little while, and leave `/quiet` as it is until then.';
@@ -60,7 +60,7 @@ module.exports = {
 			if (optedOut) {
 				// After the opt-out is saved, so that nothing new can be stored while the old is deleted.
 				const allGone = forgetMemories(interaction.user.id);
-				content = [OPTED_OUT_START, allGone ? MEMORY_FORGOTTEN : MEMORY_NOT_ALL_FORGOTTEN, OPTED_OUT_END].join(' ');
+				content = [OPTED_OUT_START, allGone ? MEMORY_FORGOTTEN : MEMORY_NOT_ALL_FORGOTTEN, view.NAMED_ONLY, OPTED_OUT_END].join(' ');
 				if (!store.health().persistent) content += ` ${NOT_REMEMBERED}`;
 			} else {
 				content = OPTED_IN;

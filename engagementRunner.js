@@ -515,14 +515,18 @@ function createRunner({
       entry.dirty = true;
       return 'mention';
     }
+    // Reading took time. What an admin changed meanwhile (the level, the channel list, quiet hours) is as true of
+    // what is sent to the model as of what is posted afterwards, so it is looked at again before anything is sent.
+    const nowCan = abilities(channel, entry, now());
+    if (!nowCan.react && !nowCan.chime) return 'not-allowed';
 
     const prompt = judge.buildPrompt({
       channelName: channel.name,
       topic: channel.topic ?? channel.parent?.topic,
       context: reading.rows.filter((row) => !row.fresh),
       fresh,
-      canReact: can.react,
-      canReply: can.chime,
+      canReact: nowCan.react,
+      canReply: nowCan.chime,
     });
     let result;
     try {
@@ -534,7 +538,7 @@ function createRunner({
     modelAnswered(result);
     entry.seenThrough = reading.newestId ?? entry.seenThrough;
 
-    const judgement = judge.parseJudgement(result.text, { count: fresh.length, canReact: can.react, canReply: can.chime });
+    const judgement = judge.parseJudgement(result.text, { count: fresh.length, canReact: nowCan.react, canReply: nowCan.chime });
     if (!judgement.readable) {
       complainUnreadable(watchedId, t);
       return 'unreadable';
@@ -629,6 +633,7 @@ function createRunner({
       starterNextAt.delete(watchedId);
       return 'mention';
     }
+    if (!mayStartIn(channel, guildId, now())) return 'not-allowed';   // changed while it was read: nothing is sent to the model
 
     noteStarterLook(guildId, now());
     let result;
@@ -708,7 +713,7 @@ function createRunner({
    * that may get a starter. Never overlaps with itself. Resolves to a short word for what happened
    * (the timer ignores it; the tests read it).
    *
-   * @returns {Promise<'disabled'|'busy'|'greeted'|'send-failed'|'not-enabled'|'channel-unusable'|'nobody-left'|'mention'|'paused'|'no-model'|'nothing-due'|'read-failed'|'nothing-new'|'unanswered'|'nothing-to-go-on'|'no-quotes'|'model-failed'|'unreadable'|'acted'|'started'|'said-nothing'>}
+   * @returns {Promise<'disabled'|'busy'|'greeted'|'send-failed'|'not-enabled'|'channel-unusable'|'nobody-left'|'mention'|'paused'|'no-model'|'nothing-due'|'read-failed'|'nothing-new'|'not-allowed'|'unanswered'|'nothing-to-go-on'|'no-quotes'|'model-failed'|'unreadable'|'acted'|'started'|'said-nothing'>}
    */
   async function tick() {
     if (!enabled()) return 'disabled';

@@ -9,7 +9,8 @@
  *   - the Governor, which remembers recent activity in memory and enforces the caps;
  *   - decide(), which combines all of that into one answer: may he do X here, now?
  *
- * Caps use rolling windows (an hour, 24 hours), so they need no time zone. Nothing here is
+ * Caps use rolling windows (an hour, 24 hours, and for conversation-starters a few days), so they
+ * need no time zone. Nothing here is
  * persisted: after a restart the counters start again from zero, so for a while he may do
  * more than the caps would otherwise allow (every allowance is full again, and every channel
  * is due a look at once). Callers should spread that out rather than rely on these counters

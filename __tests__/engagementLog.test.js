@@ -11,6 +11,17 @@ describe('firstLine', () => {
     expect(firstLine(new Error(`one${lineBreak}two`))).toBe('one');
   });
 
+  test('every other kind of line break ends it too, and a control character is a space (an escape would start a terminal sequence)', () => {
+    for (const code of [0x85, 0x2028, 0x2029]) expect(firstLine(new Error(`one${String.fromCharCode(code)}two`))).toBe('one');
+    expect(firstLine(new Error(`red${String.fromCharCode(27)}[31m text${String.fromCharCode(7)}`))).toBe('red [31m text ');
+  });
+
+  test('an error with no message is named by its code, or else its name', () => {
+    expect(firstLine(Object.assign(new Error(''), { code: 'ECONNRESET' }))).toBe('ECONNRESET');
+    expect(firstLine(new TypeError(''))).toBe('TypeError');
+    expect(firstLine(new Error(`${String.fromCharCode(0x2028)}only after the break`))).toBe('Error');
+  });
+
   test('is cut to 200 characters', () => {
     expect(MAX_LINE_CHARS).toBe(200);
     expect(firstLine(new Error('x'.repeat(500)))).toBe('x'.repeat(200));
@@ -34,6 +45,14 @@ describe('createComplainer', () => {
     expect(log.warn.mock.calls).toEqual([['first']]);
     complain('a', 'third', HOUR_MS);
     expect(log.warn.mock.calls).toEqual([['first'], ['third']]);
+  });
+
+  test('with no time given it uses the clock, so the hour still counts', () => {
+    const log = makeLog();
+    const complain = createComplainer({ log });
+    complain('a', 'first');
+    complain('a', 'second');
+    expect(log.warn.mock.calls).toEqual([['first']]);
   });
 
   test('complaints are told apart by their key, and the gap can be chosen', () => {

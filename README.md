@@ -32,7 +32,7 @@ nvm use 21.2.0
 nvm alias default 21.2.0
 
 # Install the project dependencies
-npm install axios@^1.6.3 discord.js@^14.14.1 jsdom@^23.0.1 @huggingface/inference@^4.4.0 dotenv@^17.1.0 grep@^0.1.0 node-cron@^3.0.3
+npm install axios@^1.6.3 discord.js@^14.16.0 jsdom@^23.0.1 @huggingface/inference@^4.4.0 dotenv@^17.1.0 grep@^0.1.0 node-cron@^3.0.3
 
 
 You will also need to create a Discord bot to handle interaction with the Discord
@@ -130,6 +130,13 @@ switch on: if this version needs an intent the portal has not enabled, it says s
 even while `ENGAGEMENT` is still off. If `ENGAGEMENT=on` asks for an intent the portal has not enabled,
 Discord refuses the login and the bot stays down (the log says why).
 
+**Registering the commands.** `/engage`, `/quiet` and the memory commands (`/memory`, `/mymemory`,
+`/forgetme`) exist in the code, but Discord offers a command only after it is registered: run
+`node deploy-commands.js` once, and again whenever a command's options change. It reads the application id
+and token from `config.json` (git-ignored), and it replaces the whole set of global commands with every
+command in `commands/`, whatever the switches say, so members can see `/engage` and `/memory` while
+`ENGAGEMENT` and `MEMORY` are off (the commands then say that it is not switched on).
+
 **2. The server switch (each server's admin).** Every server starts at level `off`. People with the
 *Manage Server* permission use `/engage` (replies are private to them):
 
@@ -220,7 +227,8 @@ instead: a newcomer is welcomed either way.
 
 *Limits.* At most 50 newcomers are kept waiting per server (more are only counted), and at most ten welcome
 messages are attempted per server per hour, an attempt that fails included. Newcomers who arrive once a
-server has used its ten wait, and are welcomed together as soon as the oldest attempt of that hour is an hour old.
+server has used its ten attempts wait, and are welcomed together as soon as the oldest attempt of that hour
+is an hour old.
 
 *Checked again.* The waiting list, and who is on it, is checked when the two minutes are up **and again after
 the model has answered**, which can take a while: if a member has opted out or left, been quarantined or
@@ -242,7 +250,7 @@ minutes old, nor to one he has already reacted to or replied to (he reads both b
 Each level is also rate-limited. He makes at most **3 replies a day per server** (at `friendly` and `lively`,
 and never more than one per channel per 30 or 15 minutes), and at `lively` at most **one conversation-starter
 every 3 days per server**, whichever channel it is in. Answering someone who mentions him is not counted: only
-what he says unprompted. The numbers are in `engagementPolicy.js`; adjust them there. The counters live in
+what he says unprompted. The rate caps are in `engagementPolicy.js`; adjust them there. The counters live in
 memory, so a restart starts them again from zero, which for the three-day starter limit means he may open a
 conversation sooner than that after a restart. During quiet hours he does nothing, except that greetings
 still happen.
@@ -255,7 +263,8 @@ says so. It also means "remember nothing about me": see [Memory](#memory) below.
 
 **What is stored.** `engagement.json` (git-ignored, in the app folder; the `ENGAGEMENT_FILE` variable
 moves it, and `ENGAGEMENT_FILE=off` keeps everything in memory, which is for tests; `/engage` and `/quiet`
-both say so when that is the case, since nothing would outlast a restart) holds each server's
+both say so when that is the case, since nothing would outlast a restart; if you point `ENGAGEMENT_FILE`,
+or `LLM_HEALTH_FILE`, at a place inside the repository, add it to `.gitignore` yourself) holds each server's
 level, channel ids, greeting channel and quiet hours, plus the user ids of members who ran `/quiet`. It
 never holds message text. A blank `ENGAGEMENT_FILE` means the default file, not "off".
 
@@ -288,12 +297,14 @@ for lack of permission he leaves that channel alone for an hour, and says so onc
 ## Memory ##
 Chester can keep things between conversations, **separately for each server**: notes about the server, facts
 members tell him about themselves, and short summaries of past chats with him. **It is off by default, at two
-levels, and this version contains only the foundation.**
+levels, and this version contains the foundation and the privacy notice, not yet the remembering itself.**
 
-> **Status: foundation only (stage M1).** The store, its limits and expiry, the three commands and the
-> opt-outs are built and tested. Nothing yet writes a memory by itself, and nothing yet puts one in front of
-> the model when he answers: those are the next stages (the commands say so when an admin turns memory on).
-> Until then, memory stays empty, so there is nothing to see in a live server.
+> **Status: foundation and privacy notice (stage M1).** The store, its limits and expiry, the three commands,
+> the opt-outs and the [privacy notice for new members](#the-privacy-notice-for-new-members) are built and
+> tested. Nothing yet writes a memory by itself, and nothing yet puts one in front of the model when he
+> answers: those are the next stages (the commands say so when an admin turns memory on). Until then, memory
+> stays empty, so there is nothing to see in a live server, except that members of a server with memory on
+> are sent the notice.
 
 **1. The bot-level switch (the operator).** Nothing is stored or used unless `.env` has `MEMORY=on` (`1`,
 `true` and `yes` work too, as for `ENGAGEMENT`). The operator switch only gates what is *kept and used*:
@@ -345,15 +356,19 @@ told all of this when they run `/memory enable`, and `/memory status` repeats it
   tells the admin so, so that they can tell those members themselves.
 - **Who is sent it.** A member who joins (or passes the server's membership screening) while both switches
   are on; not a bot, and not someone who ran `/quiet`. Someone who rejoins within 90 days is not sent it
-  again. Everything is checked again just before it is sent, since it may wait in a queue.
+  again. Everything is checked again just before it is sent, since it may wait in a queue. Someone who is
+  still going through screening when the bot restarts, and passes it afterwards, is not sent one, since he
+  has not seen them join (the waiting list is not kept across a restart).
 - **How fast.** One notice at most every five seconds, in all servers together, from one queue of at most 200
   (more are dropped, and the log says so), because Discord treats a burst of direct messages from a bot as
   spam. Reminders are looked for every half hour, twenty at a time, the longest overdue first.
 - **What is kept.** In each server's memory file: the ids of the members he has sent it to, when, and whether
   they asked to stop (at most 5,000 per server, the oldest go first). `/forgetme` and `/quiet` delete a
-  person's records in every server, the server's records go when he is removed from it, and `/memory clear`
-  leaves them (they are not memories). A person who asked to stop is not reminded by any server, including
-  ones they join later. Nothing about the person is logged: only counts and server ids.
+  person's records in every server, **including the choice not to be reminded**, so after `/forgetme` a
+  server may remind them again (`/quiet` keeps them out of notices altogether); the server's records go
+  when he is removed from it, and `/memory clear` leaves them (they are not memories). Otherwise a person
+  who asked to stop is not reminded by any server, including ones they join later, and pressing the button
+  when nothing is recorded for them says so. Nothing about the person is logged: only counts and server ids.
 - **If it fails.** A notice that was tried counts as sent, whether or not it arrived. A member who could not
   be looked up at all is tried again at the next look. If saving the stop request fails, the person is told
   so and the button stays.
@@ -369,8 +384,9 @@ write about people who are not in the chat.)
 "Cleared 0" or "no such entry", and `/forgetme` and `/quiet` never claim everything was deleted unless every
 server's file was checked and changed.
 
-**What is kept, and for how long.** Each entry is one plain line (no links, mentions or markup; the same
-rules as a reply, and no `||` or backticks, which could hide it or break a list), with the ids of everyone
+**What is kept, and for how long.** Each entry is one plain line (no links, no mentions that notify anyone,
+no spoiler or code marks; the same rules as a reply, and no `||` or backticks, which could hide it or break
+a list), with the ids of everyone
 whose words went into it. An entry that lists someone who has opted out is never stored and never used, and
 an unreadable opt-out file counts as everybody opted out. Entries expire **90 days** after they were written
 (an identical one written again starts its 90 days afresh). The numbers below are first-release proposals,

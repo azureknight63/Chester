@@ -237,6 +237,32 @@ describe('readableText', () => {
   });
 });
 
+describe('a name cannot bring back someone who is hidden', () => {
+  const sly = (displayName) => user(CAL_ID, 'cal', displayName);
+
+  test('a nickname that is itself the mention of a hidden person does not name them', async () => {
+    const guild = makeGuild({ cached: { [BEA_ID]: 'Beatrice the Cached' } });   // discord.js would turn a mention of her into this
+    const message = msg(guild, alex, `hello <@${CAL_ID}>`, { mentions: [sly(`<@${BEA_ID}>`)] });
+    const text = await readableText(message, BOT_ID, newNameBook(), { hide: (id) => id === BEA_ID });
+    expect(text).not.toContain('Beatrice');
+    expect(text).not.toContain('<');
+    expect(text).toBe(`hello @@${BEA_ID}`);
+  });
+
+  test('and the same when the angle brackets are in two pieces, one in the name and one after it', async () => {
+    const guild = makeGuild({ cached: { [BEA_ID]: 'Beatrice the Cached' } });
+    const message = msg(guild, alex, `hello <@${CAL_ID}>@${BEA_ID}>`, { mentions: [sly('<')] });
+    const text = await readableText(message, BOT_ID, newNameBook(), { hide: (id) => id === BEA_ID });
+    expect(text).not.toContain('Beatrice');
+  });
+
+  test('a name is put in as it is, even one that a replacement string would treat as an instruction', async () => {
+    const guild = makeGuild();
+    const message = msg(guild, alex, `hello <@${CAL_ID}>`, { mentions: [sly('$&')] });
+    expect(await readableText(message, BOT_ID, newNameBook())).toBe('hello @$&');
+  });
+});
+
 describe('humanizeIds - safety net for the reply', () => {
   const names = new Map([[ALEX_ID, 'Alex'], [BEA_ID, 'Beatrice'], [BOT_ID, 'Chester']]);
   const ctx = { names, botId: BOT_ID, callerName: 'Alex' };

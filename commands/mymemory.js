@@ -9,7 +9,8 @@ const { SlashCommandBuilder, InteractionContextType } = require('discord.js');
 const memoryStore = require('../memoryStore');
 const view = require('../memoryView');
 
-const MAX_ID_INPUT = 32;   // an id is 8 digits; room for stray spaces
+const MAX_ID_INPUT = 32;   // an id is 8 hex digits (memoryStore.ENTRY_ID_LENGTH); room for stray spaces
+const READ_ONLY = new Set(['list']);   // the subcommands that change nothing: if one fails, nothing was changed to say
 const LIST_FOOTER = '\nDelete one with /mymemory forget (then list again to see more), or everything in every server with /forgetme.';
 
 const data = new SlashCommandBuilder()
@@ -28,7 +29,7 @@ const HANDLERS = new Map([
 	['list', ({ memory, guildId, userId }) => {
 		const mine = memory.list(guildId, { userId });
 		if (mine === null) return view.CANNOT_READ;
-		if (mine.length === 0) return `He holds nothing in this server that is ${view.YOURS}.`;
+		if (mine.length === 0) return `He holds nothing in this server that ${view.CAME_FROM_YOU}.`;
 		return view.formatEntries(mine, { reserve: LIST_FOOTER.length }) + LIST_FOOTER;
 	}],
 	['forget', ({ interaction, memory, guildId, userId }) => {
@@ -47,14 +48,16 @@ module.exports = {
 		if (!interaction.inCachedGuild()) return reply('This works only inside a server, since what he remembers is kept for each server apart.');
 
 		let content;
+		let subcommand;
 		try {
-			const handler = HANDLERS.get(interaction.options.getSubcommand());
+			subcommand = interaction.options.getSubcommand();
+			const handler = HANDLERS.get(subcommand);
 			content = handler
 				? await handler({ interaction, memory: memoryStore.getMemory(), guildId: interaction.guildId, userId: interaction.user.id })
 				: 'I do not know that subcommand.';
 		} catch (err) {
 			console.error('[Memory] /mymemory failed:', err);
-			content = view.CANNOT_CHANGE;
+			content = READ_ONLY.has(subcommand) ? view.CANNOT_READ : view.CANNOT_CHANGE;
 		}
 		return reply(content);
 	},

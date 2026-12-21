@@ -3,7 +3,7 @@
 const { PermissionFlagsBits, MessageFlags, ChannelType, GuildMemberFlags, GuildMemberFlagsBitField } = require('discord.js');
 const engagement = require('../engagement');
 const judge = require('../engagementJudge');
-const { createGreeter, GATHER_MS, MAX_WAITING, MAX_NAMED, MAX_WELCOMES_PER_HOUR, REMEMBER_WELCOMED_MS, FIXED_WELCOMES } = require('../engagementGreeter');
+const { createGreeter, QUARANTINE_FLAGS, GATHER_MS, MAX_WAITING, MAX_NAMED, MAX_WELCOMES_PER_HOUR, REMEMBER_WELCOMED_MS, FIXED_WELCOMES } = require('../engagementGreeter');
 
 const BOT_ID = '1085593590882893886';
 const GUILD_ID = '300000000000000001';
@@ -307,6 +307,17 @@ describe('who is not welcomed', () => {
       expect(w.greeter.status()).toEqual({ servers: 1 });
       expect(await w.later()).toBe('greeted');
     });
+  });
+});
+
+describe('the AutoMod flags that hold a member back', () => {
+  test('are the ones this version of discord.js knows, every one of them a real flag (an undefined one would make the check throw)', () => {
+    expect(QUARANTINE_FLAGS.length).toBeGreaterThan(0);
+    expect(QUARANTINE_FLAGS.every((flag) => Number.isInteger(flag) && flag > 0)).toBe(true);
+    expect(() => bits(GuildMemberFlags.AutomodQuarantinedBio).any(QUARANTINE_FLAGS)).not.toThrow();
+    const known = Object.keys(GuildMemberFlags).filter((name) => /^auto ?mod.*quarantined/i.test(name));
+    expect(known.length).toBeGreaterThan(0);
+    for (const name of known) expect(QUARANTINE_FLAGS).toContain(GuildMemberFlags[name]);   // the list is not missing one the library has
   });
 });
 

@@ -55,7 +55,7 @@ const QUARANTINE_FLAGS = [
   GuildMemberFlags.AutomodQuarantinedUsernameOrGuildNickname,
   GuildMemberFlags.AutomodQuarantinedBio,
   GuildMemberFlags.AutoModQuarantinedGuildTag,
-];
+].filter((flag) => flag !== undefined);   // a flag that a later discord.js drops would make `any()` throw on `undefined`
 
 /** Used when the model may not be asked, or did not give a usable answer. They name nobody. */
 const FIXED_WELCOMES = Object.freeze([
@@ -286,6 +286,7 @@ function createGreeter({
 }
 
 module.exports = {
+  QUARANTINE_FLAGS,
   GATHER_MS,
   MAX_WAITING,
   MAX_NAMED,

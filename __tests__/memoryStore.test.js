@@ -1150,7 +1150,9 @@ describe('the text of an entry', () => {
 
   test('that forms spoiler marks only once its hidden characters, angle brackets or think block are removed is refused, not stored and then erased as unreadable', () => {
     const zeroWidth = String.fromCharCode(0x200B);
-    const forms = ['|<|secret|<|', `|${zeroWidth}|secret|${zeroWidth}|`, '|<think>x</think>|secret|<think>x</think>|'];
+    const softHyphen = String.fromCharCode(0xAD);
+    const tag = String.fromCodePoint(0xE0041);
+    const forms = ['|<|secret|<|', `|${zeroWidth}|secret|${zeroWidth}|`, '|<think>x</think>|secret|<think>x</think>|', `|${softHyphen}|secret|${softHyphen}|`, `|${tag}|secret|${tag}|`];
     const mem = on();
     for (const form of forms) {
       // they really do come out as marks, so the refusal below is of something

@@ -14,8 +14,9 @@ const view = require('../memoryView');
 const privacyNotice = require('../memoryNotice');
 
 const { REASONS } = memoryStore;
-const MAX_ID_INPUT = 32;   // an id is 8 digits; room for stray spaces
-const GATE_OFF = 'Memory is not switched on for this bot (its operator has to set MEMORY=on), so it cannot be turned on in a server yet.';
+const MAX_ID_INPUT = 32;   // an id is 8 hex digits (memoryStore.ENTRY_ID_LENGTH); room for stray spaces
+const READ_ONLY = new Set(['status', 'view']);   // the subcommands that change nothing: if one fails, nothing was changed to say
+const GATE_OFF_TEXT = 'Memory is not switched on for this bot (its operator has to set MEMORY=on), so it cannot be turned on in a server yet.';
 
 const data = new SlashCommandBuilder()
 	.setName('memory')
@@ -38,7 +39,7 @@ const data = new SlashCommandBuilder()
 		.addStringOption((o) => o.setName('id').setDescription('The id shown by /memory view').setRequired(true).setMaxLength(MAX_ID_INPUT)))
 	.addSubcommand((s) => s
 		.setName('clear')
-		.setDescription('Delete everything he holds for this server, members\' facts too.'));
+		.setDescription('Delete every note, summary and fact he holds for this server.'));
 
 /** What this version of the bot does not do yet with memory, said when an admin turns it on. */
 function notYet() {
@@ -50,7 +51,7 @@ const HANDLERS = new Map([
 	['enable', ({ interaction, memory, guildId }) => {
 		const enabled = interaction.options.getBoolean('enabled', true);
 		const result = memory.setOn(guildId, enabled);
-		if (!result.ok) return result.reason === REASONS.GATE_OFF ? GATE_OFF : view.CANNOT_CHANGE;
+		if (!result.ok) return result.reason === REASONS.GATE_OFF ? GATE_OFF_TEXT : view.CANNOT_CHANGE;
 		if (!enabled) {
 			return 'Done. He will not keep or use memories in this server, and new members are no longer sent the privacy message. What he already holds stays until it expires after '
 				+ `${memoryStore.TTL_DAYS} days, or until you run /memory clear.`;
@@ -106,14 +107,16 @@ module.exports = {
 		}
 
 		let content;
+		let subcommand;
 		try {
-			const handler = HANDLERS.get(interaction.options.getSubcommand());
+			subcommand = interaction.options.getSubcommand();
+			const handler = HANDLERS.get(subcommand);
 			content = handler
 				? await handler({ interaction, memory: memoryStore.getMemory(), guildId: interaction.guildId })
 				: 'I do not know that subcommand.';
 		} catch (err) {
 			console.error('[Memory] /memory failed:', err);
-			content = view.CANNOT_CHANGE;
+			content = READ_ONLY.has(subcommand) ? view.CANNOT_READ : view.CANNOT_CHANGE;
 		}
 		// Outside the try: a failure to send the reply must not be reported as a failure to save.
 		return reply(content);
