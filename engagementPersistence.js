@@ -4,10 +4,11 @@
  * The settings file on disk, and what is done when it cannot be trusted. writeDurably is the crash-safe
  * write. createSettingsFile is the document behind the store: read on first use, written atomically, a
  * damaged file kept aside before anything is written over it, every change refused (and opt-outs counted
- * as in force) while the file cannot be read, and a change that could not be saved undone. It knows
- * nothing of what a setting means: that is engagementStore.js.
+ * as in force) while the file cannot be read, and a change that could not be saved undone. It knows the
+ * shape of the document (the servers, and the list of opt-outs: see engagementRecords.js) and keeps the
+ * opt-outs as a Set for the per-message lookup, but not what a setting means: that is engagementStore.js.
  *
- * writeDurably and removeQuietly are also used by memoryStore.js, through engagement.js.
+ * writeDurably and removeQuietly are also used by memoryFiles.js, through engagement.js.
  */
 
 'use strict';
@@ -57,20 +58,25 @@ function writeDurably(file, text) {
 /**
  * The settings of one file. Nothing is read until the first call that needs them.
  *
- * @param {object} options
- * @param {string|null} options.file       Where to persist; null keeps it in memory only.
- * @param {object}      options.log        console-like, for tests.
- * @param {number}      [options.retryMs]  How long to leave an unreadable file alone before looking again.
+ * @param {object} [options]
+ * @param {string|null} [options.file]     Where to persist; null, or left out, keeps it in memory only.
+ * @param {object}      [options.log]      console-like: only error() is used. Defaults to console.
+ * @param {number}      [options.retryMs]  How long (ms) to leave an unreadable file alone before looking again. Defaults to 5000.
  * @returns {{
  *   load: function(): object,                    the settings (the file is read here, on first use)
  *   commit: function(function(object): *): *,    runs a change on them and saves it; undoes it and throws if it cannot
  *   problem: function(): (string|null),          why they cannot be trusted or written right now, if so
  *   recoveredFrom: function(): (string|null),    where a damaged file, or a copy of a partly understood one, was kept
- *   optOutIds: function(): Set<string>,          the opt-outs as a Set, for the per-message lookup
+ *   optOutIds: function(): (Set<string>|null),   the opt-outs as a Set, for the per-message lookup; see below
  *   persistent: boolean,                         false when the settings are kept in memory only
  * }}
+ *
+ * optOutIds() is null whenever there are no settings to answer from: before load() has read them, and while
+ * they cannot be trusted (problem() is set). The caller must treat null as "everyone has opted out", never
+ * as "nobody has". Otherwise it is the live Set the lookup is kept in, rebuilt after every change: read it,
+ * do not change it, and do not keep it across a change.
  */
-function createSettingsFile({ file, log, retryMs = RETRY_AFTER_TROUBLE_MS }) {
+function createSettingsFile({ file = null, log = console, retryMs = RETRY_AFTER_TROUBLE_MS } = {}) {
   // Invariant: `trouble` is only ever set while `data` is null, and what load() then returns
   // is a throwaway empty value that is never cached.
   let data = null;            // the settings, once they have been read (never a guess)
@@ -168,7 +174,7 @@ function createSettingsFile({ file, log, retryMs = RETRY_AFTER_TROUBLE_MS }) {
       }
       const recovered = salvageOptOut(text);
       recoveredFrom = aside;
-      setData({ guilds: {}, optOut: recovered });
+      setData({ ...emptyData(), optOut: recovered });
       log.error(`[Engagement] ${file} is not valid JSON (${parseError.message}); kept as ${aside}. `
         + `Starting with the ${recovered.length} opt-out(s) that could be read from it and no other settings. `
         + 'Restore the original only while the bot is stopped, or it is overwritten.');
@@ -226,8 +232,9 @@ function createSettingsFile({ file, log, retryMs = RETRY_AFTER_TROUBLE_MS }) {
     commit,
     problem: () => trouble,
     recoveredFrom: () => recoveredFrom,
-    optOutIds: () => (optOutSet ??= new Set(data.optOut)),
-    persistent: file !== null,
+    // null while there is nothing to answer from: trouble only exists while data is null (see the invariant above)
+    optOutIds: () => (data === null ? null : (optOutSet ??= new Set(data.optOut))),
+    persistent: Boolean(file),   // the same test persist() and load() make: no file name (null, '') is memory only
   };
 }
 

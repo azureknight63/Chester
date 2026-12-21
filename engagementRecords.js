@@ -14,7 +14,8 @@
 
 const { LEVEL_OFF, LEVELS, DEFAULT_HOURS, MAX_HOUR, MAX_CHANNELS } = require('./engagementConfig');
 
-const SNOWFLAKE = /^\d{5,25}$/;
+const SNOWFLAKE_DIGITS = /\d{5,25}/.source;   // how long a Discord id is: written here once, for both uses below
+const SNOWFLAKE = new RegExp(`^${SNOWFLAKE_DIGITS}$`);
 
 const validTimeZones = new Set();   // names that Intl accepted (the set of real zones is small and fixed)
 
@@ -108,7 +109,8 @@ function fromSaved(saved) {
 function salvageOptOut(text) {
   const list = /"optOut"\s*:\s*\[([^\]]*)/.exec(text);
   if (!list) return [];
-  return [...new Set([...list[1].matchAll(/"(\d{5,25})"/g)].map((match) => match[1]))];
+  const quotedId = new RegExp(`"(${SNOWFLAKE_DIGITS})"`, 'g');   // made on each call: a global regex remembers where it stopped
+  return [...new Set([...list[1].matchAll(quotedId)].map((match) => match[1]))];
 }
 
 module.exports = {
