@@ -130,12 +130,18 @@ switch on: if this version needs an intent the portal has not enabled, it says s
 even while `ENGAGEMENT` is still off. If `ENGAGEMENT=on` asks for an intent the portal has not enabled,
 Discord refuses the login and the bot stays down (the log says why).
 
-**Registering the commands.** `/engage`, `/quiet` and the memory commands (`/memory`, `/mymemory`,
-`/forgetme`) exist in the code, but Discord offers a command only after it is registered: run
-`node deploy-commands.js` once, and again whenever a command's options change. It reads the application id
-and token from `config.json` (git-ignored), and it replaces the whole set of global commands with every
-command in `commands/`, whatever the switches say, so members can see `/engage` and `/memory` while
-`ENGAGEMENT` and `MEMORY` are off (the commands then say that it is not switched on).
+**Registering the commands.** Discord offers a command only after it is registered: run
+`node deploy-commands.js` once, and again whenever a command's options change **or you change `ENGAGEMENT`
+or `MEMORY`**. It reads the application id and token from `config.json` (git-ignored) and the two switches
+from `.env`, the way the bot does, and it replaces the whole set of global commands with the ones the
+switches allow: `/engage` with `ENGAGEMENT=on`, `/memory` with `MEMORY=on`, `/quiet` with either (it is the
+opt-out from both), and every other command always, including `/mymemory` and `/forgetme`, which work
+whatever the switches say so that nobody is locked out of their own data. Before it sends anything it prints
+what it publishes and what it holds back. Because it replaces the whole set, a command whose switch you have
+turned off is removed from every server by simply running it again. Two options:
+`node deploy-commands.js --dry-run` prints that list and stops (it reads no `config.json` and makes no
+network call, so it works on any machine), and `--all` publishes every command whatever the switches say.
+Any other option is refused rather than ignored, so a mistyped `--dry-run` cannot start a real run.
 
 **2. The server switch (each server's admin).** Every server starts at level `off`. People with the
 *Manage Server* permission use `/engage` (replies are private to them):
