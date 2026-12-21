@@ -22,6 +22,7 @@ module.exports = {
     'memoryStore.js',
     'memoryNotice.js',
     'memoryView.js',
+    'commandReply.js',
     'commands/engage.js',
     'commands/quiet.js',
     'commands/memory.js',
