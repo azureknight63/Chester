@@ -35,7 +35,7 @@ function assertSnowflake(value, what) {
  * @param {string|null} [options.file]     Where to persist; null keeps it in memory only. Defaults to defaultFile().
  * @param {object} [options.log]           console-like: only error() is used. Defaults to console; tests pass a stub.
  * @param {number} [options.retryMs]       How long (ms) to leave an unreadable file alone before looking again.
- *                                         Left out, the default is the one engagementPersistence.js sets (5000).
+ *                                         Left out, the default is RETRY_AFTER_TROUBLE_MS in engagementPersistence.js.
  */
 function createStore({ file = defaultFile(), log = console, retryMs } = {}) {
   const settings = createSettingsFile({ file, log, retryMs });
@@ -60,6 +60,14 @@ function createStore({ file = defaultFile(), log = console, retryMs } = {}) {
       else working.guilds[id] = guild;
       return result;
     });
+  };
+
+  /** Puts a member on the opt-out list of `working` (the data a commit is changing), or takes them off. @returns {boolean} `optedOut` */
+  const setIn = (working, id, optedOut) => {
+    const i = working.optOut.indexOf(id);
+    if (optedOut && i === -1) working.optOut.push(id);
+    if (!optedOut && i !== -1) working.optOut.splice(i, 1);
+    return optedOut;
   };
 
   return {
@@ -142,30 +150,20 @@ function createStore({ file = defaultFile(), log = console, retryMs } = {}) {
       return optedOut === null || optedOut.has(id);
     },
 
-    /** Flips a member's opt-out. @returns {boolean} true if they are now opted out. */
+    /**
+     * Flips a member's opt-out. Only the tests call it: the commands use setOptOut, which says what it should
+     * become, so that asking twice cannot undo it. @returns {boolean} true if they are now opted out.
+     */
     toggleOptOut(userId) {
       const id = assertSnowflake(userId, 'user');
-      return commit((working) => {
-        const i = working.optOut.indexOf(id);
-        if (i === -1) { working.optOut.push(id); return true; }
-        working.optOut.splice(i, 1);
-        return false;
-      });
+      return commit((working) => setIn(working, id, !working.optOut.includes(id)));
     },
 
-    /**
-     * Sets a member's opt-out to `optedOut`, whatever it was: unlike toggleOptOut, a second press of the
-     * same button cannot turn it back. @returns {boolean} true if they are now opted out.
-     */
+    /** Sets a member's opt-out to `optedOut`, whatever it was. @returns {boolean} true if they are now opted out. */
     setOptOut(userId, optedOut) {
       const id = assertSnowflake(userId, 'user');
       if (typeof optedOut !== 'boolean') throw inputError(TypeError, 'An opt-out must be set on or off (true or false).');
-      return commit((working) => {
-        const i = working.optOut.indexOf(id);
-        if (optedOut && i === -1) working.optOut.push(id);
-        if (!optedOut && i !== -1) working.optOut.splice(i, 1);
-        return optedOut;
-      });
+      return commit((working) => setIn(working, id, optedOut));
     },
 
     /** How many members have opted out (0 while the settings cannot be read: check health() first). */
@@ -176,12 +174,13 @@ function createStore({ file = defaultFile(), log = console, retryMs } = {}) {
      * or written safely (changes are refused); `recoveredFrom` is where a damaged file, or a
      * copy of a partly understood one, was kept (what could not be read from it is not in force);
      * `persistent` is false when the settings are kept in memory only (ENGAGEMENT_FILE=off), so
-     * every change, opt-outs included, is forgotten when the bot restarts.
-     * @returns {{ problem: string|null, recoveredFrom: string|null, persistent: boolean }}
+     * every change, opt-outs included, is forgotten when the bot restarts; `file` is where they are kept
+     * (null in that case), for the files that live beside it.
+     * @returns {{ problem: string|null, recoveredFrom: string|null, persistent: boolean, file: string|null }}
      */
     health() {
       load();
-      return { problem: settings.problem(), recoveredFrom: settings.recoveredFrom(), persistent: settings.persistent };
+      return { problem: settings.problem(), recoveredFrom: settings.recoveredFrom(), persistent: settings.persistent, file: settings.persistent ? file : null };
     },
   };
 }

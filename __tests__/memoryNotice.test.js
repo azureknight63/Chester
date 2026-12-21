@@ -5,6 +5,7 @@ const path = require('node:path');
 const { ButtonStyle, MessageFlags } = require('discord.js');
 const memoryStore = require('../memoryStore');
 const notice = require('../memoryNotice');
+const { RECENT_JOIN_DAYS, RECENT_JOIN_MS } = require('../engagementJoins');
 
 const { createMemory, TTL_DAYS, REMIND_DAYS, REMIND_MS } = memoryStore;
 const { createNotifier } = notice;
@@ -462,6 +463,33 @@ describe('who is queued for a notice', () => {
     expect(JSON.stringify(log.error.mock.calls)).not.toContain(ALEX);
   });
 
+  test('what is logged for it says "a member", as it may be one seen after a restart as well as one who has just joined', () => {
+    const joined = world();
+    joined.memory.isOn = () => { throw new Error('store exploded'); };
+    joined.notifier.onMemberAdd(joined.person(ALEX));
+    expect(log.error).toHaveBeenLastCalledWith('[Memory] Could not take note of a member:', 'store exploded');
+
+    const late = world();
+    late.memory.isOn = () => { throw new Error('store exploded'); };
+    late.notifier.onMemberUpdate(null, late.person(BO, { joinedTimestamp: clock - 60_000 }));
+    expect(log.error).toHaveBeenLastCalledWith('[Memory] Could not take note of a member:', 'store exploded');
+    expect(log.error).toHaveBeenCalledTimes(2);
+  });
+
+  test('who is wanted is decided in one place, before and after the wait: with the switch off, memory off for the server, or the member opted out, nobody is queued', () => {
+    const w = world();
+    gate = false;
+    w.notifier.onMemberAdd(w.person(ALEX));
+    gate = true;
+    optedOut.add(BO);
+    w.notifier.onMemberAdd(w.person(BO));
+    const off = world({ memoryOn: false });
+    off.notifier.onMemberAdd(off.person(CY));
+    expect([w, off].map((x) => x.notifier.status().waiting)).toEqual([0, 0]);
+    w.notifier.onMemberAdd(w.person(CY));
+    expect(w.notifier.status().waiting).toBe(1);
+  });
+
   test('someone who passes the screening is queued, and no other change of a member is', () => {
     const w = world();
     w.notifier.onMemberUpdate(w.person(ALEX, { pending: true }), w.person(ALEX, { pending: false }));
@@ -519,18 +547,18 @@ describe('a member seen after a restart, when nothing is known of what came befo
 
     test('the window is the last RECENT_JOIN_DAYS days: the last moment of it counts, a millisecond later does not', () => {
       const edge = world();
-      seenLate(edge, { joinedTimestamp: clock - notice.RECENT_JOIN_MS });
+      seenLate(edge, { joinedTimestamp: clock - RECENT_JOIN_MS });
       expect(waiting(edge)).toBe(1);
       const past = world();
-      seenLate(past, { joinedTimestamp: clock - notice.RECENT_JOIN_MS - 1 });
+      seenLate(past, { joinedTimestamp: clock - RECENT_JOIN_MS - 1 });
       expect(waiting(past)).toBe(0);
     });
 
     test('the window is "a few days at most": at least a day, at most a week, and counted from its own number of days', () => {
-      expect(Number.isInteger(notice.RECENT_JOIN_DAYS)).toBe(true);
-      expect(notice.RECENT_JOIN_DAYS).toBeGreaterThanOrEqual(1);
-      expect(notice.RECENT_JOIN_DAYS).toBeLessThanOrEqual(7);
-      expect(notice.RECENT_JOIN_MS).toBe(notice.RECENT_JOIN_DAYS * DAY);
+      expect(Number.isInteger(RECENT_JOIN_DAYS)).toBe(true);
+      expect(RECENT_JOIN_DAYS).toBeGreaterThanOrEqual(1);
+      expect(RECENT_JOIN_DAYS).toBeLessThanOrEqual(7);
+      expect(RECENT_JOIN_MS).toBe(RECENT_JOIN_DAYS * DAY);
     });
 
     test.each([
@@ -1298,5 +1326,19 @@ describe('the shared defaults', () => {
     const notifier = createNotifier({ client: { guilds: { cache: new Map([[GUILD, guild]]) } }, log });
     notifier.onMemberAdd({ id: ALEX, user: { bot: false }, pending: false, guild });
     expect(notifier.status()).toEqual({ waiting: 0 });
+  });
+});
+
+describe('what the module exports', () => {
+  test('exactly these names: the window and the join-time check are engagementJoins.js\'s, and are not handed on from here', () => {
+    expect(Object.keys(notice).sort()).toEqual([
+      'ADMIN_NOTE', 'ADMIN_STATUS_NOTE', 'MAX_MESSAGE_CHARS', 'MAX_NAME_CHARS', 'MAX_QUEUE', 'NOTHING_TO_STOP_OPTED_OUT_TEXT', 'NOTHING_TO_STOP_TEXT',
+      'NOT_STOPPED_TEXT', 'REMIND_BATCH', 'REMIND_CHECK_MS', 'SEND_GAP_MS', 'STOPPED_TEXT', 'STOP_ID', 'STOP_LABEL', 'createNotifier',
+      'handleStopButton', 'isStopButton', 'noticePayload', 'noticeText', 'serverLabel',
+    ].sort());
+  });
+
+  test('the admin\'s note names the same window the join-time check uses', () => {
+    expect(notice.ADMIN_NOTE).toContain(`joined in the last ${RECENT_JOIN_DAYS} days`);
   });
 });

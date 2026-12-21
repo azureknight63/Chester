@@ -327,11 +327,11 @@ describe('createMemory', () => {
 
   test('a file is saved through a temporary file and a rename, so a crash never leaves half a file', () => {
     const file = path.join(dir, `${G}.json`);
-    const written = jest.spyOn(engagement, 'writeDurably');
+    const written = jest.spyOn(engagement, 'writeFileAtomically');
     const renamed = jest.spyOn(fs, 'renameSync');
     expect(make().setOn(G, true)).toEqual({ ok: true, on: true });
     expect(written).toHaveBeenCalledTimes(1);
-    expect(written.mock.calls[0][0]).toBe(`${file}.tmp`);
+    expect(written.mock.calls[0][0]).toBe(file);
     expect(renamed).toHaveBeenCalledWith(`${file}.tmp`, file);
     expect(fs.existsSync(`${file}.tmp`)).toBe(false);
     expect(JSON.parse(fs.readFileSync(file, 'utf8')).on).toBe(true);

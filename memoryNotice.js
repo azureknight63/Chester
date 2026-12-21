@@ -7,7 +7,8 @@
  *   - It is a direct message, because Discord lets a bot send a message that only one person can see
  *     as the answer to something they did (a command, a button), never out of the blue. So the people
  *     who are not reached are those whose messages are closed to bots (and people already in the
- *     server when memory was switched on: they are told by `/memory enable`'s admin, not by him).
+ *     server when memory was switched on: they are told by `/memory enable`'s admin, not by him, except one who
+ *     joined in the last RECENT_JOIN_DAYS days and is first seen after a restart: see the third point).
  *   - Who: a member who joins (or passes the server's membership screening) while the operator's
  *     switch and the server's own are both on, who is not a bot and has not opted out with `/quiet`;
  *     once, and then again every REMIND_DAYS days unless they pressed the button. The time of each is
@@ -38,7 +39,8 @@ const { ActionRowBuilder, ButtonBuilder, ButtonStyle, MessageFlags } = require('
 const engagement = require('./engagement');
 const memoryStore = require('./memoryStore');
 const { firstLine, createComplainer } = require('./engagementLog');
-const { RECENT_JOIN_DAYS, RECENT_JOIN_MS, CLOCK_SKEW_MS, joinedRecently } = require('./engagementJoins');
+const { RECENT_JOIN_DAYS, joinedRecently, screeningChange, guildIdOf } = require('./engagementJoins');
+const { DAY_MS } = require('./engagementLimits');
 
 const { TTL_DAYS, REMIND_DAYS, REMIND_MS } = memoryStore;
 
@@ -51,9 +53,7 @@ const MAX_QUEUE = 200;                   // how many notices may wait; more are 
 const MAX_NAME_CHARS = 50;               // the longest server name shown in a notice
 const MAX_MESSAGE_CHARS = 2000;          // Discord's limit for a message
 const MAX_ATTEMPTS_KEPT = 5000;          // how many attempts this process remembers (the oldest are forgotten first)
-const SKIP_MS = 24 * 60 * 60_000;        // how long a reminder that could not be sent is left alone
-// How recently someone must have joined to be sent the notice when first seen after a restart: RECENT_JOIN_DAYS, with the
-// reasons for it, in engagementJoins.js (the greeter uses the same window).
+const SKIP_MS = DAY_MS;                  // how long a reminder that could not be sent is left alone
 const SKIPPED_OUTCOMES = new Set(['no-server', 'not-needed', 'unavailable']);   // what makes a reminder wait: nothing changes by looking again soon
 const DM_CLOSED = 50007;                 // Discord: "Cannot send messages to this user"
 const UNKNOWN_MEMBER = 10007;            // Discord: "Unknown Member" (they have left)
@@ -225,8 +225,6 @@ function createNotifier({
   /** Whether notices are wanted for this member now: both switches are on and they have not opted out. */
   const wanted = (guildId, userId) => enabled() && memory.isOn(guildId) && !isOptedOut(userId);
 
-  // (whether they joined recently: joinedRecently, from engagementJoins.js, which the greeter uses too)
-
   /**
    * Queues a member's notice if one is due. The one way in for every kind of member (a join, a pass of the screening, a member seen
    * late), so they are all held to the same rules, here and again in `deliver`.
@@ -237,14 +235,14 @@ function createNotifier({
     try {
       if (!enabled() || !member?.id || member.user?.bot || member.pending) return;
       if (seenLate && !joinedRecently(member, now())) return;
-      const guildId = String(member.guild?.id ?? member.guildId ?? '');
+      const guildId = guildIdOf(member);
       const userId = String(member.id);
-      if (!memory.isOn(guildId) || isOptedOut(userId)) return;
+      if (!wanted(guildId, userId)) return;
       const due = dueFor(guildId, userId);
       if (!due || (seenLate && due.reminder)) return;
       enqueue({ guildId, userId, member });
     } catch (err) {
-      log.error('[Memory] Could not take note of a new member:', firstLine(err));
+      log.error('[Memory] Could not take note of a member:', firstLine(err));
     }
   }
 
@@ -255,18 +253,17 @@ function createNotifier({
 
   /**
    * A member changed. Discord reports every role and nickname change of every member here, so the test that rules most of them out
-   * comes first and costs a property read, and nothing is logged for the ones that are passed over.
-   *   - Not past the screening now: nothing to do.
-   *   - Held back before: they have just passed it, so they are a newcomer (the normal case).
-   *   - Not held back before: an ordinary change.
-   *   - Not known before (`before` is null, or a partial member whose `pending` is null: after a restart discord.js has no record of
-   *     the member, and chester.js passes null for a member that only just became available): they may have passed the screening
-   *     while the bot was away, or be anyone at all, so only a member who joined recently and has no record is told.
+   * comes first and costs a property read, and nothing is logged for the ones that are passed over (engagementJoins.screeningChange
+   * says what a change means):
+   *   - they have just passed the screening: they are a newcomer (the normal case);
+   *   - nothing is known of them before (after a restart discord.js has no record of the member): they may have passed the screening
+   *     while the bot was away, or be anyone at all, so only a member who joined recently and has no record is told;
+   *   - anything else: nothing to do.
    */
   function onMemberUpdate(before, after) {
-    if (after?.pending !== false) return;
-    if (before?.pending === true) onMemberAdd(after);
-    else if (before?.pending !== false) queueIfDue(after, { seenLate: true });
+    const change = screeningChange(before, after);
+    if (change === 'passed') onMemberAdd(after);
+    else if (change === 'unknown') queueIfDue(after, { seenLate: true });
   }
 
   /** Queues the reminders that are due (a few at a time, the longest overdue first). @returns {number} how many were queued */
@@ -389,9 +386,6 @@ function createNotifier({
 module.exports = {
   STOP_ID,
   STOP_LABEL,
-  RECENT_JOIN_DAYS,
-  RECENT_JOIN_MS,
-  CLOCK_SKEW_MS,
   SEND_GAP_MS,
   REMIND_CHECK_MS,
   REMIND_BATCH,
@@ -404,7 +398,6 @@ module.exports = {
   NOTHING_TO_STOP_TEXT,
   NOTHING_TO_STOP_OPTED_OUT_TEXT,
   NOT_STOPPED_TEXT,
-  joinedRecently,
   serverLabel,
   noticeText,
   noticePayload,

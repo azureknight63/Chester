@@ -10,8 +10,15 @@ const EXPORTS = {
   engagementRecords: [
     'isValidTimeZone', 'isHour', 'isSnowflake', 'emptyData', 'defaultGuild', 'sanitizeGuild', 'isDefaultGuild', 'fromSaved', 'salvageOptOut',
   ],
-  engagementPersistence: ['writeDurably', 'removeQuietly', 'createSettingsFile'],
+  engagementPersistence: ['writeDurably', 'writeFileAtomically', 'removeQuietly', 'withoutBom', 'createSettingsFile'],
   engagementStore: ['createStore', 'getStore', '_resetShared'],
+  // The greeting side: not behind the door (engagement.js does not hand these out), but pinned the same way.
+  engagementJoins: ['RECENT_JOIN_DAYS', 'RECENT_JOIN_MS', 'CLOCK_SKEW_MS', 'joinedRecently', 'screeningChange', 'guildIdOf'],
+  engagementWelcomed: ['MAX_WELCOMED_KEPT', 'WELCOMED_FILE_VERSION', 'welcomedFileFor', 'createWelcomedRecord'],
+  engagementGreeter: [
+    'QUARANTINE_FLAGS', 'GATHER_MS', 'MAX_WAITING', 'MAX_NAMED', 'MAX_WELCOMES_PER_HOUR', 'REMEMBER_WELCOMED_MS', 'KEEP_WELCOMED_MS',
+    'FIXED_WELCOMES', 'createGreeter',
+  ],
 };
 
 describe('the files behind engagement.js', () => {
@@ -27,7 +34,7 @@ describe('the files behind engagement.js', () => {
   test('the store has the methods the rest of the bot calls', () => {
     const { createStore } = require('../engagementStore');
     const s = createStore({ file: null, log: { error() {} } });
-    for (const method of ['getGuild', 'setLevel', 'addChannel', 'removeChannel', 'setGreet', 'setHours', 'isOptedOut', 'toggleOptOut', 'optOutCount', 'health']) {
+    for (const method of ['getGuild', 'setLevel', 'addChannel', 'removeChannel', 'setGreet', 'setHours', 'isOptedOut', 'toggleOptOut', 'setOptOut', 'optOutCount', 'health']) {
       expect(typeof s[method]).toBe('function');
     }
   });
