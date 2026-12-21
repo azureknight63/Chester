@@ -30,6 +30,7 @@ module.exports = {
     'engagementStarter.js',
     'engagementWelcome.js',
     'engagementGreeter.js',
+    'engagementWelcomed.js',
     'engagementJoins.js',
     'dailyQuotes.js',
     'timeZones.js',

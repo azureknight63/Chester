@@ -234,9 +234,16 @@ them is kept or logged), after checking that they are a person, have not opted o
 still going through the server's membership screening (they are welcomed when they pass it), have not been
 quarantined by AutoMod or timed out by a moderator, and have not been welcomed in the last 24 hours (so that
 leaving and rejoining does not earn another welcome). His record of who was welcomed is their id and the
-time, written down just before the welcome is posted (and taken back if posting fails); when the settings
-are kept on disk it is kept too, beside them in `engagement.welcomed.json`, for a little over three days and
-for 20,000 welcomes at most, so that it outlasts a restart.
+time, for everyone who is present when the welcome is posted, named or only counted ("and 40 more"); only
+those past the 50 who are kept waiting, who are counted and never held, cannot be recorded. It is written
+down just before the welcome is posted, and taken back only if Discord refused the post (no permission, an
+unknown channel): after a timeout or a network error the message may be up already, and a second welcome is
+the worse outcome, so it is kept. When the settings are kept on disk (not with `ENGAGEMENT_FILE=off`) the
+record is kept too, beside them in `engagement.welcomed.json`, for a little over three days and for 20,000
+welcomes at most, so that it outlasts a restart; it begins the first time the bot starts with it, and what
+has expired is removed from the file within the hour. `/quiet` does not erase a member from it: their id
+and the time of their welcome can stay in that file for about three days after they opt out (an id and a
+time, nothing else; the opt-out wins anyway: he does not welcome them).
 
 *What is said.* Joins are gathered for two minutes and then welcomed together, in **one** message:
 *"Welcome @a, @b and @c! ..."*, followed by a sentence or two in Chesterton's voice. Only the newcomers
@@ -262,11 +269,15 @@ named is left. A restart forgets the waiting list (up to two minutes of joins).
 *After a restart.* discord.js does not remember who was still going through the membership screening, so
 someone who passes it after a restart is seen with nothing known of before. Such a member is welcomed, by
 the same rules and limits as everyone else, only if they joined within the last 3 days (the privacy notice's
-window, `RECENT_JOIN_DAYS` in `engagementJoins.js`), joined after the record of welcomes began to be kept, and
-are not in it: so nobody is welcomed twice, and a member who merely gets a new role or nickname is never
-taken for a newcomer. With `ENGAGEMENT_FILE=off`, or while that record cannot be read or written, there is
-no such late welcome at all (a missed welcome is better than a second one), and members who joined before
-the first start with this version are not welcomed late either.
+window, `RECENT_JOIN_DAYS` in `engagementJoins.js`), joined after the record of welcomes began to be kept
+(five minutes after, to allow for the clocks), and are not in it. So nobody the record knows of is welcomed
+twice, and a long-standing member who gets a new role or nickname is never taken for a newcomer. The record
+cannot know of everyone, though: someone who joined in those 3 days and was not welcomed then (greetings
+were off, say, or they were held back) can be welcomed on a later change of role or nickname after a
+restart. With `ENGAGEMENT_FILE=off`, or while that record cannot be read or written (a file that cannot be
+read is left exactly as it is; one that cannot be written is removed, so that a restart begins afresh), there
+is no such late welcome at all (a missed welcome is better than a second one), and members who joined before
+the record began, or in the five minutes after, are not welcomed late either.
 
 **Mentions come first.** Unprompted work uses only the fast providers (Groq, Cerebras), never OpenRouter and
 never a model that is resting. He counts a mention from the moment he notices it until its reply is sent,
@@ -297,9 +308,10 @@ moves it, and `ENGAGEMENT_FILE=off` keeps everything in memory, which is for tes
 both say so when that is the case, since nothing would outlast a restart; if you point `ENGAGEMENT_FILE`,
 or `LLM_HEALTH_FILE`, at a place inside the repository, add it to `.gitignore` yourself) holds each server's
 level, channel ids, greeting channel and quiet hours, plus the user ids of members who ran `/quiet`. It
-never holds message text. A blank `ENGAGEMENT_FILE` means the default file, not "off". Beside it,
-`engagement.welcomed.json` holds the record of welcomes above (server id, member id and time, for a little
-over three days); git-ignore it as you do `engagement.json`.
+never holds message text. A blank `ENGAGEMENT_FILE` means the default file, not "off". Beside it, when the
+settings are kept in a file, `engagement.welcomed.json` holds the record of welcomes above (server id, member
+id and time, for a little over three days, including members who have since run `/quiet`); git-ignore it as
+you do `engagement.json`.
 
 **If the file goes wrong.** Settings, above all opt-outs, are never silently overwritten:
 
@@ -385,8 +397,9 @@ told all of this when they run `/memory enable`, and `/memory status` repeats it
 - **Why a direct message.** Discord lets a bot send a message that only one person can see as the answer to
   something that person did (a command, a button), never out of the blue when they join. So the people it
   does **not** reach are those whose messages are closed to bots (he does not try them again until the next
-  reminder is due) and those who were already in the server when memory was switched on: `/memory enable`
-  tells the admin so, so that they can tell those members themselves.
+  reminder is due) and those who were already in the server when memory was switched on, except one who joined
+  in the last 3 days and is first seen after a restart (see below): `/memory enable` tells the admin so, so
+  that they can tell those members themselves.
 - **Who is sent it.** A member who joins (or passes the server's membership screening) while both switches
   are on; not a bot, and not someone who ran `/quiet`. Someone who rejoins within 90 days is not sent it
   again. Everything is checked again just before it is sent, since it may wait in a queue.

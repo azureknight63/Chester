@@ -25,7 +25,7 @@ const MAX_FILE_BYTES = 2 * 1024 * 1024;      // far more than 200 entries need; 
 const STORE_VERSION = 1;
 const PRIVATE_DIR = 0o700;                   // the folder, like the files in it, is for the bot's own user
 const JSON_EXT = '.json';
-const TEMP_EXT = '.tmp';
+const TEMP_EXT = '.tmp';                     // what engagement.writeFileAtomically calls the file it writes first
 
 /**
  * Where the files live: `memory/` beside the app, or MEMORY_DIR (relative paths are from the app
@@ -153,15 +153,7 @@ function createServerFiles({ dir, now, log }) {
   function persist(guildId, data) {
     if (!persistent) return;
     fs.mkdirSync(dir, { recursive: true, mode: PRIVATE_DIR });
-    const file = fileOf(guildId);
-    const tmp = `${file}${TEMP_EXT}`;
-    try {
-      engagement.writeDurably(tmp, JSON.stringify(data, null, 2));
-      fs.renameSync(tmp, file);
-    } catch (err) {
-      engagement.removeQuietly(tmp);
-      throw err;
-    }
+    engagement.writeFileAtomically(fileOf(guildId), JSON.stringify(data, null, 2));
     dirty.delete(guildId);
   }
 

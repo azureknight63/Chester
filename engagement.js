@@ -12,7 +12,8 @@
  *                               on (MEMORY=on asks for the Server Members intent by itself: see
  *                               gatewayIntents);
  *   - engagementRecords.js      what a valid setting, id, hour and time zone are;
- *   - engagementPersistence.js  the settings file: durable writes, and what is done with a damaged one;
+ *   - engagementPersistence.js  the settings file: durable writes (also for the other files the bot keeps:
+ *                               memory, the record of welcomes), and what is done with a damaged one;
  *   - engagementStore.js        the settings store: each server's level, allowed channels, greeting and
  *                               quiet hours, and the global list of members who asked to be left alone.
  *
@@ -34,7 +35,7 @@ const {
 } = require('./engagementConfig');
 const { neededIntents, gatewayIntents, explainLoginFailure } = require('./engagementIntents');
 const { isValidTimeZone, isHour, isSnowflake } = require('./engagementRecords');
-const { writeDurably, removeQuietly } = require('./engagementPersistence');
+const { writeDurably, writeFileAtomically, removeQuietly, withoutBom } = require('./engagementPersistence');
 const { createStore, getStore, _resetShared } = require('./engagementStore');
 
 module.exports = {
@@ -52,7 +53,9 @@ module.exports = {
   isHour,
   isSnowflake,
   writeDurably,
+  writeFileAtomically,
   removeQuietly,
+  withoutBom,
   defaultFile,
   createStore,
   getStore,

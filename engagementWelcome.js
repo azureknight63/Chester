@@ -19,7 +19,7 @@ const { PROACTIVE_PROVIDERS, LLM_OPTIONS } = require('./engagementLimits');
  * @param {object}   handlers
  * @param {Function} handlers.modelFailed    engagementOutcomes.js: count a failed model call and begin the pause
  * @param {Function} handlers.modelAnswered  engagementOutcomes.js: count an answer and reset the doubling of the pause
- * @returns {{onMemberAdd: Function, onMemberUpdate: Function, tick: Function, status: Function}} the greeter
+ * @returns {{onMemberAdd: Function, onMemberUpdate: Function, tick: Function, status: Function, welcomedStatus: Function}} the greeter
  */
 function createWelcome(ctx, { modelFailed, modelAnswered }) {
   const { client, store, llm, random, enabled, now, log, traffic } = ctx;

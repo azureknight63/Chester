@@ -8,7 +8,7 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { createSettingsFile } = require('../engagementPersistence');
+const { createSettingsFile, writeFileAtomically, withoutBom } = require('../engagementPersistence');
 const { createStore } = require('../engagementStore');
 
 const U1 = '555555555555555555';
@@ -205,5 +205,52 @@ describe('the store fails closed on what optOutIds() says, not on the order it a
     expect(s.isOptedOut(U1)).toBe(true);
     expect(s.isOptedOut(U2)).toBe(true);
     expect(s.health().problem).toMatch(/could not read/);
+  });
+});
+
+describe('writeFileAtomically: the whole of replacing a file, shared by the settings, the memory files and the record of welcomes', () => {
+  const target = () => path.join(dir, 'record.json');
+
+  test('writes the text through <file>.tmp and renames it over the file, leaving no temporary file', () => {
+    fs.writeFileSync(target(), 'old');
+    const rename = jest.spyOn(fs, 'renameSync');
+    writeFileAtomically(target(), 'new');
+    expect(rename).toHaveBeenCalledTimes(1);
+    expect(rename).toHaveBeenCalledWith(`${target()}.tmp`, target());
+    expect(fs.readFileSync(target(), 'utf8')).toBe('new');
+    expect(fs.readdirSync(dir)).toEqual(['record.json']);
+  });
+
+  test('a file that cannot be put in place leaves the old one as it was, no temporary file, and the error for the caller', () => {
+    fs.writeFileSync(target(), 'old');
+    jest.spyOn(fs, 'renameSync').mockImplementation(() => { throw osError('EBUSY', 'resource busy'); });
+    expect(() => writeFileAtomically(target(), 'new')).toThrow(/EBUSY/);
+    expect(fs.readFileSync(target(), 'utf8')).toBe('old');
+    expect(fs.readdirSync(dir)).toEqual(['record.json']);
+  });
+
+  test('a write that cannot be made at all (no such folder) throws, and nothing appears', () => {
+    const elsewhere = path.join(dir, 'no-such-folder', 'record.json');
+    expect(() => writeFileAtomically(elsewhere, 'new')).toThrow(/ENOENT/);
+    expect(fs.readdirSync(dir)).toEqual([]);
+  });
+
+  test('a temporary file left by a crash is not written through', () => {
+    fs.writeFileSync(`${target()}.tmp`, 'half of something');
+    writeFileAtomically(target(), 'whole');
+    expect(fs.readFileSync(target(), 'utf8')).toBe('whole');
+    expect(fs.readdirSync(dir)).toEqual(['record.json']);
+  });
+});
+
+describe('withoutBom', () => {
+  const bom = String.fromCharCode(0xFEFF);
+
+  test('takes the byte-order mark off the start of a text, and nothing else', () => {
+    expect(withoutBom(`${bom}{"a":1}`)).toBe('{"a":1}');
+    expect(withoutBom('{"a":1}')).toBe('{"a":1}');
+    expect(withoutBom(`{"a":${bom}1}`)).toBe(`{"a":${bom}1}`);
+    expect(withoutBom(`${bom}${bom}x`)).toBe(`${bom}x`);   // one mark, not every one
+    expect(withoutBom('')).toBe('');
   });
 });

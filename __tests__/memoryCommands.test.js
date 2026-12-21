@@ -7,6 +7,7 @@ const { MessageFlags, PermissionFlagsBits } = require('discord.js');
 const engagement = require('../engagement');
 const memoryStore = require('../memoryStore');
 const privacyNotice = require('../memoryNotice');
+const { RECENT_JOIN_DAYS } = require('../engagementJoins');
 const view = require('../memoryView');
 const memoryCommand = require('../commands/memory');
 const myMemory = require('../commands/mymemory');
@@ -182,7 +183,7 @@ describe('/memory', () => {
     expect(text).toContain(`again every ${memoryStore.REMIND_DAYS} days`);
     expect(text).toMatch(/Don't remind me again/);
     expect(text).toMatch(/closed to bots/);
-    expect(text).toContain(`already in the server (except someone who joined in the last ${privacyNotice.RECENT_JOIN_DAYS} days and is first seen after a restart without having had it), so tell them yourself`);
+    expect(text).toContain(`already in the server (except someone who joined in the last ${RECENT_JOIN_DAYS} days and is first seen after a restart without having had it), so tell them yourself`);
     expect(text).toMatch(/Members can opt out at any time/);
     expect(text.length).toBeLessThanOrEqual(view.MAX_MESSAGE_CHARS);
   });

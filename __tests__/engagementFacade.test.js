@@ -25,7 +25,9 @@ const EXPORTS = {
   isHour: 'function',
   isSnowflake: 'function',
   writeDurably: 'function',
+  writeFileAtomically: 'function',
   removeQuietly: 'function',
+  withoutBom: 'function',
   defaultFile: 'function',
   createStore: 'function',
   getStore: 'function',
@@ -125,6 +127,21 @@ describe('each function is wired to the right behaviour', () => {
     expect(() => engagement.removeQuietly(file)).not.toThrow();
   });
 
+  test('writeFileAtomically replaces a file whole, through a temporary file that does not stay behind', () => {
+    const file = path.join(dir, 'atomic.json');
+    engagement.writeFileAtomically(file, 'first');
+    engagement.writeFileAtomically(file, 'second');
+    expect(fs.readFileSync(file, 'utf8')).toBe('second');
+    expect(fs.readdirSync(dir)).toEqual(['atomic.json']);
+  });
+
+  test('withoutBom takes off the byte-order mark a Windows editor adds, and only that, and only at the start', () => {
+    const bom = String.fromCharCode(0xFEFF);
+    expect(engagement.withoutBom(`${bom}{"a":1}`)).toBe('{"a":1}');
+    expect(engagement.withoutBom('{"a":1}')).toBe('{"a":1}');
+    expect(engagement.withoutBom(`x${bom}`)).toBe(`x${bom}`);
+  });
+
   test('defaultFile reads ENGAGEMENT_FILE, relative to the folder the app is in', () => {
     const appFolder = path.resolve(__dirname, '..');
     expect(engagement.defaultFile({})).toBe(path.join(appFolder, 'engagement.json'));
@@ -163,7 +180,7 @@ describe('createStore', () => {
 
   test('the store methods are plain properties a test can spy on (health, getGuild)', () => {
     const store = engagement.createStore({ file: null, log: { error: jest.fn() } });
-    jest.spyOn(store, 'health').mockReturnValue({ problem: 'x', recoveredFrom: null, persistent: true });
+    jest.spyOn(store, 'health').mockReturnValue({ problem: 'x', recoveredFrom: null, persistent: true, file: null });
     expect(store.health().problem).toBe('x');
   });
 });
@@ -250,7 +267,7 @@ const HOME = {
   engagementConfig: ['LEVEL_OFF', 'LEVELS', 'DEFAULT_HOURS', 'MAX_CHANNELS', 'AVAILABLE', 'ERROR_CODES', 'isEnabled', 'defaultFile'],
   engagementIntents: ['neededIntents', 'gatewayIntents', 'explainLoginFailure'],
   engagementRecords: ['isValidTimeZone', 'isHour', 'isSnowflake'],
-  engagementPersistence: ['writeDurably', 'removeQuietly'],
+  engagementPersistence: ['writeDurably', 'writeFileAtomically', 'removeQuietly', 'withoutBom'],
   engagementStore: ['createStore', 'getStore', '_resetShared'],
 };
 

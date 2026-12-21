@@ -2,13 +2,15 @@
  * engagementPersistence.js
  *
  * The settings file on disk, and what is done when it cannot be trusted. writeDurably is the crash-safe
- * write. createSettingsFile is the document behind the store: read on first use, written atomically, a
+ * write, and writeFileAtomically the whole of replacing a file with it (a flushed temporary file, then a rename).
+ * createSettingsFile is the document behind the store: read on first use, written atomically, a
  * damaged file kept aside before anything is written over it, every change refused (and opt-outs counted
  * as in force) while the file cannot be read, and a change that could not be saved undone. It knows the
  * shape of the document (the servers, and the list of opt-outs: see engagementRecords.js) and keeps the
  * opt-outs as a Set for the per-message lookup, but not what a setting means: that is engagementStore.js.
  *
- * writeDurably and removeQuietly are also used by memoryFiles.js, through engagement.js.
+ * writeFileAtomically, removeQuietly and withoutBom are also used by memoryFiles.js and engagementWelcomed.js,
+ * through engagement.js.
  */
 
 'use strict';
@@ -27,7 +29,8 @@ function saveError(cause) {
   return err;
 }
 
-const withoutBom = (text) => text.replace(/^\uFEFF/, '');   // Windows editors add one
+/** The text without the byte-order mark a Windows editor puts at the start of a file. */
+const withoutBom = (text) => text.replace(/^\uFEFF/, '');
 
 function removeQuietly(file) {
   try { fs.rmSync(file, { force: true }); } catch { /* nothing more to do */ }
@@ -52,6 +55,21 @@ function writeDurably(file, text) {
     fs.fsyncSync(fd);
   } finally {
     fs.closeSync(fd);
+  }
+}
+
+/**
+ * Replaces `file` with `text` so that a crash leaves the old file or the new one, never half of either: the text is written
+ * durably to `<file>.tmp` and renamed over it. Throws if it cannot, and leaves no temporary file behind.
+ */
+function writeFileAtomically(file, text) {
+  const tmp = `${file}.tmp`;
+  try {
+    writeDurably(tmp, text);
+    fs.renameSync(tmp, file);
+  } catch (err) {
+    removeQuietly(tmp);
+    throw err;
   }
 }
 
@@ -118,17 +136,10 @@ function createSettingsFile({ file = null, log = console, retryMs = RETRY_AFTER_
   /** Atomic write: a flushed temporary file, then a rename. Throws if it cannot. */
   const persist = () => {
     if (!file) return;
-    const tmp = `${file}.tmp`;
-    try {
-      // The opt-outs go first: if the file is ever cut short, the part that matters most is the part most likely
-      // to be whole (salvageOptOut reads them from a file that is no longer valid JSON).
-      const { optOut, ...rest } = data;
-      writeDurably(tmp, JSON.stringify({ version: STORE_VERSION, optOut, ...rest }, null, 2));
-      fs.renameSync(tmp, file);
-    } catch (err) {
-      removeQuietly(tmp);
-      throw err;
-    }
+    // The opt-outs go first: if the file is ever cut short, the part that matters most is the part most likely
+    // to be whole (salvageOptOut reads them from a file that is no longer valid JSON).
+    const { optOut, ...rest } = data;
+    writeFileAtomically(file, JSON.stringify({ version: STORE_VERSION, optOut, ...rest }, null, 2));
   };
 
   /** Writes what was just recovered; if the disk refuses, it stays in memory and the next change tries again. */
@@ -240,6 +251,8 @@ function createSettingsFile({ file = null, log = console, retryMs = RETRY_AFTER_
 
 module.exports = {
   writeDurably,
+  writeFileAtomically,
   removeQuietly,
+  withoutBom,
   createSettingsFile,
 };
