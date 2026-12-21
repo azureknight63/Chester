@@ -4,15 +4,18 @@
  * The methods of a memory that work on what it holds: switching it on for a server, adding an entry
  * (which is where an identical one is only renewed and the caps push the oldest out), listing, recalling,
  * and the four ways an entry is deleted (an admin's `remove`, a member's `removeOwn`, `clear`, and
- * `forgetMember`). memoryStore.js puts them in the memory `createMemory` returns; the files they change
- * are kept by memoryFiles.js, and what an entry may be is memoryRules.js.
+ * `forgetMember`, which also deletes the record of when the person was last sent the privacy notice, so
+ * that nothing about them is kept: how a record is deleted is memoryNoticeRecords.js's `forgetNotice`, handed
+ * in by `createMemory` so that this file need not require that one). memoryStore.js puts them in the memory
+ * `createMemory` returns; the files they change are kept by memoryFiles.js, and what an entry may be is
+ * memoryRules.js.
  */
 
 'use strict';
 
 const engagement = require('./engagement');
 const {
-  KINDS, ADMIN_KINDS, LIMITS, REASONS, MAX_ID_ATTEMPTS,
+  KIND, KINDS, ADMIN_KINDS, LIMITS, REASONS, MAX_ID_ATTEMPTS,
   isLive, isValidAbout, cleanEntryText,
 } = require('./memoryRules');
 
@@ -40,13 +43,14 @@ const sameEntry = (e, kind, text, about) => e.kind === kind && e.text === text &
 
 /**
  * @param {object}   options
- * @param {object}   options.files        what createServerFiles made for this memory (load, commit, knownServerIds)
+ * @param {Pick<import('./memoryFiles').ServerFiles, 'load'|'commit'|'knownServerIds'>} options.files   what this part uses of what createServerFiles made for this memory
  * @param {Function} options.gate         () => boolean, the operator's switch
  * @param {Function} options.now          () => epoch milliseconds
  * @param {Function} options.isOptedOut   (userId) => boolean
  * @param {Function} options.makeId       () => an entry id
+ * @param {(data: import('./memoryFiles').ServerData, userId: string) => boolean} options.forgetNotice   deletes a person's privacy-notice record from a server's data (memoryNoticeRecords.js's); `forgetMember` needs it
  */
-function createEntries({ files, gate, now, isOptedOut, makeId }) {
+function createEntries({ files, gate, now, isOptedOut, makeId, forgetNotice }) {
   const { load, commit, knownServerIds } = files;
 
   function newId(data) {
@@ -105,9 +109,9 @@ function createEntries({ files, gate, now, isOptedOut, makeId }) {
         }
         const entry = { id: newId(data), kind, text: clean, about: people, at: now() };
         data.entries.push(entry);
-        if (kind === 'note') dropOldest(data, (e) => e.kind === 'note', LIMITS.notes);
-        if (kind === 'summary') dropOldest(data, (e) => e.kind === 'summary', LIMITS.summaries);
-        if (kind === 'fact') dropOldest(data, (e) => e.kind === 'fact' && involves(e, people[0]), LIMITS.factsPerMember);
+        if (kind === KIND.NOTE) dropOldest(data, (e) => e.kind === KIND.NOTE, LIMITS.notes);
+        if (kind === KIND.SUMMARY) dropOldest(data, (e) => e.kind === KIND.SUMMARY, LIMITS.summaries);
+        if (kind === KIND.FACT) dropOldest(data, (e) => e.kind === KIND.FACT && involves(e, people[0]), LIMITS.factsPerMember);
         dropOldest(data, () => true, LIMITS.entriesPerServer);
         return { ok: true, entry: copy(entry), renewed: false };
       });
@@ -142,22 +146,26 @@ function createEntries({ files, gate, now, isOptedOut, makeId }) {
       const present = new Set(userIds.map(String));
       return newestFirst(data.entries
         .filter((e) => isLive(e, now())
-          && (e.kind !== 'fact' || present.has(e.about[0]))
+          && (e.kind !== KIND.FACT || present.has(e.about[0]))
           && !e.about.some((person) => isOptedOut(person))))
         .slice(0, limit)
         .map(copy);
     },
 
     /**
-     * Deletes one entry of a server (an admin's act, /memory remove). Only an entry of a kind in `ADMIN_KINDS` goes: an
-     * admin does not pick out a member's own fact (that is `removeOwn`, or `clear`), and nothing is changed if the id is one.
+     * Deletes one entry of a server (an admin's act, /memory remove). Only an entry of a kind in `ADMIN_KINDS`
+     * goes. An id that names a member's own fact is refused with 'not-allowed' and deletes nothing: that fact
+     * goes with `removeOwn`, `clear` or `forgetMember`.
      * @returns {{ok: true, removed: boolean}|{ok: false, reason: 'not-allowed'|'unavailable'}}  removed: whether there was such an entry
      */
     remove(guildId, entryId) {
       const result = commit(String(guildId), (data) => {
         const held = data.entries.find((e) => e.id === entryId);
-        if (held && !ADMIN_KINDS.includes(held.kind)) return { ok: false, reason: REASONS.NOT_ALLOWED };
-        return { ok: true, removed: deleteWhere(data, (e) => e.id === entryId) > 0 };
+        if (!held) return { ok: true, removed: false };
+        // The refusal tells the caller that a fact with this id exists, which an admin cannot list. That is accepted on
+        // purpose: ids are random (32 bits) and the command is rate limited, and the check this replaced said the same.
+        if (!ADMIN_KINDS.includes(held.kind)) return { ok: false, reason: REASONS.NOT_ALLOWED };
+        return { ok: true, removed: deleteWhere(data, (e) => e === held) > 0 };
       });
       return result.ok ? result.value : result;
     },
@@ -182,7 +190,7 @@ function createEntries({ files, gate, now, isOptedOut, makeId }) {
     },
 
     /**
-     * Deletes every entry that lists a person, in every server.
+     * Deletes every entry that lists a person, in every server, and the record of when they were last sent the privacy notice.
      * @returns {{removed: number, failed: number, listFailed: boolean}}  entries deleted; servers whose file could not be changed; whether the folder could not be listed (so some servers may not have been looked at)
      */
     forgetMember(userId) {
@@ -192,7 +200,7 @@ function createEntries({ files, gate, now, isOptedOut, makeId }) {
       let failed = 0;
       for (const guildId of ids) {
         const result = commit(guildId, (data) => {
-          delete data.notices[who];   // the note of when they were last told goes too: nothing about them is kept
+          forgetNotice(data, who);   // the note of when they were last told goes too: nothing about them is kept
           return deleteWhere(data, (e) => involves(e, who));
         });
         if (result.ok) removed += result.value;

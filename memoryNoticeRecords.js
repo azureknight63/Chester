@@ -1,30 +1,44 @@
 /**
- * memoryNotices.js
+ * memoryNoticeRecords.js
  *
- * The record of who was sent the privacy notice (see memoryNotice.js), kept beside a server's entries in
- * its file: when each member was last told, and whether they asked not to be reminded. That is bookkeeping,
- * not memory: `/memory clear` leaves it, but it goes with the server (`drop`) and with the person
- * (`forgetMember`), and is capped per server.
+ * The record of who was sent the privacy notice, kept beside a server's entries in its file: when each
+ * member was last told, and whether they asked not to be reminded. This is the record only: it is NOT the
+ * notifier (memoryNotice.js sends the notice and decides who is sent it, and uses these methods to know).
+ * That is bookkeeping, not memory: `/memory clear` leaves it, but it goes with the server (`drop`) and
+ * with the person (`forgetMember`), and is capped per server.
  *
  * These are the methods of a memory that work on those records; memoryStore.js puts them in the memory
  * `createMemory` returns. What a record must look like when it is read back is memoryRules.js.
+ * `forgetNotice` is the one place that knows how a record is deleted: `removeNotice` uses it here, and
+ * `forgetMember` (memoryEntries.js, which deletes everything about a person) is handed it by `createMemory`
+ * rather than requiring this file.
  */
 
 'use strict';
 
 const engagement = require('./engagement');
-const { REASONS, UNAVAILABLE, isReminderDue } = require('./memoryRules');
+const { REASONS, UNAVAILABLE, DUE_NOTICES_LIMIT, isReminderDue } = require('./memoryRules');
 
-const DUE_NOTICES_LIMIT = 50;                // how many due reminders `dueNotices` hands back unless asked for another number
+/**
+ * Removes one person's record from a server's data.
+ * @param {import('./memoryFiles').ServerData} data
+ * @param {string} who   a user id, already a string
+ * @returns {boolean} whether there was a record
+ */
+function forgetNotice(data, who) {
+  const had = Object.hasOwn(data.notices, who);
+  delete data.notices[who];
+  return had;
+}
 
 /**
  * @param {object}   options
- * @param {object}   options.files        what createServerFiles made for this memory (load, commit, knownServerIds)
+ * @param {Pick<import('./memoryFiles').ServerFiles, 'load'|'commit'|'knownServerIds'>} options.files   what this part uses of what createServerFiles made
  * @param {Function} options.gate         () => boolean, the operator's switch
  * @param {Function} options.now          () => epoch milliseconds
- * @param {number}   options.maxNotices   how many privacy-notice records one server keeps
+ * @param {number}   options.maxNotices   how many privacy-notice records one server keeps (`createMemory` passes MAX_NOTICES unless it is given another number)
  */
-function createNotices({ files, gate, now, maxNotices }) {
+function createNoticeRecords({ files, gate, now, maxNotices }) {
   const { load, commit, knownServerIds } = files;
 
   /** Whether a person has asked, in any server whose file can be read, not to be reminded. */
@@ -48,7 +62,7 @@ function createNotices({ files, gate, now, maxNotices }) {
     /**
      * Notes that a member has just been sent the privacy notice. If they asked, in any server, not to be
      * reminded, that is carried over, so a new server does not start reminding them again. The oldest
-     * records go when a server has more than MAX_NOTICES.
+     * records go when a server has more than `maxNotices` (MAX_NOTICES unless `createMemory` was given another number).
      * @returns {{ok: true}|{ok: false, reason: 'invalid'|'unavailable'}}
      */
     noteNotice(guildId, userId) {
@@ -70,11 +84,7 @@ function createNotices({ files, gate, now, maxNotices }) {
     /** Forgets that a member was sent the notice (they have left the server, say). @returns {{ok: true, removed: boolean}|{ok: false, reason: 'unavailable'}} */
     removeNotice(guildId, userId) {
       const who = String(userId);
-      const result = commit(String(guildId), (data) => {
-        const had = Object.hasOwn(data.notices, who);
-        delete data.notices[who];
-        return had;
-      });
+      const result = commit(String(guildId), (data) => forgetNotice(data, who));
       return result.ok ? { ok: true, removed: result.value } : result;
     },
 
@@ -136,5 +146,6 @@ function createNotices({ files, gate, now, maxNotices }) {
 }
 
 module.exports = {
-  createNotices,
+  createNoticeRecords,
+  forgetNotice,
 };

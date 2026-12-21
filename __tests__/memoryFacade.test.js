@@ -443,12 +443,12 @@ const HOME = {
   memoryFiles: ['defaultDir'],
 };
 const OWN = ['createMemory', 'startSweeping', 'getMemory', '_resetShared'];   // the door puts a memory together, and holds the one the process shares
-const BEHIND_THE_DOOR = ['memoryRules', 'memoryFiles', 'memoryEntries', 'memoryNotices'];
+const BEHIND_THE_DOOR = ['memoryRules', 'memoryFiles', 'memoryEntries', 'memoryNoticeRecords'];
 
 const ENTRY_METHODS = ['isOn', 'setOn', 'add', 'list', 'recall', 'remove', 'removeOwn', 'clear', 'forgetMember'];
 const NOTICE_METHODS = ['noticeFor', 'noteNotice', 'removeNotice', 'dueNotices', 'hasStoppedReminders', 'stopReminders'];
 const MAINTENANCE_METHODS = ['sweep', 'drop', 'counts', 'health'];
-const FILE_METHODS = ['load', 'commit', 'knownServerIds', 'drop', 'unreadable'];
+const FILE_METHODS = ['load', 'commit', 'knownServerIds', 'drop', 'unreadable', 'persistent'];   // the last is a flag, not a method
 
 describe('the door and the files behind it', () => {
   test('every exported name has exactly one home', () => {
@@ -504,12 +504,12 @@ describe('the door and the files behind it', () => {
   test('each part makes exactly its own methods', () => {
     const { createServerFiles } = require('../memoryFiles');
     const { createEntries } = require('../memoryEntries');
-    const { createNotices } = require('../memoryNotices');
+    const { createNoticeRecords } = require('../memoryNoticeRecords');
     const files = createServerFiles({ dir: null, now: () => clock, log });
     expect(Object.keys(files)).toEqual(FILE_METHODS);
     const parts = { files, gate: () => true, now: () => clock, isOptedOut: () => false, makeId: () => 'abcdef01', maxNotices: 5 };
     expect(Object.keys(createEntries(parts))).toEqual(ENTRY_METHODS);
-    expect(Object.keys(createNotices(parts))).toEqual(NOTICE_METHODS);
+    expect(Object.keys(createNoticeRecords(parts))).toEqual(NOTICE_METHODS);
   });
 
   test('what a memory holds belongs to it: two made over the same parts of code share nothing', () => {
@@ -524,5 +524,130 @@ describe('the door and the files behind it', () => {
     expect(b.drop(G)).toBe(true);
     expect(a.load(G).on).toBe(true);                    // dropping G from b leaves a's
     expect([...b.knownServerIds().ids]).toEqual([]);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------
+// What the files behind the door hand each other: the rules they share, who deletes a person's
+// privacy-notice record, and what each part of a memory is given.
+// ---------------------------------------------------------------------------------------------------
+
+describe('the files behind the door export exactly their own names', () => {
+  test.each([
+    ['memoryFiles', ['createServerFiles', 'defaultDir']],
+    ['memoryEntries', ['createEntries']],
+    ['memoryNoticeRecords', ['createNoticeRecords', 'forgetNotice']],
+    ['memoryRules', [
+      'ADMIN_KINDS', 'BEHAVIOURS', 'DAY_MS', 'DUE_NOTICES_LIMIT', 'ENTRY_ID_LENGTH', 'ID_BYTES', 'KIND', 'KINDS', 'LIMITS',
+      'MAX_ID_ATTEMPTS', 'MAX_NOTICES', 'REASONS', 'REMIND_DAYS', 'REMIND_MS', 'TTL_DAYS', 'TTL_MS', 'UNAVAILABLE',
+      'cleanEntryText', 'isEnabled', 'isLive', 'isPlainObject', 'isReminderDue', 'isValidAbout', 'readEntry', 'readNotice',
+    ]],
+  ])('%s', (moduleName, names) => {
+    expect(Object.keys(require(`../${moduleName}`)).sort()).toEqual([...names].sort());
+  });
+});
+
+describe('the rules the files behind the door share (memoryRules.js)', () => {
+  const rules = require('../memoryRules');
+
+  test('KIND names the kinds once: KINDS, ADMIN_KINDS and the length limits are made from it', () => {
+    expect(Object.isFrozen(rules.KIND)).toBe(true);
+    expect(rules.KIND).toEqual({ NOTE: 'note', FACT: 'fact', SUMMARY: 'summary' });
+    expect(rules.KINDS).toEqual([rules.KIND.NOTE, rules.KIND.FACT, rules.KIND.SUMMARY]);
+    expect(rules.ADMIN_KINDS).toEqual([rules.KIND.NOTE, rules.KIND.SUMMARY]);
+    expect(Object.keys(rules.LIMITS.chars)).toEqual(rules.KINDS);
+    expect(memoryStore.KINDS).toBe(rules.KINDS);
+  });
+
+  test('DAY_MS is a day, and the lifetimes are counted in it', () => {
+    expect(rules.DAY_MS).toBe(24 * 60 * 60 * 1000);
+    expect(rules.TTL_MS).toBe(rules.TTL_DAYS * rules.DAY_MS);
+    expect(rules.REMIND_MS).toBe(rules.REMIND_DAYS * rules.DAY_MS);
+  });
+
+  test('DUE_NOTICES_LIMIT is its own number (not one of LIMITS), and is how many dueNotices hands back unless asked for another', () => {
+    expect(rules.DUE_NOTICES_LIMIT).toBe(50);
+    expect(Object.values(rules.LIMITS)).not.toContain(rules.DUE_NOTICES_LIMIT);
+    const mem = make();
+    mem.setOn(G, true);
+    for (let i = 0; i < rules.DUE_NOTICES_LIMIT + 3; i++) mem.noteNotice(G, String(200000000000001000n + BigInt(i)));
+    clock += rules.REMIND_MS;
+    expect(mem.dueNotices()).toHaveLength(rules.DUE_NOTICES_LIMIT);
+    expect(mem.dueNotices({ limit: rules.DUE_NOTICES_LIMIT + 3 })).toHaveLength(rules.DUE_NOTICES_LIMIT + 3);
+  });
+});
+
+describe('a person\'s privacy-notice record is deleted by the notice-records module (forgetNotice)', () => {
+  const { createServerFiles } = require('../memoryFiles');
+  const { createEntries } = require('../memoryEntries');
+  const { forgetNotice } = require('../memoryNoticeRecords');
+
+  test('forgetNotice removes one person\'s record, says whether there was one, and leaves everyone else\'s', () => {
+    const data = { notices: { [ALEX]: { at: 1, stop: false }, [BO]: { at: 2, stop: true } } };
+    expect(forgetNotice(data, ALEX)).toBe(true);
+    expect(data.notices).toEqual({ [BO]: { at: 2, stop: true } });
+    expect(forgetNotice(data, ALEX)).toBe(false);
+    expect(forgetNotice(data, 'toString')).toBe(false);          // a name every object has is not a record
+    expect(data.notices).toEqual({ [BO]: { at: 2, stop: true } });
+  });
+
+  test('forgetMember goes through the helper it is handed, once for each server it changes, with the person as a string', () => {
+    const files = createServerFiles({ dir: null, now: () => clock, log });
+    for (const server of [G, G2]) files.commit(server, (data) => { data.notices[ALEX] = { at: 1, stop: false }; });
+    const handed = jest.fn((data, who) => { delete data.notices[who]; return true; });
+    const entries = createEntries({ files, gate: () => true, now: () => clock, isOptedOut: () => false, makeId: () => 'abcdef01', forgetNotice: handed });
+    expect(entries.forgetMember(BigInt(ALEX))).toEqual({ removed: 0, failed: 0, listFailed: false });
+    expect(handed).toHaveBeenCalledTimes(2);
+    expect(handed.mock.calls.map(([, who]) => who)).toEqual([ALEX, ALEX]);
+    expect(handed.mock.calls.map(([data]) => data)).toEqual([files.load(G), files.load(G2)]);
+    expect(files.load(G).notices).toEqual({});
+    expect(files.load(G2).notices).toEqual({});
+  });
+
+  test('createMemory hands the entries part that helper from the notice-records module, and each part only the file functions it uses', () => {
+    jest.isolateModules(() => {
+      const entries = require('../memoryEntries');
+      const records = require('../memoryNoticeRecords');
+      const seen = {};
+      jest.spyOn(entries, 'createEntries').mockImplementation((options) => { seen.entries = options; return {}; });
+      jest.spyOn(records, 'createNoticeRecords').mockImplementation((options) => { seen.records = options; return {}; });
+      require('../memoryStore').createMemory({ dir: null });
+      expect(seen.entries.forgetNotice).toBe(records.forgetNotice);
+      expect(Object.keys(seen.entries.files).sort()).toEqual(['commit', 'knownServerIds', 'load']);
+      expect(Object.keys(seen.records.files).sort()).toEqual(['commit', 'knownServerIds', 'load']);
+    });
+  });
+
+  test('the parts work with only those three file functions', () => {
+    const { load, commit, knownServerIds } = createServerFiles({ dir: null, now: () => clock, log });
+    const parts = { files: { load, commit, knownServerIds }, gate: () => true, now: () => clock, isOptedOut: () => false, makeId: () => 'abcdef01', forgetNotice, maxNotices: 5 };
+    const { createNoticeRecords } = require('../memoryNoticeRecords');
+    const entries = createEntries(parts);
+    const records = createNoticeRecords(parts);
+    expect(entries.setOn(G, true)).toEqual({ ok: true, on: true });
+    expect(entries.add(G, { kind: 'note', text: 'Quiz night.', about: [ALEX] }).ok).toBe(true);
+    expect(records.noteNotice(G, ALEX)).toEqual({ ok: true });
+    expect(records.stopReminders(ALEX)).toMatchObject({ held: 1, changed: 1 });
+    expect(records.dueNotices()).toEqual([]);
+    expect(entries.forgetMember(ALEX)).toEqual({ removed: 1, failed: 0, listFailed: false });
+    expect(records.noticeFor(G, ALEX)).toEqual({ ok: true, notice: null });
+  });
+});
+
+describe('the server files say whether they are kept on disk', () => {
+  test('persistent is false without a folder and true with one, and health reports it', () => {
+    const { createServerFiles } = require('../memoryFiles');
+    expect(createServerFiles({ dir: null, now: () => clock, log }).persistent).toBe(false);
+    expect(createServerFiles({ dir, now: () => clock, log }).persistent).toBe(true);
+    expect(make({ dir: null }).health().persistent).toBe(false);
+    expect(make().health().persistent).toBe(true);
+  });
+
+  test('a memory kept in memory only can still drop a server: there is no file to delete, and nothing to complain of', () => {
+    const mem = make({ dir: null });
+    expect(mem.setOn(G, true)).toEqual({ ok: true, on: true });
+    expect(mem.drop(G)).toBe(true);
+    expect(mem.isOn(G)).toBe(false);
+    expect(log.warn).not.toHaveBeenCalled();
   });
 });

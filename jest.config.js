@@ -35,7 +35,7 @@ module.exports = {
     'memoryRules.js',
     'memoryFiles.js',
     'memoryEntries.js',
-    'memoryNotices.js',
+    'memoryNoticeRecords.js',
     'memoryNotice.js',
     'memoryView.js',
     'commandReply.js',

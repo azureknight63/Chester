@@ -408,7 +408,7 @@ a list), with the ids of everyone
 whose words went into it. An entry that lists someone who has opted out is never stored and never used, and
 an unreadable opt-out file counts as everybody opted out. Entries expire **90 days** after they were written
 (an identical one written again starts its 90 days afresh). The numbers below are first-release proposals,
-in `memoryStore.js`:
+in `memoryRules.js`:
 
 | Kind | Longest | Kept |
 | --- | --- | --- |
