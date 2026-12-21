@@ -241,7 +241,7 @@ describe('/daily', () => {
   });
 
   test('a list that cannot be written is answered with the apology too', async () => {
-    jest.spyOn(fs.promises, 'rename').mockRejectedValueOnce(new Error('disk full'));
+    jest.spyOn(fs, 'renameSync').mockImplementationOnce(() => { throw new Error('disk full'); });
     const i = await run();
     expect(said(i)).toEqual({ content: daily._internal.TEXT.failed, allowedMentions: { parse: [] } });
   });

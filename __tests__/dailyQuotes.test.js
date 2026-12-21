@@ -299,7 +299,7 @@ describe('the job', () => {
 
   test('if the day cannot be written down, nothing is sent (never twice is the promise kept)', async () => {
     const h = harness({ [G1]: [C1] });
-    jest.spyOn(fs.promises, 'rename').mockRejectedValueOnce(new Error('disk full'));
+    jest.spyOn(fs, 'renameSync').mockImplementationOnce(() => { throw new Error('disk full'); });
     h.at(Date.UTC(2026, 11, 20, 11, 0));
     expect(await h.run()).toBeNull();
     expect(h.sends.get(C1)).toBeUndefined();
@@ -430,31 +430,28 @@ describe('writing the list', () => {
   test('is flushed to disk before it is renamed into place, through a temporary file nothing is left of afterwards', async () => {
     writeJson(listFile(), { [G1]: [C1] });
     fs.writeFileSync(tmp(), 'left by a crash');
-    const durably = jest.spyOn(engagement, 'writeDurably');
+    const fsync = jest.spyOn(fs, 'fsyncSync');
+    const atomically = jest.spyOn(engagement, 'writeFileAtomically');
     await toggleChannel({ file: listFile(), guildId: G2, channelId: id(1) });
-    expect(durably).toHaveBeenCalledTimes(1);
-    expect(durably).toHaveBeenCalledWith(tmp(), JSON.stringify({ [G1]: [C1], [G2]: [id(1)] }));
+    expect(atomically).toHaveBeenCalledTimes(1);
+    expect(atomically).toHaveBeenCalledWith(listFile(), JSON.stringify({ [G1]: [C1], [G2]: [id(1)] }));
+    expect(fsync).toHaveBeenCalledTimes(1);
     expect(readJson(listFile())).toEqual({ [G1]: [C1], [G2]: [id(1)] });
     expect(fs.existsSync(tmp())).toBe(false);
   });
 
   test('a rename that fails removes the temporary file, leaves the list as it was, and is reported', async () => {
     writeJson(listFile(), { [G1]: [C1] });
-    const quietly = jest.spyOn(engagement, 'removeQuietly');
-    jest.spyOn(fs.promises, 'rename').mockRejectedValueOnce(new Error('disk full'));
+    jest.spyOn(fs, 'renameSync').mockImplementationOnce(() => { throw new Error('disk full'); });
     await expect(toggleChannel({ file: listFile(), guildId: G2, channelId: id(1) })).rejects.toThrow('disk full');
-    expect(quietly).toHaveBeenCalledWith(tmp());
     expect(fs.existsSync(tmp())).toBe(false);
     expect(readJson(listFile())).toEqual({ [G1]: [C1] });
   });
 
   test('a write that stops half-way removes what it wrote, and the list is as it was', async () => {
     writeJson(listFile(), { [G1]: [C1] });
-    jest.spyOn(engagement, 'writeDurably').mockImplementationOnce((file) => {
-      fs.writeFileSync(file, '{"66');
-      throw new Error('wrote 4 of 40 bytes');
-    });
-    await expect(toggleChannel({ file: listFile(), guildId: G2, channelId: id(1) })).rejects.toThrow('wrote 4 of 40 bytes');
+    jest.spyOn(fs, 'writeSync').mockImplementationOnce(() => 0);   // a write that makes no progress
+    await expect(toggleChannel({ file: listFile(), guildId: G2, channelId: id(1) })).rejects.toThrow(/wrote 0 of \d+ bytes/);
     expect(fs.existsSync(tmp())).toBe(false);
     expect(readJson(listFile())).toEqual({ [G1]: [C1] });
   });
@@ -638,8 +635,8 @@ describe('the job: what it reads, what it says, and which channels it gives up o
 
   test('a channel that could not be taken off the list is a warning, not a failed run; it is tried again next day', async () => {
     const h = harness({ [G1]: [C1, id(1)] }, { missing: [id(1)] });
-    const realRename = fs.promises.rename.bind(fs.promises);
-    jest.spyOn(fs.promises, 'rename').mockImplementationOnce(realRename).mockRejectedValueOnce(new Error('disk full'));
+    const realRename = fs.renameSync.bind(fs);
+    jest.spyOn(fs, 'renameSync').mockImplementationOnce(realRename).mockImplementationOnce(() => { throw new Error('disk full'); });
     h.at(SIX_NY);
     expect(await h.run()).toEqual({ due: 2, sent: 1, failed: 1 });
     expect(h.log.warn).toHaveBeenCalledWith(expect.stringMatching(/could not be taken off the list: disk full/));

@@ -197,19 +197,13 @@ async function readList(file) {
 }
 
 /**
- * Written whole to a temporary file, flushed to disk, and then renamed, so that neither a crash nor a power cut leaves
- * half a list or an empty one. A temporary file left by an earlier failure is never written through (writeDurably
- * starts by removing it), and this one is removed again if anything goes wrong.
+ * Written whole to a temporary file, flushed to disk, and then renamed (engagement.writeFileAtomically), so that neither
+ * a crash nor a power cut leaves half a list or an empty one. A temporary file left by an earlier failure is never
+ * written through, and this one is removed again if anything goes wrong. The file is a few kilobytes and the call is
+ * inside the one-at-a-time section, so the synchronous write blocks nothing that matters.
  */
 async function writeList(file, data) {
-  const tmp = `${file}.tmp`;
-  try {
-    engagement.writeDurably(tmp, JSON.stringify(data));
-    await fs.promises.rename(tmp, file);
-  } catch (err) {
-    engagement.removeQuietly(tmp);
-    throw err;
-  }
+  engagement.writeFileAtomically(file, JSON.stringify(data));
 }
 
 // Every change to the file goes through here, one at a time, so /daily and the job never write over each other.
