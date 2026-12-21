@@ -2,7 +2,7 @@
  * engagementJudge.js
  *
  * What Chester asks the model when he is deciding whether to join in on his own, and how he
- * reads the answer. No Discord and no network here: text in, a checked decision out.
+ * reads the answer. No Discord client and no network here: text in, a checked decision out.
  *
  * Everything the model is shown was written by other people, and everything it answers is
  * untrusted: the prompt says so, and the answer is read as strictly as it can be. Whatever the
@@ -13,9 +13,10 @@
  * can notify anybody (the welcome's own mentions of the newcomers are added by the code, never
  * by the model, which is not told their names).
  *
- * The rules that make the model's words safe to post (cleanReply, cleanQuestion and the one-line
- * flattening the prompts use) are in replySafety.js, together with the limits the prompts quote.
- * They are re-exported from here, so callers still ask this module.
+ * The rules that make the model's words safe to post are in replySafety.js, together with the limits
+ * the prompts quote. cleanReply, cleanQuestion and those limits are re-exported from here, so callers
+ * still ask this module; tidy (the one-line flattening the prompts use) and cleanWelcome (which
+ * parseGreeting reads the welcome through) are used here but not re-exported.
  */
 
 'use strict';
@@ -28,7 +29,7 @@ const MAX_NEWCOMERS_SHOWN = 99;   // the model is told how many joined, not more
 const MAX_QUOTE_CHARS = 1000;   // of one saying: a longer one is not used, and the model is shown each one whole
 const DISCORD_MESSAGE_CHARS = 2000;   // the most one Discord message can hold
 const OPENING_QUOTE_MARK = /^["'\u201C\u2018]/;   // how a saying's own words begin in the library
-const PING_OR_LINK = /@|https?:/i;   // nothing like this may be in a saying (not looksLikeLink: a source like "G.F.Watts" has the shape of a web address)
+const PING_OR_LINK = /@|https?:/i;   // nothing like this may be in a saying (not replySafety's looksLikeLink: a source like "G.F.Watts" has the shape of a web address)
 const MAX_LINE_CHARS = 400;       // of one message, as shown to the model
 const MAX_NAME_CHARS = 32;
 const MAX_CHANNEL_NAME_CHARS = 60;

@@ -1122,6 +1122,103 @@ describe('the Governor: one bucket per server', () => {
   });
 });
 
+// ---------------------------------------------------------------------------
+// What prune() does to a bucket, and what a bucket holds
+// ---------------------------------------------------------------------------
+
+describe('the Governor: pruning', () => {
+  const A = '111111111111111111';
+  const B = '222222222222222222';
+  const at = (guildId, channelId = C1) => ({ guildId, channelId });
+
+  test('a bucket holds its events and, for each kind, the time of the oldest of them (Infinity for a kind with none)', () => {
+    const g = new Governor();
+    g.record('react', at(A), T0 + 2 * HOUR);
+    expect(Object.keys(g.buckets.get(A)).sort()).toEqual(['events', 'oldest']);
+    expect(Object.keys(g.buckets.get(A).oldest)).toEqual([...BEHAVIOURS]);
+    expect(g.buckets.get(A).oldest).toEqual({ react: T0 + 2 * HOUR, chime: Infinity, start: Infinity });
+    g.record('react', at(A), T0);                                                         // happened earlier, arrives later: the oldest is the earlier
+    g.record('chime', at(A), T0 + 3 * HOUR);
+    g.record('react', at(A), T0 + 5 * HOUR);                                              // a later one never moves the oldest
+    expect(g.buckets.get(A).events).toHaveLength(4);
+    expect(g.buckets.get(A).oldest).toEqual({ react: T0, chime: T0 + 3 * HOUR, start: Infinity });
+    expect(g.buckets.get(B)).toBeUndefined();                                             // a server he has not written in has no bucket
+  });
+
+  test('after a prune the oldest times are those of what is left, so the bucket is not looked into again for nothing', () => {
+    const g = new Governor();
+    g.record('react', at(A), T0);
+    g.record('react', at(A), T0 + 2 * HOUR);
+    g.record('chime', at(A), T0);
+    g.record('start', at(A), T0 + 30 * MIN);
+    g.prune(T0 + DAY + MIN);                                                              // the first reaction and the chime are over a day old
+    const kept = g.buckets.get(A).events;
+    expect(kept).toHaveLength(2);
+    expect(kept).toEqual(expect.arrayContaining([{ t: T0 + 2 * HOUR, kind: 'react', channelId: C1 }, { t: T0 + 30 * MIN, kind: 'start', channelId: C1 }]));
+    expect(g.buckets.get(A).oldest).toEqual({ react: T0 + 2 * HOUR, chime: Infinity, start: T0 + 30 * MIN });
+    g.prune(T0 + 3 * DAY + 30 * MIN - 1);                                                 // the starter is not three days old yet
+    expect(g.buckets.get(A).events.map((e) => e.kind)).toEqual(['start']);
+    g.prune(T0 + 3 * DAY + 30 * MIN);
+    expect(g.buckets.has(A)).toBe(false);
+  });
+
+  test('a bucket that has lost its last event is dropped, and one that has lost only some keeps the rest', () => {
+    const g = new Governor();
+    g.record('react', at(A), T0);
+    g.record('react', at(B), T0);
+    g.record('react', at(B), T0 + 12 * HOUR);
+    g.prune(T0 + DAY);
+    expect([...g.buckets.keys()]).toEqual([B]);
+    expect(g.buckets.get(B).events.map((e) => e.t)).toEqual([T0 + 12 * HOUR]);
+    expect(g.footprint()).toEqual({ guilds: 1, events: 1, channels: 0 });
+  });
+
+  test('a bucket in which something has expired is walked once, not once to clean it and again to find its oldest times', () => {
+    const g = new Governor();
+    for (let i = 0; i < 3; i++) g.record('react', at(A), T0 + i);                         // these expire...
+    for (let i = 0; i < 4; i++) g.record('react', at(A), T0 + 12 * HOUR + i);             // ...these do not
+    // Every read of an element of the bucket's events is counted, and so is every read of an array made from them
+    // (filter, map and the like make theirs with the same class), so a second walk over what was kept would show.
+    let reads = 0;
+    class Counted extends Array {
+      static get [Symbol.species]() { return Counted; }
+      constructor(...args) {
+        super(...args);
+        return new Proxy(this, { get(target, key, receiver) { if (/^\d+$/.test(String(key))) reads += 1; return Reflect.get(target, key, receiver); } });
+      }
+    }
+    g.buckets.get(A).events = Counted.from(g.buckets.get(A).events);
+    expect(g.buckets.get(A).events).toHaveLength(7);
+    reads = 0;                                                                            // (making it was not the prune)
+    g.prune(T0 + DAY + MIN);
+    expect(g.buckets.get(A).events).toHaveLength(4);
+    expect(reads).toBe(7);                                                                // each of the seven, once
+  });
+
+  test('prune() with a time that is no time forgets every event, and leaves the schedule as it was (kept as it always was)', () => {
+    const g = new Governor();
+    g.record('react', at(A), T0);
+    g.record('start', at(B), T0);
+    g.markEvaluated({ channelId: C1 }, T0);
+    g.markEvaluated({ channelId: C2 }, T0 + MIN);
+    g.prune(NaN);
+    expect(g.footprint()).toEqual({ guilds: 0, events: 0, channels: 2 });
+    expect(g.evaluationDue({ channelId: C1, level: 'friendly' }, T0 + MIN)).toBe(false);   // still scheduled
+  });
+
+  test('the schedule is pruned from its oldest end: an entry marked out of order (the clock stepped back) is kept a little longer, and is still due', () => {
+    const g = new Governor();
+    g.markEvaluated({ channelId: C1 }, T0 + 2 * HOUR);
+    g.markEvaluated({ channelId: C2 }, T0);                                               // later in the list, earlier in time
+    const later = T0 + DAY + MIN;                                                         // C2 is over a day old, C1 is not
+    g.prune(later);
+    expect(g.footprint().channels).toBeGreaterThanOrEqual(1);                             // C1 is kept for sure; C2 may be, for a little
+    for (const channelId of [C1, C2]) expect([channelId, g.evaluationDue({ channelId, level: 'lively' }, later)]).toEqual([channelId, true]);
+    g.prune(T0 + 2 * HOUR + DAY);                                                         // and once C1 has expired too, nothing is left
+    expect(g.footprint().channels).toBe(0);
+  });
+});
+
 describe('decide', () => {
   const guildWith = (over = {}) => ({
     level: 'friendly', channels: [C1], greet: { on: false, channel: null }, hours: { tz: 'UTC', start: 22, end: 8 }, ...over,
