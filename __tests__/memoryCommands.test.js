@@ -873,6 +873,36 @@ describe('the view helpers', () => {
     expect(view.formatEntries([])).toBe('');
   });
 
+  test('firstPage gives the entries that are in the text, and formatEntries is its text', () => {
+    const entries = Array.from({ length: 40 }, (_, i) => entry(i, `Entry ${i}. ${'x'.repeat(200)}`));
+    for (const reserve of [0, 300, 900]) {
+      const page = view.firstPage(entries, { reserve });
+      expect(page.text).toBe(view.formatEntries(entries, { reserve }));
+      expect(page.shown).toEqual(entries.slice(0, page.shown.length));
+      expect(page.shown.length).toBeGreaterThan(0);
+      expect(page.shown.length).toBeLessThan(40);
+      expect(page.text.split('\n').slice(0, page.shown.length)).toEqual(page.shown.map(view.entryLine));
+      expect(page.text.endsWith(`...and ${40 - page.shown.length} more not shown here.`)).toBe(true);
+      expect(page.text.length + reserve).toBeLessThanOrEqual(view.MAX_MESSAGE_CHARS);
+    }
+    expect(view.firstPage([entry(1), entry(2)])).toEqual({ shown: [entry(1), entry(2)], text: [entry(1), entry(2)].map(view.entryLine).join('\n') });
+    expect(view.firstPage([])).toEqual({ shown: [], text: '' });
+  });
+
+  test('an entry starts the same way wherever it is shown: its id, then its kind and day in brackets', () => {
+    const at = Date.UTC(2026, 11, 20, 23, 59);
+    const e = { id: 'abcdef01', kind: 'fact', text: 'Likes tea.', at };
+    expect(view.entryHead(e)).toBe(`\`abcdef01\` (fact, <t:${at / 1000}:d>)`);
+    expect(view.entryHead(e, { plain: true })).toBe('abcdef01 (fact, 2026-12-20)');
+    expect(view.entryHead(e, { dated: false })).toBe('`abcdef01` (fact)');
+    expect(view.entryHead(e, { plain: true, dated: false })).toBe('abcdef01 (fact)');
+    expect(view.entryHead({ ...e, at: undefined })).toBe('`abcdef01` (fact)');
+    expect(view.entryHead({ ...e, at: NaN }, { plain: true })).toBe('abcdef01 (fact)');
+    // and the line and the label are that head and the text
+    expect(view.entryLine(e)).toBe(`${view.entryHead(e)} Likes tea.`);
+    expect(view.entryLabel(e)).toBe(`${view.entryHead(e, { plain: true })} Likes tea.`);
+  });
+
   test('an entry line is the id, the kind, the day and the text', () => {
     const at = Date.UTC(2026, 11, 20, 23, 59);
     expect(view.entryLine({ id: 'abcdef01', kind: 'fact', text: 'Likes tea.', at })).toBe(`\`abcdef01\` (fact, <t:${at / 1000}:d>) Likes tea.`);

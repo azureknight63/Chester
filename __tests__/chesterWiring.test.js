@@ -363,6 +363,120 @@ describe('chester.js: buttons and menus on Chester\'s own replies', () => {
   });
 });
 
+describe('chester.js: whose control a press is comes from the one parser of the custom id', () => {
+  afterEach(() => { jest.dontMock('../commandReply'); });
+
+  test('commandReply.componentCommand decides it: an id only that parser takes for /memory\'s goes to /memory', async () => {
+    jest.doMock('../commandReply', () => {
+      const actual = jest.requireActual('../commandReply');
+      return { ...actual, componentCommand: jest.fn((customId) => (customId === 'not-in-the-usual-layout' ? 'memory' : actual.componentCommand(customId))) };
+    });
+    load();
+    const handleComponent = jest.fn().mockResolvedValue(undefined);
+    const interaction = {
+      user: { tag: 'presser#0001', id: '700000000000000001' },
+      channel: { name: 'general' },
+      customId: 'not-in-the-usual-layout',
+      isChatInputCommand: () => false,
+      isAutocomplete: () => false,
+      isMessageComponent: () => true,
+      isButton: () => false,
+      client: { commands: new Map([['memory', { execute: jest.fn(), handleComponent }]]) },
+      reply: jest.fn().mockResolvedValue(undefined),
+      followUp: jest.fn().mockResolvedValue(undefined),
+    };
+    await handler(interaction);
+    expect(require('../commandReply').componentCommand).toHaveBeenCalledWith('not-in-the-usual-layout');
+    expect(handleComponent).toHaveBeenCalledWith(interaction);
+  });
+
+  test.each([
+    ['library:v1:pick:pdf:1', 'library'],
+    ['memory:v2:something:1', 'memory'],
+  ])('%s still goes to /%s, of whatever version', async (customId, name) => {
+    const handleComponent = jest.fn().mockResolvedValue(undefined);
+    const interaction = {
+      user: { tag: 'presser#0001', id: '700000000000000002' },
+      channel: { name: 'general' },
+      customId,
+      isChatInputCommand: () => false,
+      isAutocomplete: () => false,
+      isMessageComponent: () => true,
+      isButton: () => false,
+      client: { commands: new Map([[name, { execute: jest.fn(), handleComponent }]]) },
+      reply: jest.fn().mockResolvedValue(undefined),
+    };
+    await handler(interaction);
+    expect(handleComponent).toHaveBeenCalledWith(interaction);
+  });
+});
+
+describe('chester.js: the daily list it seeds at start-up (the development default)', () => {
+  const fsp = fs.promises;
+  const seedFile = () => path.join(scratch, 'daily_list.json');
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 60));   // the check and the write are asynchronous, and nothing says when they are done
+  const missing = () => Object.assign(new Error('ENOENT: no such file or directory'), { code: 'ENOENT' });
+  const writesOf = (spy) => spy.mock.calls.filter(([file]) => file === 'daily_list.json');
+
+  beforeEach(async () => {
+    await settle();                                      // the load in the outer beforeEach is done with its own check
+    fs.rmSync(seedFile(), { force: true });
+    out.length = 0;
+  });
+
+  test('a list that is not there is made, with flag wx, so that a file that appears first is never replaced', async () => {
+    const write = jest.spyOn(fsp, 'writeFile');
+    load();
+    await settle();
+    expect(writesOf(write)).toHaveLength(1);
+    const [, text, options] = writesOf(write)[0];
+    expect(options).toEqual({ encoding: 'utf8', flag: 'wx' });
+    expect(Object.values(JSON.parse(text))[0]).toEqual(['668868203195400234']);   // the same seed as ever (which server it names is not changed here)
+    expect(JSON.parse(fs.readFileSync(seedFile(), 'utf8'))).toEqual(JSON.parse(text));
+    expect(everythingLogged()).toContain('File daily_list.json does not exist');
+  });
+
+  test('a list that is there when the write comes (made in the meantime) is left exactly as it is, and that is not an error', async () => {
+    fs.writeFileSync(seedFile(), 'THE LIST SOMEONE ELSE MADE');
+    jest.spyOn(fsp, 'access').mockRejectedValue(missing());   // the check said "missing", the file was made before the write
+    const write = jest.spyOn(fsp, 'writeFile');
+    load();
+    await settle();
+    expect(writesOf(write)).toHaveLength(1);                   // it did try
+    expect(fs.readFileSync(seedFile(), 'utf8')).toBe('THE LIST SOMEONE ELSE MADE');
+    expect(everythingLogged()).toContain('made in the meantime');
+    expect(everythingLogged()).not.toMatch(/Error creating/);
+  });
+
+  test.each([['EACCES'], ['EBUSY'], ['EIO'], [undefined]])('a list that could not be checked (%s) is not written at all, and the log says it was left as it is', async (code) => {
+    jest.spyOn(fsp, 'access').mockRejectedValue(Object.assign(new Error(`${code}: could not look\nat ${TOKEN}`), { code }));
+    const write = jest.spyOn(fsp, 'writeFile');
+    load();
+    await settle();
+    expect(writesOf(write)).toHaveLength(0);
+    expect(everythingLogged()).toContain('could not be checked, so it is left as it is');
+    expect(everythingLogged()).not.toContain(TOKEN);           // one line only
+  });
+
+  test('a list that is there is not touched, and said to be there', async () => {
+    fs.writeFileSync(seedFile(), '{}');
+    const write = jest.spyOn(fsp, 'writeFile');
+    load();
+    await settle();
+    expect(writesOf(write)).toHaveLength(0);
+    expect(fs.readFileSync(seedFile(), 'utf8')).toBe('{}');
+    expect(everythingLogged()).toContain('File daily_list.json exists');
+  });
+
+  test('a write that fails for another reason is logged as one line', async () => {
+    jest.spyOn(fsp, 'writeFile').mockRejectedValue(Object.assign(new Error(`EROFS: read-only\nat ${TOKEN}`), { code: 'EROFS' }));
+    load();
+    await settle();
+    expect(everythingLogged()).toMatch(/Error creating daily_list\.json:\r?\nEROFS: read-only(\r?\n|$)/);
+    expect(everythingLogged()).not.toContain(TOKEN);
+  });
+});
+
 describe('chester.js: answering a mention pings nobody but the person answered', () => {
   const { Collection } = jest.requireActual('discord.js');
 

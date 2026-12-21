@@ -13,6 +13,9 @@
 //   - /forgetme says what was done as a list of points;
 //   - an entry's date is a Discord timestamp (<t:...:d>);
 //   - the memory-on note says who already in the server may still be sent the privacy message.
+// Changed in the scrub of the controls (nothing recorded in EXPECTED changed with it): memoryView gained the names
+// entryHead, firstPage and MAX_ID_INPUT (the export list at the end of this file), and a press of a control that
+// does not name a known action is answered with UNKNOWN_CONTROL, not EXPIRED (commandControls.test.js).
 // A reply with controls is recorded with them as Discord receives them (JSON).
 
 const { ChannelType, MessageFlags, PermissionFlagsBits } = require('discord.js');
@@ -2715,6 +2718,7 @@ describe('what memoryView still offers the commands', () => {
       'ADMIN_CANNOT_REMOVE', 'CANNOT_CHANGE', 'CANNOT_READ', 'CAME_FROM_YOU', 'MAX_MESSAGE_CHARS', 'NAMED_ONLY',
       'countOf', 'entryLine', 'failedText', 'fit', 'formatEntries', 'privateReply', 'refusedText',
       'entryLabel', 'pagesOf', 'pageText',   // added with the date markup and the page buttons
+      'entryHead', 'firstPage', 'MAX_ID_INPUT',   // added with the controls' scrub: one head for an entry, one pagesOf per listing, one id length
     ].sort());
   });
 

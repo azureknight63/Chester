@@ -12,8 +12,8 @@ const {
 } = require('discord.js');
 const engagement = require('../engagement');
 const policy = require('../engagementPolicy');
-const { zoneChoices } = require('../timeZones');
-const { replyPrivately, answerPrivately, dispatch, offerChoices } = require('../commandReply');
+const { zoneChoices, canonicalZone } = require('../timeZones');
+const { replyPrivately, answerPrivately, dispatch, mayManageServer, offerChoices } = require('../commandReply');
 
 const TEXT_CHANNELS = [ChannelType.GuildText, ChannelType.GuildAnnouncement];
 const MAX_TIMEZONE_LENGTH = 64;   // the longest IANA names are about 30 characters
@@ -228,14 +228,17 @@ function setGreeting(ctx) {
 function setHours(ctx) {
 	const { interaction, store, guildId } = ctx;
 	// Discord gives null for an option that was left out; the store takes undefined to mean "leave it".
-	const tz = interaction.options.getString('timezone') ?? undefined;
+	const typedZone = interaction.options.getString('timezone') ?? undefined;
+	// Stored as the zone is spelt in the list, as /daily does ("europe/london" is "Europe/London"); a name that is not a
+	// zone is passed on as it was typed, and the store refuses it in its own words.
+	const tz = typedZone === undefined ? undefined : (canonicalZone(typedZone) ?? typedZone.trim());
 	const start = interaction.options.getInteger('start') ?? undefined;
 	const end = interaction.options.getInteger('end') ?? undefined;
 	if (tz === undefined && start === undefined && end === undefined) {
 		const text = `Quiet hours: ${policy.describeQuietHours(store.getGuild(guildId).hours)}. Change them with the timezone, start and end options.`;
 		return withNotes(ctx, text);
 	}
-	const settings = store.setHours(guildId, { tz: tz?.trim(), start, end });
+	const settings = store.setHours(guildId, { tz, start, end });
 	const text = policy.hasQuietHours(settings.hours)
 		? `Done. He will stay silent from ${policy.describeQuietHours(settings.hours)} (greetings still happen).`
 		: 'Done. There are no quiet hours now: only the rate limits hold him back.';
@@ -283,7 +286,7 @@ module.exports = {
 		if (!interaction.inCachedGuild()) return replyPrivately(interaction, 'This works only inside a server.');
 		// The command is hidden from people without Manage Server, but server admins can
 		// change that in Integrations, so check again here.
-		if (!interaction.memberPermissions?.has(PermissionFlagsBits.ManageGuild)) {
+		if (!mayManageServer(interaction)) {
 			return replyPrivately(interaction, 'You need the Manage Server permission to change how Chester behaves.');
 		}
 

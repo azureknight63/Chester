@@ -192,6 +192,13 @@ async function deliver(interaction, book, wanted, extra = {}) {
 let cached = null;
 const getBooks = () => (cached || (cached = loadLibrary()));
 
+// This command deliberately keeps its OWN press and expiry state machine (the code below), apart from commandReply.js's controls:
+//   - its reply is public and the press is slow: handleComponent must deferUpdate, and claim the menu before it, ahead of an
+//     upload that can take a while, which commandReply's press wrapper (it answers by changing the message at once) does not do;
+//   - its custom ids are laid out differently: `library:v1:pick:<format>:<user id>`, with the user id LAST, where commandReply's
+//     are `<command>:v1:<action>:<user id>[:<more>]`. chester.js reads only the command name from either (commandReply.componentCommand).
+// Moving it onto commandReply's controls is a follow-up, and would change its ids, so the menus already out would be refused once.
+//
 // The menus that are open or were used, by message id: `taken` stops a double click sending the book twice,
 // `expiries` holds the timer that takes an unused menu away. Both are forgotten once a menu could no longer be used.
 const taken = new Set();

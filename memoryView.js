@@ -13,7 +13,11 @@
 const policy = require('./engagementPolicy');
 const { MAX_MESSAGE_CHARS, fit, privateReply } = require('./commandReply');
 
-const MORE_LINE_RESERVE = 60;     // room kept for the "...and N more" line, or for "Page 2 of 3."
+// Room kept in a message beside the entries: for the "...and N more" line, or for "Page 2 of 3." (what follows the lines).
+const TRAILER_RESERVE = 60;
+
+/** The longest id an admin or member may type: an id is 8 hex digits (memoryStore.ENTRY_ID_LENGTH), with room for stray spaces. */
+const MAX_ID_INPUT = 32;
 
 /**
  * The phrase for which entries a member's commands reach, to follow "that" ("everything he held that
@@ -53,31 +57,43 @@ const refusedText = (result, known = {}) => (Object.hasOwn(known, result.reason)
 const dayOf = (at) => new Date(at).toISOString().slice(0, 10);
 
 /**
- * When an entry was kept, as Discord shows a date to each reader in their own calendar and language
- * (`<t:1780315200:d>`), with the words around it as they were. Not a date: no date is shown.
+ * How an entry starts, in the one shape every place that shows one uses: its id, then in brackets its kind and
+ * the day it was kept (the day is left out where it is not known, or where `dated` is false).
+ *   - by default, for a reply: the id as code, the day as a Discord timestamp, which each reader sees in their
+ *     own calendar and language (`<t:1780315200:d>`), with the words around it as they were;
+ *   - `plain`, for where Discord shows no markup (a suggestion, a menu): the id as it is, the day as 2026-06-01.
+ * @param {{id: string, kind: string, at?: number}} e
+ * @param {{plain?: boolean, dated?: boolean}} [options]
  */
-const dateOf = (at) => (Number.isFinite(at) ? `, <t:${Math.floor(at / 1000)}:d>` : '');
+function entryHead(e, { plain = false, dated = true } = {}) {
+  const day = dated && Number.isFinite(e.at) ? `, ${plain ? dayOf(e.at) : `<t:${Math.floor(e.at / 1000)}:d>`}` : '';
+  return `${plain ? e.id : `\`${e.id}\``} (${e.kind}${day})`;
+}
 
 /** One line: `id` (kind, date) text. */
-const entryLine = (e) => `\`${e.id}\` (${e.kind}${dateOf(e.at)}) ${e.text}`;
+const entryLine = (e) => `${entryHead(e)} ${e.text}`;
 
-/** The same in plain text, for where Discord shows no markup (a suggestion, a menu): `id (kind, 2026-06-01) text`. */
-const entryLabel = (e) => `${e.id} (${e.kind}${Number.isFinite(e.at) ? `, ${dayOf(e.at)}` : ''}) ${e.text}`;
+/** The same in plain text, for the suggestions of /memory remove (Discord shows no markup there): `id (kind, 2026-06-01) text`. */
+const entryLabel = (e) => `${entryHead(e, { plain: true })} ${e.text}`;
 
 /**
  * Entries as a list for a reply: as many whole entries as fit (leaving `reserve` characters for
  * whatever the caller adds after it), then how many were left out. The text of an entry is
- * already one plain line (see memoryStore), so it cannot break the list.
+ * already one plain line (see memoryStore), so it cannot break the list. `shown` is the entries that
+ * are in the text, newest first as they were given: what a menu to pick one of them must offer.
  * @param {{id: string, kind: string, text: string, at: number}[]} entries
  * @param {{reserve?: number}} [options]
- * @returns {string}
+ * @returns {{ shown: object[], text: string }}
  */
-function formatEntries(entries, { reserve = 0 } = {}) {
-  const [first = []] = pagesOf(entries, { reserve });
-  const lines = first.map(entryLine);
-  if (lines.length < entries.length) lines.push(`...and ${entries.length - lines.length} more not shown here.`);
-  return lines.join('\n');
+function firstPage(entries, { reserve = 0 } = {}) {
+  const [shown] = pagesOf(entries, { reserve });
+  const lines = shown.map(entryLine);
+  if (shown.length < entries.length) lines.push(`...and ${entries.length - shown.length} more not shown here.`);
+  return { shown, text: lines.join('\n') };
 }
+
+/** The text of firstPage, for a caller that needs nothing else. */
+const formatEntries = (entries, options) => firstPage(entries, options).text;
 
 /**
  * Entries cut into pages that each fit in a reply with `reserve` characters to spare and room for a
@@ -87,7 +103,7 @@ function formatEntries(entries, { reserve = 0 } = {}) {
  * @returns {object[][]} at least one page (an empty one when there are no entries)
  */
 function pagesOf(entries, { reserve = 0 } = {}) {
-  const budget = MAX_MESSAGE_CHARS - reserve - MORE_LINE_RESERVE;
+  const budget = MAX_MESSAGE_CHARS - reserve - TRAILER_RESERVE;
   const pages = [[]];
   let used = 0;
   for (const entry of entries) {
@@ -104,6 +120,9 @@ function pagesOf(entries, { reserve = 0 } = {}) {
   return pages;
 }
 
+/** `page` (counted from 0, however it came: a number, a text, nothing) brought within the `pages` there are. */
+const clampPage = (page, pages) => Math.min(Math.max(0, Math.trunc(Number(page) || 0)), pages - 1);
+
 /**
  * One page of entries as a reply's text: the lines, then "Page 2 of 3." when there is more than one.
  * `page` is counted from 0 and brought within range (the list may have shrunk since it was shown).
@@ -111,7 +130,7 @@ function pagesOf(entries, { reserve = 0 } = {}) {
  */
 function pageText(entries, page, { reserve = 0 } = {}) {
   const pages = pagesOf(entries, { reserve });
-  const at = Math.min(Math.max(0, Math.trunc(Number(page) || 0)), pages.length - 1);
+  const at = clampPage(page, pages.length);
   const lines = pages[at].map(entryLine);
   if (pages.length > 1) lines.push(`Page ${at + 1} of ${pages.length}.`);
   return { text: lines.join('\n'), page: at, pages: pages.length };
@@ -124,6 +143,7 @@ const countOf = (n, noun) => policy.plural(n, noun, PLURALS[noun]);
 
 module.exports = {
   MAX_MESSAGE_CHARS,
+  MAX_ID_INPUT,
   CAME_FROM_YOU,
   NAMED_ONLY,
   CANNOT_READ,
@@ -133,8 +153,10 @@ module.exports = {
   privateReply,
   failedText,
   refusedText,
+  entryHead,
   entryLine,
   entryLabel,
+  firstPage,
   formatEntries,
   pagesOf,
   pageText,
