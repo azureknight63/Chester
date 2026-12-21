@@ -14,7 +14,7 @@ const { MessageFlags } = require('discord.js');
 const policy = require('./engagementPolicy');
 const judge = require('./engagementJudge');
 const { isStarterChannel, lastActivityAt } = require('./engagementChannel');
-const { STARTER_SHORTLIST, DAY_MS } = require('./engagementLimits');
+const { STARTER_SHORTLIST, STARTER_RETRY_MS, DAY_MS } = require('./engagementLimits');
 
 /** The library's quote file (`require` keeps it after the first read). */
 const loadLibrary = () => require('./quote_library.json');
@@ -34,6 +34,15 @@ function pickQuotes(library, count, random) {
 }
 
 /**
+ * How long a channel waits before another starter is tried there, after its starter failed to post
+ * `failures` times in a row: ten minutes, twice as long after each further failure, and never
+ * longer than `ceilingMs`, the pause a look that chose silence has. A failed post is not a choice of
+ * his, so it is not held back as long as one; but each try costs a model call, so it does not go on
+ * at the same pace either.
+ */
+const retryAfterFailedPost = (failures, ceilingMs) => Math.min(STARTER_RETRY_MS * 2 ** (failures - 1), ceilingMs);
+
+/**
  * @param {object}   ctx
  * @param {object}   ctx.client     discord.js Client
  * @param {object}   ctx.store      engagement.js store (settings and opt-outs)
@@ -50,7 +59,7 @@ function pickQuotes(library, count, random) {
  */
 function createStarters(ctx, { mayStartIn, actionFailed }) {
   const { client, store, governor, quotes, random, now, log } = ctx;
-  const { blockedUntil, starterNextAt, starterLookedAt, starterLooks } = ctx.state;
+  const { blockedUntil, starterNextAt, starterLookedAt, starterLooks, starterFailures } = ctx.state;
 
   /** How many times in the last 24 hours he has asked the model about a starter in this server. */
   const looksToday = (guildId, t) => (starterLooks.get(String(guildId)) ?? []).filter((at) => t - at < DAY_MS).length;
@@ -103,9 +112,14 @@ function createStarters(ctx, { mayStartIn, actionFailed }) {
         flags: MessageFlags.SuppressEmbeds,
       });
     } catch (err) {
-      actionFailed(watchedId, err, now());
-      return 'post-failed';   // not counted, and not tried again before starterNextAt (set when this look began)
+      const failedAt = now();
+      actionFailed(watchedId, err, failedAt);   // said once an hour, and a refusal also leaves the channel alone for an hour
+      const failures = (starterFailures.get(watchedId) ?? 0) + 1;
+      starterFailures.set(watchedId, failures);
+      starterNextAt.set(watchedId, failedAt + retryAfterFailedPost(failures, silenceMs));   // sooner than the pause this look began with
+      return 'post-failed';   // not counted against the caps: nothing was posted
     }
+    starterFailures.delete(watchedId);   // the post went out: the next failure is a first one again, and the long pause set when this look began holds
     governor.record('start', { guildId, channelId: watchedId }, now());   // outside the try: the post happened, and a count that fails must not read as a failed post
     log.log(`[Engagement] Channel ${watchedId}: a conversation-starter.`);
     return 'started';
@@ -114,4 +128,4 @@ function createStarters(ctx, { mayStartIn, actionFailed }) {
   return { nextStarter, noteStarterLook, shortlist, postStarter };
 }
 
-module.exports = { createStarters, pickQuotes, loadLibrary };
+module.exports = { createStarters, pickQuotes, loadLibrary, retryAfterFailedPost };

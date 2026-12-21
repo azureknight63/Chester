@@ -212,7 +212,8 @@ const channelModule = require('../engagementChannel');
 const { createRunnerState } = require('../engagementRunnerState');
 const { createOutcomes } = require('../engagementOutcomes');
 const { createWatcher } = require('../engagementWatch');
-const { createStarters, pickQuotes } = require('../engagementStarter');
+const { createStarters, pickQuotes, retryAfterFailedPost } = require('../engagementStarter');
+const chatContext = require('../chatContext');
 const { createReader } = require('../engagementReader');
 const { createAccess } = require('../engagementAccess');
 
@@ -387,8 +388,8 @@ describe('the sayings a starter look is shown', () => {
 });
 
 describe('the pieces of the runner share the one memory they are handed', () => {
-  const MEMORY = ['backoff', 'blockedUntil', 'channels', 'complain', 'starterLookedAt', 'starterLooks', 'starterNextAt'];
-  const MAPS = ['blockedUntil', 'channels', 'starterLookedAt', 'starterLooks', 'starterNextAt'];
+  const MEMORY = ['backoff', 'blockedUntil', 'channels', 'complain', 'starterFailures', 'starterLookedAt', 'starterLooks', 'starterNextAt'];
+  const MAPS = ['blockedUntil', 'channels', 'starterFailures', 'starterLookedAt', 'starterLooks', 'starterNextAt'];
 
   test('every runner is made its own memory, with all that the pieces use', () => {
     const a = createRunnerState({ log: quiet() });
@@ -442,6 +443,7 @@ describe('the pieces of the runner share the one memory they are handed', () => 
     state.blockedUntil.set('400000000000000004', NOON + 1);
     state.starterNextAt.set('400000000000000005', NOON - 1);
     state.starterNextAt.set('400000000000000006', NOON + 1);
+    state.starterFailures.set('400000000000000006', 2);
     const watcher = createWatcher({ client: { channels: { cache: new Map() } }, store, governor: new policy.Governor(), enabled: () => true, now: () => NOON, log: quiet(), state }, { abilities: jest.fn() });
 
     watcher.forgetStale(NOON);
@@ -454,6 +456,70 @@ describe('the pieces of the runner share the one memory they are handed', () => 
     expect(store.getGuild(GUILD_ID).channels).toEqual([]);   // and it came off the server's list
     watcher.onChannelDeleted({ id: '400000000000000006' });
     expect(state.starterNextAt.size).toBe(0);
+    expect(state.starterFailures.size).toBe(0);   // a channel that is gone takes its run of failed starters with it
+  });
+
+  describe('a starter that fails to post', () => {
+    const silenceMs = policy.rulesFor('lively').starterSilenceMs;
+    const saying = (i) => `## \u201cSaying number ${i}.\u201d\n\u2013 Source ${i}`;
+
+    test('waits ten minutes after the first failure, twice as long after each further one, and never longer than the pause after any other look', () => {
+      const waits = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((failures) => retryAfterFailedPost(failures, silenceMs));
+      expect(waits.slice(0, 6)).toEqual([10, 20, 40, 80, 160, 320].map((minutes) => minutes * MINUTE));
+      expect(waits.slice(6)).toEqual([silenceMs, silenceMs, silenceMs, silenceMs]);
+      expect(retryAfterFailedPost(1, silenceMs)).toBe(limits.STARTER_RETRY_MS);
+      expect(retryAfterFailedPost(1000, silenceMs)).toBe(silenceMs);
+      expect(retryAfterFailedPost(1, 5 * MINUTE)).toBe(5 * MINUTE);
+    });
+
+    test('writes its wait and its run of failures to the memory it was handed, and a post that goes out ends the run', async () => {
+      const state = createRunnerState({ log: quiet() });
+      const governor = { record: jest.fn() };
+      const channel = { send: jest.fn(async () => { throw new Error('socket hang up'); }), lastMessageId: snowflakeAt(NOON - 7 * HOUR) };
+      const ctx = { client: {}, store: {}, governor, quotes: null, random: () => 0, now: () => NOON, log: quiet(), state };
+      const { postStarter } = createStarters(ctx, { mayStartIn: () => true, actionFailed: jest.fn(() => true) });
+      const look = { guildId: GUILD_ID, watchedId: '400000000000000001', channel, silenceMs, saying: saying(1), rawQuestion: 'Which of these appeals to you?', book: chatContext.newNameBook({ canFetch: false }), botId: BOT_ID };
+
+      expect(await postStarter(look)).toBe('post-failed');
+      expect(state.starterFailures.get(look.watchedId)).toBe(1);
+      expect(state.starterNextAt.get(look.watchedId)).toBe(NOON + 10 * MINUTE);
+      expect(await postStarter(look)).toBe('post-failed');
+      expect(state.starterFailures.get(look.watchedId)).toBe(2);
+      expect(state.starterNextAt.get(look.watchedId)).toBe(NOON + 20 * MINUTE);
+      expect(governor.record).not.toHaveBeenCalled();   // nothing was posted, so nothing is counted
+
+      channel.send = jest.fn(async () => ({}));
+      expect(await postStarter(look)).toBe('started');
+      expect(state.starterFailures.has(look.watchedId)).toBe(false);
+      expect(governor.record).toHaveBeenCalledTimes(1);
+      expect(governor.record).toHaveBeenCalledWith('start', { guildId: GUILD_ID, channelId: look.watchedId }, NOON);
+    });
+
+    test('each channel has a run of failures of its own: one that keeps failing does not slow another one down', async () => {
+      const state = createRunnerState({ log: quiet() });
+      const channel = { send: jest.fn(async () => { throw new Error('socket hang up'); }), lastMessageId: snowflakeAt(NOON - 7 * HOUR) };
+      const ctx = { client: {}, store: {}, governor: { record: jest.fn() }, quotes: null, random: () => 0, now: () => NOON, log: quiet(), state };
+      const { postStarter } = createStarters(ctx, { mayStartIn: () => true, actionFailed: jest.fn(() => true) });
+      const look = (watchedId) => ({ guildId: GUILD_ID, watchedId, channel, silenceMs, saying: saying(1), rawQuestion: 'Which of these appeals to you?', book: chatContext.newNameBook({ canFetch: false }), botId: BOT_ID });
+      await postStarter(look('400000000000000001'));
+      await postStarter(look('400000000000000001'));
+      await postStarter(look('400000000000000001'));
+      await postStarter(look('400000000000000002'));
+      expect(state.starterNextAt.get('400000000000000001')).toBe(NOON + 40 * MINUTE);
+      expect(state.starterNextAt.get('400000000000000002')).toBe(NOON + 10 * MINUTE);
+    });
+
+    test('is not retried by a look that did not try to post: the channel waking up, or a question not fit to post, change nothing', async () => {
+      const state = createRunnerState({ log: quiet() });
+      const channel = { send: jest.fn(), lastMessageId: snowflakeAt(NOON - 5 * MINUTE) };   // somebody spoke since
+      const ctx = { client: {}, store: {}, governor: { record: jest.fn() }, quotes: null, random: () => 0, now: () => NOON, log: quiet(), state };
+      const { postStarter } = createStarters(ctx, { mayStartIn: () => true, actionFailed: jest.fn() });
+      const look = { guildId: GUILD_ID, watchedId: '400000000000000001', channel, silenceMs, saying: saying(1), rawQuestion: 'Which of these appeals to you?', book: chatContext.newNameBook({ canFetch: false }), botId: BOT_ID };
+      expect(await postStarter(look)).toBe('said-nothing');
+      expect(channel.send).not.toHaveBeenCalled();
+      expect(state.starterFailures.size).toBe(0);
+      expect(state.starterNextAt.size).toBe(0);
+    });
   });
 
   test('the starter looks a server has had are written to the memory it was handed, and counted for 24 hours', () => {

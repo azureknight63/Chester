@@ -55,8 +55,13 @@
  *     fails is not counted, is complained about in the log (once an hour for the same channel and
  *     code; a message that was merely deleted, or that will not take a reaction, is skipped
  *     silently), and ends the look with its own word, 'post-failed', which tells it from a look
- *     where he chose to say nothing ('said-nothing'). It is not tried again: the channel's pause
- *     began with the look, and its messages count as seen (a starter waits as long as after any other look).
+ *     where he chose to say nothing ('said-nothing'). A reaction or a reply is not tried again: the
+ *     channel's pause began with the look, and its messages count as seen. A starter is: after ten
+ *     minutes, and after each further failure in a row twice as long (twenty, forty, ... up to the
+ *     pause after any other starter look), until one goes out. A refusal of the channel (a missing
+ *     permission) still leaves it alone for an hour first. Each try is a model call, so it also
+ *     counts against the server's looks for the day, and nothing is counted against the caps (the
+ *     one starter in three days among them) until Discord has accepted a post.
  *   - Private threads, and threads that are locked or archived, are left alone: an administrator
  *     who listed a channel did not mean its private conversations.
  *   - At the "lively" level a listed channel that has been silent for hours may get a

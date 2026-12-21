@@ -30,7 +30,7 @@ const { SETTLE_MS, SETTLE_LIMIT_MS, MAX_TARGET_AGE_MS, IDLE_FORGET_MS } = requir
  */
 function createWatcher(ctx, { abilities }) {
   const { client, store, governor, enabled, now, log } = ctx;
-  const { channels, blockedUntil, starterNextAt } = ctx.state;
+  const { channels, blockedUntil, starterNextAt, starterFailures } = ctx.state;
 
   // -- noticing activity ------------------------------------------------------
 
@@ -68,6 +68,7 @@ function createWatcher(ctx, { abilities }) {
     channels.delete(id);
     blockedUntil.delete(id);
     starterNextAt.delete(id);
+    starterFailures.delete(id);
     if (!channel?.guildId || !id) return;
     try {
       store.removeChannel(channel.guildId, id);   // a thread is not on any list: that changes nothing

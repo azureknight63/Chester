@@ -15,7 +15,7 @@ const { createBackoff } = require('./engagementBackoff');
 /**
  * @param {object} options
  * @param {object} options.log   console-like: warn (for the complaints)
- * @returns {{channels: Map, blockedUntil: Map, starterNextAt: Map, starterLookedAt: Map, starterLooks: Map, complain: Function, backoff: object}}
+ * @returns {{channels: Map, blockedUntil: Map, starterNextAt: Map, starterLookedAt: Map, starterLooks: Map, starterFailures: Map, complain: Function, backoff: object}}
  */
 function createRunnerState({ log }) {
   return {
@@ -40,6 +40,7 @@ function createRunnerState({ log }) {
     // Both of these are bounded by the allowlists: a number for each channel ever listed, and for each server a list that is cut to the last 24 hours whenever it is added to.
     starterLookedAt: new Map(),   // channel id -> when he last looked at it for a starter: the channels of a server take turns, longest wait first
     starterLooks: new Map(),   // server id -> when he asked the model about a starter in the last 24 hours (a budget)
+    starterFailures: new Map(),   // channel id -> how many starters in a row he failed to post there; a post that went out starts the count over
     complain: createComplainer({ log }),   // a warning, but the same one (by key) only once an hour
     backoff: createBackoff(),
   };
