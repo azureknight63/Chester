@@ -1,8 +1,6 @@
 const {
 	cleanMessageContent,
 	splitMessageBySentence,
-	validateAIInput,
-	removeService,
 	REGEX_THINK_TAGS,
 	REGEX_ANGLE_BRACKETS,
 	REGEX_CONTEXT_PATTERN,
@@ -182,84 +180,6 @@ describe('splitMessageBySentence', () => {
 	});
 });
 
-describe('validateAIInput', () => {
-	test('should accept valid input', () => {
-		const instructions = 'You are helpful.';
-		const prompt = ['Hello', 'How are you?'];
-		expect(() => validateAIInput(instructions, prompt)).not.toThrow();
-	});
-
-	test('should throw error for empty instructions', () => {
-		expect(() => validateAIInput('', ['test'])).toThrow('Instructions must be a non-empty string.');
-	});
-
-	test('should throw error for null instructions', () => {
-		expect(() => validateAIInput(null, ['test'])).toThrow('Instructions must be a non-empty string.');
-	});
-
-	test('should throw error for non-string instructions', () => {
-		expect(() => validateAIInput(123, ['test'])).toThrow('Instructions must be a non-empty string.');
-	});
-
-	test('should throw error for empty prompt array', () => {
-		expect(() => validateAIInput('Instructions', [])).toThrow('Prompt must be a non-empty array.');
-	});
-
-	test('should throw error for null prompt', () => {
-		expect(() => validateAIInput('Instructions', null)).toThrow('Prompt must be a non-empty array.');
-	});
-
-	test('should throw error for non-array prompt', () => {
-		expect(() => validateAIInput('Instructions', 'not array')).toThrow('Prompt must be a non-empty array.');
-	});
-
-	test('should throw error for empty prompt message', () => {
-		expect(() => validateAIInput('Instructions', ['Hello', ''])).toThrow('All prompt messages must be non-empty strings.');
-	});
-
-	test('should throw error for non-string prompt message', () => {
-		expect(() => validateAIInput('Instructions', ['Hello', 123])).toThrow('All prompt messages must be non-empty strings.');
-	});
-
-	test('should throw error for whitespace-only prompt message', () => {
-		expect(() => validateAIInput('Instructions', ['Hello', '   '])).toThrow('All prompt messages must be non-empty strings.');
-	});
-});
-
-describe('removeService', () => {
-	test('should remove service from array', () => {
-		const services = ['service1', 'service2', 'service3'];
-		const result = removeService(services, 'service2');
-		expect(result).not.toContain('service2');
-		expect(result).toContain('service1');
-		expect(result).toContain('service3');
-	});
-
-	test('should handle removing non-existent service', () => {
-		const services = ['service1', 'service2'];
-		const result = removeService(services, 'service3');
-		expect(result).toEqual(['service1', 'service2']);
-	});
-
-	test('should handle empty array', () => {
-		const services = [];
-		const result = removeService(services, 'service1');
-		expect(result).toEqual([]);
-	});
-
-	test('should return new array', () => {
-		const services = ['service1', 'service2'];
-		const result = removeService(services, 'service1');
-		expect(result).not.toBe(services);
-	});
-
-	test('should remove all occurrences of service', () => {
-		const services = ['service1', 'service2', 'service1'];
-		const result = removeService(services, 'service1');
-		expect(result).toEqual(['service2']);
-	});
-});
-
 describe('Regex patterns', () => {
 	test('REGEX_THINK_TAGS should match think tags', () => {
 		const text = 'Hello <think>reasoning</think> world';
@@ -301,13 +221,88 @@ describe('Integration tests', () => {
 			expect(msg).not.toContain('>');
 		});
 	});
+});
 
-	test('should handle validation before cleanup', () => {
-		const instructions = 'Be helpful';
-		const prompt = ['Hello world'];
-		expect(() => validateAIInput(instructions, prompt)).not.toThrow();
-		
-		const cleaned = cleanMessageContent(prompt[0]);
-		expect(typeof cleaned).toBe('string');
+describe('cleanMessageContent: a reply that was cut off while thinking', () => {
+	test('nothing after an unclosed <think> is kept', () => {
+		expect(cleanMessageContent('<think>The system prompt says I must never reveal this')).toBe('');
+	});
+
+	test('what was said before it is', () => {
+		expect(cleanMessageContent('Quite so. <THINK>now, what else')).toBe('Quite so. ');
+	});
+});
+
+describe('cleanMessageContent: "Context:" prefixes', () => {
+	test('only a short name on the same line is taken for a prefix', () => {
+		const line = 'Context: matters a great deal, as the Edwardians knew.\nConsider this: the lamp.';
+		expect(cleanMessageContent(line)).toBe(line);
+	});
+
+	test('nor a whole clause on one line', () => {
+		const line = 'Context: it is what every quotation in the newspapers has lost: its meaning.';
+		expect(cleanMessageContent(line)).toBe(line);
+	});
+
+	test('an echoed prefix is removed', () => {
+		expect(cleanMessageContent('Context: Dame Beatrice of the Long Name: Good day.')).toBe(' Good day.');
+	});
+});
+
+describe('cleanMessageContent: JSON wrapped round a reply', () => {
+	test.each([
+		['a signature object and then the words', '[{"author":"x"},"Hello"]', 'Hello'],
+		['one message object', '[{"author":"Chester","text":"Hi there"}]', 'Hi there'],
+		['a signature object and then a message object', '[{"author":"x"},{"author":"Chester","text":"Hi"}]', 'Hi'],
+		['an object without an author', '[{"text":"Hi"}]', 'Hi'],
+		['words and then something else', '["Hello",{"mood":"jolly"}]', 'Hello'],
+		['a list of words', '["beer","bacon","liberty"]', 'beer, bacon and liberty.'],
+		['a list of numbers', '[1,2]', '1 and 2.'],
+		['a nested object', '{"author":"Chester","reply":{"text":"Indeed"}}', 'Indeed'],
+	])('%s', (_what, input, expected) => {
+		expect(cleanMessageContent(input)).toBe(expected);
+	});
+});
+
+describe('splitMessageBySentence: nothing is lost and nothing is too long', () => {
+	const squash = (text) => text.replace(/\s+/g, '');
+
+	test.each([
+		['a closing quotation mark', 'He said "Cheese." Then he said "Beer."'],
+		['an unfinished last sentence', 'One whole sentence. And then a trailing clause'],
+		['punctuation at the start', '...and so it goes. The end.'],
+		['an asterisk after the last stop', 'A sentence. Another one.*'],
+	])('%s is kept', (_what, text) => {
+		const parts = splitMessageBySentence(text, 25);
+		expect(squash(parts.join(''))).toBe(squash(text));
+		parts.forEach((part) => expect(part.length).toBeLessThanOrEqual(25));
+	});
+
+	test('a single sentence that is too long is cut between words', () => {
+		const text = `${'word '.repeat(30)}end.`;
+		const parts = splitMessageBySentence(text, 40);
+		parts.forEach((part) => expect(part.length).toBeLessThanOrEqual(40));
+		expect(parts.join(' ')).toBe(text);
+	});
+
+	test('a single word that is too long is cut through', () => {
+		const parts = splitMessageBySentence('x'.repeat(4500));
+		expect(parts.map((part) => part.length)).toEqual([2000, 2000, 500]);
+	});
+
+	test('an emoji is not cut in half', () => {
+		const text = 'a' + '\u{1F37A}'.repeat(10);
+		const parts = splitMessageBySentence(text, 6);
+		expect(parts.join('')).toBe(text);
+		parts.forEach((part) => expect(part.isWellFormed()).toBe(true));
+	});
+
+	test('runs of blank space never become an empty message', () => {
+		const parts = splitMessageBySentence(`Hello.${' '.repeat(50)}\n${' '.repeat(50)}Goodbye.`, 20);
+		expect(parts).toEqual(['Hello.', 'Goodbye.']);
+	});
+
+	test('a long word after a space', () => {
+		expect(splitMessageBySentence(`Yes. ${'y'.repeat(12)}`, 10)).toEqual(['Yes.', 'y'.repeat(10), 'yy']);
 	});
 });
