@@ -78,6 +78,21 @@ describe('promptSelector', () => {
         expect(prompt).toBe(FALLBACK_PROMPT);
     });
 
+    test.each([
+        ['has no list', {}],
+        ['has an empty list', { character_reinforcement_prompts: [] }],
+        ['has an entry with no prompt text', { character_reinforcement_prompts: [{ id: 1 }] }],
+    ])('says so in the log when prompts.json %s', (_, config) => {
+        jest.doMock('../prompts.json', () => config);
+        const errors = jest.spyOn(console, 'error').mockImplementation(() => { });
+
+        const { getRandomPrompt, FALLBACK_PROMPT } = require('../promptSelector');
+
+        expect(getRandomPrompt()).toBe(FALLBACK_PROMPT);
+        expect(errors).toHaveBeenCalledWith(expect.stringContaining('[promptSelector]'));
+        errors.mockRestore();
+    });
+
     test('calls Math.random to select a prompt', () => {
         jest.mock('../prompts.json', () => ({
             character_reinforcement_prompts: [

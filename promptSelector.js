@@ -2,10 +2,9 @@ const FALLBACK_PROMPT = "You are G.K. Chesterton. Speak as he would.";
 
 function loadPrompts() {
     try {
-        const promptsConfig = require('./prompts.json');
-        if (promptsConfig && Array.isArray(promptsConfig.character_reinforcement_prompts)) {
-            return promptsConfig.character_reinforcement_prompts;
-        }
+        const prompts = require('./prompts.json')?.character_reinforcement_prompts;
+        if (Array.isArray(prompts) && prompts.length > 0) return prompts;
+        console.error('[promptSelector] prompts.json has no character_reinforcement_prompts; using the one-line fallback persona.');
     } catch (e) {
         console.error('[promptSelector] Failed to load prompts.json:', e.message);
     }
@@ -29,6 +28,7 @@ function getRandomPrompt() {
         if (selected && typeof selected.prompt === 'string') {
             return selected.prompt;
         }
+        console.error(`[promptSelector] Entry ${randomIndex} of prompts.json has no prompt text; using the fallback persona.`);
     }
     return FALLBACK_PROMPT;
 }
