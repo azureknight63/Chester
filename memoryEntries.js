@@ -19,14 +19,14 @@
 const engagement = require('./engagement');
 const {
   KIND, KINDS, ADMIN_KINDS, LIMITS, REASONS, MAX_ID_ATTEMPTS,
-  isLive, isValidAbout, cleanEntryText,
+  isLive, isValidAbout, cleanEntryText, cleanTopics,
 } = require('./memoryRules');
 const { commitEverywhere } = require('./memoryFiles');
 
 /** The most of each kind that a server keeps; for a fact, the most about one member. */
 const KEPT = Object.freeze({ [KIND.NOTE]: LIMITS.notes, [KIND.SUMMARY]: LIMITS.summaries, [KIND.FACT]: LIMITS.factsPerMember });
 
-const copy = (e) => ({ ...e, about: [...e.about] });
+const copy = (e) => ({ ...e, about: [...e.about], ...(e.topics && { topics: [...e.topics] }) });
 const involves = (e, userId) => e.about.includes(userId);
 const byAge = (a, b) => a.at - b.at;    // the oldest first (entries written in the same millisecond keep the order they were written in)
 /** The newest first, and of two written in the same millisecond the later one first. */
@@ -95,11 +95,11 @@ function createEntries({ files, gate, now, isOptedOut, makeId, forgetNotice }) {
      * fact that is not about exactly one person. An entry identical to one already held only renews it.
      *
      * @param {string} guildId
-     * @param {{kind: string, text: string, about: string[], channel?: string}} entry  `about`: everyone whose words went into it;
-     *   `channel`: where the conversation was, if it came from one
+     * @param {{kind: string, text: string, about: string[], channel?: string, topics?: string[]}} entry  `about`: everyone whose words
+     *   went into it; `channel`: where the conversation was, if it came from one; `topics`: words for finding it again (see cleanTopics)
      * @returns {{ok: true, entry: import('./memoryRules').MemoryEntry, renewed: boolean} | {ok: false, reason: 'off'|'opted-out'|'invalid'|'unavailable'}}
      */
-    add(guildId, { kind, text, about, channel } = {}) {
+    add(guildId, { kind, text, about, channel, topics } = {}) {
       const id = String(guildId);
       if (!engagement.isSnowflake(id) || !KINDS.includes(kind) || !Array.isArray(about)) return { ok: false, reason: REASONS.INVALID };
       if (channel !== undefined && !engagement.isSnowflake(channel)) return { ok: false, reason: REASONS.INVALID };
@@ -110,14 +110,19 @@ function createEntries({ files, gate, now, isOptedOut, makeId, forgetNotice }) {
       if (people.some((person) => isOptedOut(person))) return { ok: false, reason: REASONS.OPTED_OUT };
       const clean = cleanEntryText(text, kind);
       if (!clean) return { ok: false, reason: REASONS.INVALID };
+      const words = cleanTopics(topics);
       const result = commit(id, (data) => {
         if (!data.on) return { ok: false, reason: REASONS.OFF };
         const held = data.entries.find((e) => sameEntry(e, kind, clean, people, channel));
         if (held) {
           held.at = now();
+          if (words.length) held.topics = words;
           return { ok: true, entry: copy(held), renewed: true };
         }
-        const entry = { id: newId(data), kind, text: clean, about: people, at: now(), ...(channel === undefined ? {} : { channel }) };
+        const entry = {
+          id: newId(data), kind, text: clean, about: people, at: now(),
+          ...(channel === undefined ? {} : { channel }), ...(words.length ? { topics: words } : {}),
+        };
         data.entries.push(entry);
         dropOldest(data, (e) => e.kind === kind && (kind !== KIND.FACT || involves(e, people[0])), KEPT[kind]);
         dropOldest(data, () => true, LIMITS.entriesPerServer);

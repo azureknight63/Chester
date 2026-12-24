@@ -47,9 +47,34 @@ beforeEach(() => {
   mem.setOn(G, true);
 });
 
-const keep = (kind, text, about, from = OPEN) => { clock += 1000; expect(mem.add(G, { kind, text, about, channel: from }).ok).toBe(true); };
-const note = (over = {}) => recallNote({ guild, channelId: OPEN, userId: ALEX, callerName: 'Alex', memory: mem, ...over });
+const keep = (kind, text, about, from = OPEN, topics) => { clock += 1000; expect(mem.add(G, { kind, text, about, channel: from, topics }).ok).toBe(true); };
+// Unless a test says otherwise the message asks what he remembers, so that relevance leaves nothing out.
+const note = (over = {}) => recallNote({ guild, channelId: OPEN, userId: ALEX, callerName: 'Alex', message: 'What do you remember?', memory: mem, ...over });
 const lines = (over) => note(over).split('\n').slice(1);
+
+describe('only what bears on the message is put in front of the model', () => {
+  beforeEach(() => {
+    keep('fact', 'Is learning the cello.', [ALEX], OPEN, ['cello', 'music', 'practice']);
+    keep('note', 'Chess on Fridays.', [BEA]);
+    keep('summary', 'They talked about Dickens.', [BEA]);
+  });
+
+  test('a message about none of it gets no notes at all', () => {
+    expect(note({ message: 'check 4' })).toBe('');
+    expect(note({ message: '' })).toBe('');
+    expect(note({ message: undefined })).toBe('');
+  });
+
+  test('a message about one of them gets that one', () => {
+    expect(lines({ message: 'any advice for my music practice?' })).toEqual(['- About Alex: Is learning the cello.']);
+    expect(lines({ message: 'is anyone free on Friday?' })).toEqual(['- About this server: Chess on Fridays.']);
+  });
+
+  test('entries that do not bear on it take none of the eight places', () => {
+    for (let i = 0; i < 20; i++) keep('summary', `Gossip ${i}.`, [BEA]);
+    expect(lines({ message: 'shall we read some Dickens?' })).toEqual(['- A conversation on 2026-12-20: They talked about Dickens.']);
+  });
+});
 
 test('nothing held gives nothing at all, and so does a direct message or memory switched off', () => {
   expect(note()).toBe('');
@@ -143,6 +168,58 @@ describe('a channel somebody is shut out of is not open', () => {
 
   test('being unable to connect does not close a text channel', () => {
     expect(isOpenToAll(roomFor({ permissionOverwrites: deny(PermissionFlagsBits.Connect) }), OPEN)).toBe(true);
+  });
+});
+
+describe('the topic words on an entry', () => {
+  const OTHERS = { kind: 'note', text: 'Chess on Fridays.', about: [BEA], channel: OPEN };
+
+  test('are kept as single lower-case words, without numbers or addresses, at most fifteen', () => {
+    const many = Array.from({ length: 30 }, (_, i) => `word${'a'.repeat(i + 1)}`.slice(0, 30));
+    const result = mem.add(G, { ...OTHERS, topics: ['Board', ' games ', 'board', 'two words', 'a', '07700900123', 'a@b.example', 7, null, ...many] });
+    expect(result.entry.topics.slice(0, 2)).toEqual(['board', 'games']);
+    expect(result.entry.topics).toHaveLength(15);
+    expect(result.entry.topics.join(' ')).not.toMatch(/07700|@|two/);
+  });
+
+  test.each([['none', undefined], ['not a list', 'games'], ['nothing usable', ['1', '@']]])('%s: the entry is kept without any', (_what, topics) => {
+    expect(mem.add(G, { ...OTHERS, topics }).entry).not.toHaveProperty('topics');
+  });
+
+  test('are replaced when the same entry is written again with new ones, and only then', () => {
+    mem.add(G, { ...OTHERS, topics: ['board'] });
+    mem.add(G, OTHERS);
+    expect(mem.list(G)[0].topics).toEqual(['board']);
+    mem.add(G, { ...OTHERS, topics: ['pawns'] });
+    expect(mem.list(G)[0].topics).toEqual(['pawns']);
+  });
+
+  test('cannot be changed through the copy a caller is given', () => {
+    mem.add(G, { ...OTHERS, topics: ['board'] });
+    mem.list(G)[0].topics.push('cheese');
+    expect(mem.list(G)[0].topics).toEqual(['board']);
+  });
+
+  test('survive a restart, and an entry whose saved ones were never written by `add` is not read', () => {
+    const fs = require('fs');
+    const path = require('path');
+    const dir = fs.mkdtempSync(path.join(require('os').tmpdir(), 'chester-topics-'));
+    try {
+      const make = () => createMemory({ dir, log: { warn() {}, error() {} }, gate: () => true, isOptedOut: () => false });
+      const first = make();
+      first.setOn(G, true);
+      first.add(G, { ...OTHERS, topics: ['board'] });
+      expect(make().list(G)[0].topics).toEqual(['board']);
+      const file = path.join(dir, `${G}.json`);
+      const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+      for (const topics of [['Two Words'], 'board', [], ['board', 'board']]) {
+        saved.entries[0].topics = topics;
+        fs.writeFileSync(file, JSON.stringify(saved));
+        expect(make().list(G)).toEqual([]);
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

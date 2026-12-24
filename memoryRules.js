@@ -30,6 +30,8 @@ const MAX_ID_ATTEMPTS = 10;
 const ID_BYTES = 4;
 const ENTRY_ID_LENGTH = ID_BYTES * 2;        // an entry's id is this many hex digits
 const ENTRY_ID = new RegExp(`^[0-9a-f]{${ENTRY_ID_LENGTH}}$`);
+const MAX_TOPICS = 15;                       // topic words kept with one entry
+const TOPIC = /^\p{L}[\p{L}'-]{1,28}\p{L}$/u;   // a single word of 3 to 30 letters
 
 /** The kinds of entry, by name (use these, not the words: a misspelt word is a silently wrong comparison). */
 const KIND = Object.freeze({ NOTE: 'note', FACT: 'fact', SUMMARY: 'summary' });
@@ -75,6 +77,7 @@ const UNAVAILABLE = Object.freeze({ ok: false, reason: REASONS.UNAVAILABLE });
  * @property {string[]} about
  * @property {number}   at     when it was written (epoch ms)
  * @property {string}   [channel]  the channel the conversation it came from was in, which limits where it may be repeated
+ * @property {string[]} [topics]   words somebody might use when speaking of the same thing (see memoryRelevance.js)
  */
 
 /** Whether the operator has switched memory on (`MEMORY=on`, also 1, true, yes). */
@@ -125,6 +128,23 @@ function cleanEntryText(text, kind) {
 }
 
 /**
+ * The topic words to keep with an entry, from whatever was offered: single lower-case words, so that no
+ * number, address or sentence is carried along, each once.
+ */
+function cleanTopics(topics) {
+  if (!Array.isArray(topics)) return [];
+  const words = topics.filter((t) => typeof t === 'string').map((t) => t.trim().toLowerCase()).filter((t) => TOPIC.test(t));
+  return [...new Set(words)].slice(0, MAX_TOPICS);
+}
+
+/** Whether topic words read from a file are ones `add` would have kept (or there are none). */
+function areKeptTopics(topics) {
+  if (topics === undefined) return true;
+  const kept = cleanTopics(topics);
+  return kept.length > 0 && kept.length === topics.length && kept.every((word, i) => word === topics[i]);
+}
+
+/**
  * An entry as read from a file, or null if it is not one this version understands. Nothing is trusted: the
  * text must already be what `add` would have kept.
  * @param {*} raw
@@ -135,8 +155,11 @@ function readEntry(raw, now) {
   if (!isValidAbout(raw.kind, raw.about) || !Number.isFinite(raw.at) || raw.at > now() + MAX_FUTURE_MS) return null;
   if (cleanEntryText(raw.text, raw.kind) !== raw.text) return null;
   if (raw.channel !== undefined && !engagement.isSnowflake(raw.channel)) return null;
+  if (!areKeptTopics(raw.topics)) return null;
   const entry = { id: raw.id, kind: raw.kind, text: raw.text, about: [...raw.about], at: raw.at };
-  return raw.channel === undefined ? entry : { ...entry, channel: raw.channel };
+  if (raw.channel !== undefined) entry.channel = raw.channel;
+  if (raw.topics !== undefined) entry.topics = [...raw.topics];
+  return entry;
 }
 
 /**
@@ -175,6 +198,7 @@ module.exports = {
   isReminderDue,
   isValidAbout,
   cleanEntryText,
+  cleanTopics,
   readEntry,
   readNotice,
 };
