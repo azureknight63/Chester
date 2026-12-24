@@ -588,11 +588,39 @@ describe('the credentials', () => {
     expect(real.deps.readConfig).toHaveBeenCalledTimes(1);
   });
 
-  test('a missing config.json is refused with a clear message, and nothing is sent', async () => {
-    const h = harness({ readConfig: () => { throw Object.assign(new Error(`Cannot find module '/x/config.json'`), { code: 'MODULE_NOT_FOUND' }); } });
+  const noConfig = () => { throw Object.assign(new Error(`Cannot find module '/x/config.json'`), { code: 'MODULE_NOT_FOUND' }); };
+  const BOTH_BOTS = {
+    PROD_DISCORD_CLIENT_ID: '111111111111111111', PROD_DISCORD_TOKEN: 'PROD.token-of-the-real-bot-0123456789',
+    TEST_DISCORD_CLIENT_ID: '222222222222222222', TEST_DISCORD_TOKEN: 'TEST.token-of-the-test-bot-0123456789',
+  };
+
+  test('with no config.json and nothing in the .env, the run is refused, naming what is missing, and nothing is sent', async () => {
+    const h = harness({ readConfig: noConfig });
     expect(await h.run()).toBe(1);
-    expect(h.err.join('\n')).toMatch(/config\.json was not found.*Nothing was sent/);
+    expect(h.err.join('\n')).toMatch(/no config\.json.*TEST_DISCORD_CLIENT_ID or TEST_DISCORD_TOKEN.*Nothing was sent/);
     nothingSent(h);
+  });
+
+  test.each([
+    ['prod', 'PROD', 'the production bot'],
+    ['dev', 'TEST', 'the test bot'],
+    [undefined, 'TEST', 'the test bot'],
+    ['PROD ', 'TEST', 'the test bot'],   // chester.js takes exactly "prod": anything else is the test bot there too
+  ])('with no config.json and APP_ENV=%j the %s credentials are used, and the run says which bot', async (appEnv, prefix, which) => {
+    const makeRest = jest.fn(() => ({ put: jest.fn(async (route, options) => options.body) }));
+    const h = harness({ readConfig: noConfig, env: { ...BOTH_BOTS, APP_ENV: appEnv }, makeRest });
+    expect(await h.run()).toBe(0);
+    expect(makeRest).toHaveBeenCalledWith(BOTH_BOTS[`${prefix}_DISCORD_TOKEN`]);
+    expect(h.out.join('\n')).toContain(`from .env (${which})`);
+    expect(h.text()).not.toContain('token-of-the');
+  });
+
+  test('a config.json wins over the .env, as before', async () => {
+    const makeRest = jest.fn(() => ({ put: jest.fn(async (route, options) => options.body) }));
+    const h = harness({ env: { ...BOTH_BOTS, APP_ENV: 'prod' }, makeRest });
+    expect(await h.run()).toBe(0);
+    expect(makeRest).toHaveBeenCalledWith(TOKEN);
+    expect(h.out.join('\n')).not.toContain('from .env');
   });
 
   test.each([
@@ -861,7 +889,7 @@ describe('the real readers', () => {
     });
     jest.isolateModules(() => {
       jest.doMock('../config.json', () => { throw Object.assign(new Error('gone'), { code: 'MODULE_NOT_FOUND' }); }, { virtual: true });
-      expect(() => readCredentials(require('../deploy-commands').defaults.loadConfig)).toThrow(/config\.json was not found/);
+      expect(() => readCredentials(require('../deploy-commands').defaults.loadConfig)).toThrow(/no config\.json/);
     });
     jest.dontMock('../config.json');
   });

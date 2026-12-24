@@ -7,7 +7,7 @@
  * file it does not list is held back until it is listed).
  *
  *   node deploy-commands.js --dry-run   print what would be published and what left out, and stop. It makes no
- *                                       network call, does not read config.json, and runs no command file.
+ *                                       network call, reads no token, and runs no command file.
  *   node deploy-commands.js --all       publish every command whatever the switches say.
  *
  * Where the switches come from: the shell environment, and the .env BESIDE THIS FILE (not the one in the working
@@ -16,8 +16,9 @@
  * not override it). A real run that finds no .env and no switch in the shell is refused, since it would read every
  * switch as off and remove the commands that need one (--all, or a dry run, are not refused).
  *
- * The application id and token come from config.json (git-ignored), which is read only when something is
- * actually going to be sent.
+ * The application id and token come from config.json (git-ignored) if there is one. With no config.json they come
+ * from the .env, chosen by APP_ENV as the bot chooses them (PROD_DISCORD_* for "prod", otherwise TEST_DISCORD_*).
+ * Either way they are read only when something is actually going to be sent.
  */
 
 'use strict';
@@ -45,7 +46,7 @@ const LINE_BREAKS = /[\n\u2028\u2029]+/;
 const USAGE = [
 	'Usage: node deploy-commands.js [--dry-run] [--all]',
 	'  (no option)  register the commands the switches allow, replacing the whole global set',
-	'  --dry-run    print what would be published and what left out; send nothing, read no config.json',
+	'  --dry-run    print what would be published and what left out; send nothing, read no token',
 	'  --all        publish every command, whatever ENGAGEMENT and MEMORY say',
 ];
 
@@ -105,12 +106,14 @@ function createRest(token) {
 	return new REST({ version: '10' }).setToken(token);
 }
 
+/** A value as non-empty text, trimmed, or null. */
+const text = (value) => (typeof value === 'string' && value.trim() !== '' ? value.trim() : null);
+
 /**
  * The application id and token out of what config.json held. Throws a Refusal: its message names what is wrong and
  * never a value.
  */
 function credentialsFrom(config) {
-	const text = (value) => (typeof value === 'string' && value.trim() !== '' ? value.trim() : null);
 	const clientId = text(config?.clientId);
 	const token = text(config?.token);
 	const missing = [clientId ? null : 'clientId', token ? null : 'token'].filter(Boolean);
@@ -120,16 +123,33 @@ function credentialsFrom(config) {
 	return { clientId, token };
 }
 
-/** Reads config.json for its credentials. Throws a Refusal, whatever went wrong. */
-function readCredentials(load) {
+/**
+ * The application id and token for the bot APP_ENV names, as chester.js picks them. Throws a Refusal that names
+ * what is missing and never a value.
+ * @returns {{clientId: string, token: string, source: string}}
+ */
+function credentialsFromEnv(env) {
+	const prod = env.APP_ENV === 'prod';
+	const prefix = prod ? 'PROD' : 'TEST';
+	const names = [`${prefix}_DISCORD_CLIENT_ID`, `${prefix}_DISCORD_TOKEN`];
+	const [clientId, token] = names.map((name) => text(env[name]));
+	const missing = names.filter((name) => !text(env[name]));
+	if (missing.length > 0) {
+		throw new Refusal(`There is no config.json next to deploy-commands.js, and no ${missing.join(' or ')} in the .env or the shell `
+			+ `(APP_ENV is ${prod ? '"prod"' : 'not "prod"'}). ${NOTHING_SENT}`);
+	}
+	return { clientId, token, source: `.env (${prod ? 'the production bot' : 'the test bot'})` };
+}
+
+/** The credentials from config.json, or from `env` when there is no config.json. Throws a Refusal, whatever went wrong. */
+function readCredentials(load, env = {}) {
 	let config;
 	try {
 		config = load();
 	} catch (err) {
+		if (err?.code === 'MODULE_NOT_FOUND') return credentialsFromEnv(env);
 		// Not err.message: a parse error can quote the start of the file, and the token is in it.
-		throw new Refusal(err?.code === 'MODULE_NOT_FOUND'
-			? `config.json was not found next to deploy-commands.js. It holds clientId and token, and is not in git. ${NOTHING_SENT}`
-			: `config.json could not be read (is it valid JSON?). ${NOTHING_SENT}`);
+		throw new Refusal(`config.json could not be read (is it valid JSON?). ${NOTHING_SENT}`);
 	}
 	return credentialsFrom(config);
 }
@@ -297,7 +317,8 @@ async function main({
 		if (options.dryRun) return dryRun(plan, { envFound, log });
 
 		refuseUnsafePlan(plan, { envFound, env });
-		const credentials = readCredentials(readConfig);
+		const credentials = readCredentials(readConfig, env);
+		if (credentials.source) log(`Using the application id and token from ${credentials.source}.`);
 		const names = namesFromFiles(plan);
 		const body = loadBody(plan, loadData, names);
 		noteMissingEnv(envFound, log);
