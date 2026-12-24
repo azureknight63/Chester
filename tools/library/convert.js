@@ -28,7 +28,19 @@ const STANZA_BREAK_CLASS = /stanza|linegroup|group|poem-?stanza/i;
 const SKIP_CLASS = /(^|\s)(pagenum|pagenumber|pg-boilerplate|pgheader|pgfooter|transnote|x-ebookmaker-drop|pleasehide|totoc|pgmonospaced-x)(\s|$)/i;
 
 const esc = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+/** The inverse of `esc`. */
+const unesc = (s) => s.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
+/** The readable text of serialised inline XHTML: tags removed, entities undone, spaces collapsed. */
+const plain = (html) => unesc(html.replace(/<[^>]+>/g, '')).replace(/\s+/g, ' ').trim();
 const collapse = (s) => s.replace(/[ \t\r\n\f]+/g, ' ');
+/** A drop capital drawn as a picture: its alt text ("O", an opening quote) is part of the word. */
+const dropCap = (img) => {
+  const alt = img.getAttribute('alt') || '';
+  return /^[A-Z“”‘’"']{1,2}$/.test(alt) ? alt : '';
+};
+const EM_TAGS = new Set(['i', 'em', 'cite', 'var', 'dfn']);
+const BARE_TAGS = new Set(['a', 'u', 'ins', 'small', 'code', 'tt', 'kbd', 'samp']);
+const CAPTION = 'figcaption, .caption, .figcaption';
 
 function convertHtml(html, opts = {}) {
   const dom = new JSDOM(html);
@@ -73,6 +85,23 @@ function convertHtml(html, opts = {}) {
     const cls = el.getAttribute('class') || '';
     return SKIP_TAGS.has(el.tagName.toLowerCase()) || (cls && SKIP_CLASS.test(cls));
   }
+  /** The tags an inline element becomes, innermost first. Paragraphs and verse both use this. */
+  function inlineWrappers(el) {
+    const tag = el.tagName.toLowerCase();
+    const as = (open, close = open) => ({ open, close });
+    if (EM_TAGS.has(tag)) return [as('em')];
+    if (tag === 'b' || tag === 'strong') return [as('strong')];
+    if (tag === 'sup' || tag === 'sub') return [as(tag)];
+    if (BARE_TAGS.has(tag) || !(el.hasAttribute('class') || el.hasAttribute('style'))) return [];
+    const st = style(el);
+    const out = [];
+    if (/small-caps/.test(st.variant)) out.push(as('span class="sc"', 'span'));
+    if (st.fstyle === 'italic' || st.fstyle === 'oblique') out.push(as('em'));
+    if (st.fweight === 'bold' || parseInt(st.fweight, 10) >= 600) out.push(as('strong'));
+    return out;
+  }
+  /** A "[toc]" back-link: navigation on Gutenberg's page, not part of the book. */
+  const isTocLink = (el) => el.tagName.toLowerCase() === 'a' && /^toc$/i.test(el.textContent.trim());
   function inline(node, o = {}) {
     if (node.nodeType === 3) {
       let t = node.data;
@@ -83,33 +112,9 @@ function convertHtml(html, opts = {}) {
     if (isSkipped(node)) return '';
     const tag = node.tagName.toLowerCase();
     if (tag === 'br') return '<br/>';
-    if (tag === 'img') return '';
-    if (tag === 'a') {
-      if (/^toc$/i.test(node.textContent.trim())) return '';
-      return kids(node, o);
-    }
-    const inner = () => kids(node, o);
-    let out;
-    switch (tag) {
-      case 'i': case 'em': case 'cite': case 'var': case 'dfn': out = wrap('em', inner()); break;
-      case 'b': case 'strong': out = wrap('strong', inner()); break;
-      case 'sup': out = wrap('sup', inner()); break;
-      case 'sub': out = wrap('sub', inner()); break;
-      case 'u': case 'ins': out = inner(); break;
-      case 'small': out = inner(); break;
-      case 'code': case 'tt': case 'kbd': case 'samp': out = inner(); break;
-      default: {
-        let s = inner();
-        if (node.hasAttribute('class') || node.hasAttribute('style')) {
-          const st = style(node);
-          if (/small-caps/.test(st.variant)) s = wrap('span class="sc"', s, 'span');
-          if (st.fstyle === 'italic' || st.fstyle === 'oblique') s = wrap('em', s);
-          if (st.fweight === 'bold' || parseInt(st.fweight, 10) >= 600) s = wrap('strong', s);
-        }
-        out = s;
-      }
-    }
-    return out;
+    if (tag === 'img') return esc(dropCap(node));
+    if (isTocLink(node)) return '';
+    return inlineWrappers(node).reduce((s, w) => wrap(w.open, s, w.close), kids(node, o));
   }
   function wrap(open, s, close) {
     if (!s || !s.replace(/<br\/>|\s/g, '')) return s;
@@ -130,9 +135,6 @@ function convertHtml(html, opts = {}) {
       .replace(/<\/em>(\s*)<em>/g, '$1')
       .trim();
   }
-  const plain = (html) => html.replace(/<[^>]+>/g, '').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>')
-    .replace(/\s+/g, ' ').trim();
-
   // ---- classification helpers ----
   const isBlockEl = (el) => BLOCK_TAGS.has(el.tagName.toLowerCase());
   function hasBlockChild(el) {
@@ -161,6 +163,7 @@ function convertHtml(html, opts = {}) {
     const lines = [];
     let cur = null;
     const fmt = []; // open inline formatting carried across line breaks
+    let indent = 0; // in <pre>: spaces that came before the line's first inline element
     const open = () => fmt.map((f) => `<${f.open}>`).join('');
     const close = () => fmt.slice().reverse().map((f) => `</${f.close}>`).join('');
     const startLine = (ind) => { if (!cur) cur = { html: open(), ind, sp: 0 }; };
@@ -178,14 +181,17 @@ function convertHtml(html, opts = {}) {
         if (inPre) {
           const parts = node.data.split('\n');
           parts.forEach((seg, i) => {
-            if (i > 0) endLine();
+            if (i > 0) { endLine(); indent = 0; }
             if (!seg.trim()) {
-              if (i > 0 && i < parts.length - 1) blank(); // an empty line inside <pre> is a stanza gap
+              if (cur) cur.html += seg; // the space between two inline elements
+              else if (i > 0 && i < parts.length - 1) blank(); // an empty line inside <pre> is a stanza gap
+              else indent += seg.length;
               return;
             }
             if (!cur) {
               startLine(ind);
-              cur.sp = /^ */.exec(seg)[0].length;
+              cur.sp = indent + /^ */.exec(seg)[0].length;
+              indent = 0;
               seg = seg.replace(/^ +/, '');
             }
             cur.html += esc(seg);
@@ -196,10 +202,15 @@ function convertHtml(html, opts = {}) {
         }
         return;
       }
-      if (node.nodeType !== 1 || isSkipped(node)) return;
+      if (node.nodeType !== 1 || isSkipped(node) || isTocLink(node)) return;
       const tag = node.tagName.toLowerCase();
-      if (tag === 'br') { endLine(); return; }
-      if (tag === 'img') return;
+      // a second <br> in a row is the empty line between two stanzas
+      if (tag === 'br') { if (cur) endLine(); else blank(); indent = 0; return; }
+      if (tag === 'img') {
+        const cap = dropCap(node);
+        if (cap) { startLine(ind); cur.html += esc(cap); }
+        return;
+      }
       const cls = node.getAttribute('class') || '';
       const st = (node.hasAttribute('class') || node.hasAttribute('style')) ? style(node) : null;
       const delta = st ? firstLineIndent(st) : 0;
@@ -216,28 +227,18 @@ function convertHtml(html, opts = {}) {
         return;
       }
       // inline element
-      const f = inlineFmt(node, st);
-      const pushed = [];
-      if (f) { for (const x of f) { fmt.push(x); pushed.push(x); if (cur) cur.html += `<${x.open}>`; } }
+      const wrappers = inlineWrappers(node).reverse(); // outermost first, the order they open in
+      for (const w of wrappers) { fmt.push(w); if (cur) cur.html += `<${w.open}>`; }
       const lineInd = ind + delta;
       for (const c of node.childNodes) {
-        if (c.nodeType === 3 && !cur && !c.data.trim()) continue;
-        if (!cur && c.nodeType === 3) startLine(lineInd);
+        // in <pre> the text branch starts the line itself, because it counts the indent
+        if (!inPre && c.nodeType === 3 && !cur) {
+          if (!c.data.trim()) continue;
+          startLine(lineInd);
+        }
         visit(c, lineInd, inPre);
       }
-      for (let i = pushed.length - 1; i >= 0; i--) { if (cur) cur.html += `</${pushed[i].close}>`; fmt.pop(); }
-    }
-    function inlineFmt(node, st) {
-      const tag = node.tagName.toLowerCase();
-      const out = [];
-      if (['i', 'em', 'cite', 'var', 'dfn'].includes(tag)) out.push({ open: 'em', close: 'em' });
-      else if (['b', 'strong'].includes(tag)) out.push({ open: 'strong', close: 'strong' });
-      else if (tag === 'sup' || tag === 'sub') out.push({ open: tag, close: tag });
-      else if (st) {
-        if (/small-caps/.test(st.variant)) out.push({ open: 'span class="sc"', close: 'span' });
-        if (st.fstyle === 'italic' || st.fstyle === 'oblique') out.push({ open: 'em', close: 'em' });
-      }
-      return out.length ? out : null;
+      for (let i = wrappers.length - 1; i >= 0; i--) { if (cur) cur.html += `</${wrappers[i].close}>`; fmt.pop(); }
     }
     visit(root, 0, root.tagName.toLowerCase() === 'pre');
     endLine();
@@ -291,25 +292,33 @@ function convertHtml(html, opts = {}) {
     return { t: 'img', src, alt: img.getAttribute('alt') || '', caption: captionEl ? clean(kids(captionEl, {})) : '' };
   }
 
+  /** Every picture of one figure; its caption goes with the last of them. */
+  const captioned = (imgs, captionEl) => imgs
+    .map((img, i) => imageBlock(img, i === imgs.length - 1 ? captionEl : null)).filter(Boolean);
+
   // ---- tables / lists ----
   function tableBlock(el) {
     if (looksLikeToc(el)) { drop('toc-table'); return null; }
     const rows = [];
     for (const tr of el.querySelectorAll('tr')) {
       const cells = [...tr.children].filter((c) => /^t[dh]$/i.test(c.tagName)).map((c) => ({
-        html: clean(kids(c, {})), head: c.tagName.toLowerCase() === 'th', img: c.querySelector('img'),
+        el: c, html: clean(kids(c, {})), head: c.tagName.toLowerCase() === 'th', img: c.querySelector('img'),
       }));
       if (cells.some((c) => c.html || c.img)) rows.push(cells);
     }
     if (!rows.length) return null;
     // a table that is just one cell of prose: unwrap
-    if (rows.length === 1 && rows[0].length === 1) {
-      const c = [...el.querySelectorAll('td, th')][0];
-      return walk(c);
-    }
+    if (rows.length === 1 && rows[0].length === 1) return walk(rows[0][0].el);
     const imgs = [...el.querySelectorAll('img')];
     if (imgs.length && rows.every((r) => r.every((c) => !c.html || c.img))) {
       return imgs.map((i) => imageBlock(i)).filter(Boolean);
+    }
+    // a picture set beside its caption: one row, each cell either pictures or words, one cell of words
+    const cells = rows.length === 1 ? rows[0].filter((c) => c.html || c.img) : [];
+    const words = cells.filter((c) => !c.img);
+    if (words.length === 1 && cells.length > 1 && cells.every((c) => !c.img || !c.html)) {
+      const figures = captioned(imgs, words[0].el);
+      if (figures.length) return figures;
     }
     return { t: 'table', rows: rows.map((r) => r.map((c) => ({ html: c.html, head: c.head }))) };
   }
@@ -372,13 +381,7 @@ function convertHtml(html, opts = {}) {
       if (!inner.length) return null;
       return { t: 'quote', blocks: inner };
     }
-    if (tag === 'figure' || /fig|illustration|image/i.test(cls) && el.querySelector('img') && !hasTextOutsideCaption(el)) {
-      const img = el.querySelector('img');
-      if (img) {
-        const cap = el.querySelector('figcaption, .caption, .figcaption');
-        return imageBlock(img, cap);
-      }
-    }
+    if (isFigure(el)) return captioned([...el.querySelectorAll('img')], el.querySelector(CAPTION));
     if (tag === 'p') {
       if (looksLikeToc(el) || /(^|\s)toc(\s|$)/i.test(cls)) { drop('toc-p'); return null; }
       const img = el.querySelector('img');
@@ -402,10 +405,13 @@ function convertHtml(html, opts = {}) {
     // if the container has "text-align:center" or class hints, children inherit via paraClass()
     return walk(el);
   }
-  function hasTextOutsideCaption(el) {
-    const c = el.cloneNode(true);
-    c.querySelectorAll('figcaption, .caption, .figcaption, img').forEach((n) => n.remove());
-    return c.textContent.trim().length > 0;
+  /** A wrapper holding only pictures and their caption. Anything with other words is walked, so none are lost. */
+  function isFigure(el) {
+    const named = el.tagName.toLowerCase() === 'figure' || /fig|illustration|image/i.test(el.getAttribute('class') || '');
+    if (!named || !el.querySelector('img')) return false;
+    const rest = el.cloneNode(true);
+    rest.querySelectorAll(`${CAPTION}, img`).forEach((n) => n.remove());
+    return !rest.textContent.trim();
   }
 
   push(walk(doc.body));
@@ -420,4 +426,4 @@ function convertHtml(html, opts = {}) {
   return { blocks, stats };
 }
 
-module.exports = { convertHtml, esc };
+module.exports = { convertHtml, esc, unesc, plain };
