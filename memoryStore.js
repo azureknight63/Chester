@@ -2,8 +2,8 @@
  * memoryStore.js
  *
  * What Chester remembers between conversations, kept apart for each server and forgotten on
- * request. This is the foundation only: it stores, expires, lists and deletes. Nothing here puts
- * a memory into a prompt or writes one by itself (later stages do, through `add` and `recall`).
+ * request. This is the store: it keeps, expires, lists and deletes. memoryWriter.js decides what to
+ * write (through `add`), and memoryRecall.js what to put in front of the model (through `recall`).
  *
  * The rules, which every method keeps:
  *
@@ -83,8 +83,21 @@ function createMemory({
   const { load, commit, knownServerIds } = files;
   const used = { load, commit, knownServerIds };   // all the two parts below use of the files: they are not handed `drop` or `unreadable`
 
+  const erasureListeners = new Set();
+  /** Told before something is deleted, whether or not the deleting then succeeds: whoever holds a copy drops it. */
+  const erased = (what) => {
+    for (const listener of erasureListeners) {
+      try {
+        listener(what);
+      } catch (err) {
+        log.error(`[Memory] Passing on a deletion failed: ${firstLine(err)}`);
+      }
+    }
+  };
+  const entries = createEntries({ files: used, gate, now, isOptedOut, makeId, forgetNotice });
+
   const api = {
-    ...createEntries({ files: used, gate, now, isOptedOut, makeId, forgetNotice }),
+    ...entries,
     ...createNoticeRecords({ files: used, gate, now, maxNotices }),
 
     /**
@@ -102,7 +115,33 @@ function createMemory({
 
     /** Forgets a server completely, its setting too (Chester has left it). @returns {boolean} whether its file is gone */
     drop(guildId) {
+      erased({ guildId: String(guildId) });
       return files.drop(String(guildId));
+    },
+
+    /** As in memoryEntries.js; switching memory off also drops what has not been written yet. */
+    setOn(guildId, on) {
+      if (!on) erased({ guildId: String(guildId) });
+      return entries.setOn(guildId, on);
+    },
+
+    clear(guildId) {
+      erased({ guildId: String(guildId) });
+      return entries.clear(guildId);
+    },
+
+    forgetMember(userId) {
+      erased({ userId: String(userId) });
+      return entries.forgetMember(userId);
+    },
+
+    /**
+     * Calls `listener({ guildId })` or `listener({ userId })` when a server's, or a person's, memories are deleted.
+     * @returns {Function} stops listening
+     */
+    onErase(listener) {
+      erasureListeners.add(listener);
+      return () => erasureListeners.delete(listener);
     },
 
     /** How much a server holds (expired entries are not counted). `readable` is false, and the counts zero, if its file cannot be read. */

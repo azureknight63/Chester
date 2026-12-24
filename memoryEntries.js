@@ -39,7 +39,8 @@ function dropOldest(data, matches, keep) {
   if (surplus.size > 0) data.entries = data.entries.filter((e) => !surplus.has(e));
 }
 
-const sameEntry = (e, kind, text, about) => e.kind === kind && e.text === text && e.about.length === about.length && about.every((id) => e.about.includes(id));
+const sameEntry = (e, kind, text, about, channel) => e.kind === kind && e.text === text && e.channel === channel
+  && e.about.length === about.length && about.every((id) => e.about.includes(id));
 
 /**
  * @param {object}   options
@@ -87,12 +88,14 @@ function createEntries({ files, gate, now, isOptedOut, makeId, forgetNotice }) {
      * fact that is not about exactly one person. An entry identical to one already held only renews it.
      *
      * @param {string} guildId
-     * @param {{kind: string, text: string, about: string[]}} entry  `about`: everyone whose words went into it
+     * @param {{kind: string, text: string, about: string[], channel?: string}} entry  `about`: everyone whose words went into it;
+     *   `channel`: where the conversation was, if it came from one
      * @returns {{ok: true, entry: import('./memoryRules').MemoryEntry, renewed: boolean} | {ok: false, reason: 'off'|'opted-out'|'invalid'|'unavailable'}}
      */
-    add(guildId, { kind, text, about } = {}) {
+    add(guildId, { kind, text, about, channel } = {}) {
       const id = String(guildId);
       if (!engagement.isSnowflake(id) || !KINDS.includes(kind) || !Array.isArray(about)) return { ok: false, reason: REASONS.INVALID };
+      if (channel !== undefined && !engagement.isSnowflake(channel)) return { ok: false, reason: REASONS.INVALID };
       const people = [...new Set(about.map(String))];
       // Every entry lists someone, or /forgetme and /quiet could never find it.
       if (!isValidAbout(kind, people)) return { ok: false, reason: REASONS.INVALID };
@@ -102,12 +105,12 @@ function createEntries({ files, gate, now, isOptedOut, makeId, forgetNotice }) {
       if (!clean) return { ok: false, reason: REASONS.INVALID };
       const result = commit(id, (data) => {
         if (!data.on) return { ok: false, reason: REASONS.OFF };
-        const held = data.entries.find((e) => sameEntry(e, kind, clean, people));
+        const held = data.entries.find((e) => sameEntry(e, kind, clean, people, channel));
         if (held) {
           held.at = now();
           return { ok: true, entry: copy(held), renewed: true };
         }
-        const entry = { id: newId(data), kind, text: clean, about: people, at: now() };
+        const entry = { id: newId(data), kind, text: clean, about: people, at: now(), ...(channel === undefined ? {} : { channel }) };
         data.entries.push(entry);
         if (kind === KIND.NOTE) dropOldest(data, (e) => e.kind === KIND.NOTE, LIMITS.notes);
         if (kind === KIND.SUMMARY) dropOldest(data, (e) => e.kind === KIND.SUMMARY, LIMITS.summaries);

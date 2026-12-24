@@ -149,7 +149,8 @@ const HANDLERS = new Map([
 			return 'Done. He will not keep or use memories in this server, and new members are no longer sent the privacy message. What he already holds stays until it expires after '
 				+ `${memoryStore.TTL_DAYS} days, or until you run /memory clear.`;
 		}
-		return 'Done. Chester may now keep memories for this server: notes about it, facts members tell him, and summaries of conversations with him. '
+		return 'Done. Chester may now keep memories for this server. A few minutes after people talk with him (by mentioning or replying to him) he writes down, by himself, a short summary, things they told him about themselves and now and then a note about the server, and he draws on these when he answers. '
+			+ 'What was said in a channel not everyone can see is brought up only in that channel. '
 			+ `They expire after ${memoryStore.TTL_DAYS} days. Members can see and delete theirs with /mymemory, and /forgetme or /quiet removes everything that came from a person. `
 			+ `You can see the notes and summaries with /memory view; members' own facts are shown only to them, but /memory clear deletes those too.\n\n${privacyNotice.ADMIN_NOTE}${notYet()}`;
 	}],

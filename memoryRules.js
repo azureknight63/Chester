@@ -68,15 +68,13 @@ const REASONS = Object.freeze({
 const UNAVAILABLE = Object.freeze({ ok: false, reason: REASONS.UNAVAILABLE });
 
 /**
- * What this version of the bot does with memory, for the commands to say what is still to come. The store
- * is only the foundation: until the stages that do these arrive nothing writes a memory by itself or puts
- * one in front of the model. The object is frozen (nothing can change it while the bot runs): a stage that
- * adds one of them changes its `available` to true here, in the source, and the commands then stop saying
- * it is missing.
+ * What this version of the bot does with memory, for the commands to say what is still to come (nothing, now:
+ * memoryRecall.js does the first and memoryWriter.js the second). A behaviour that is not built yet is
+ * listed here with `available: false`, and the commands then say it is missing.
  */
 const BEHAVIOURS = Object.freeze({
-  recall: Object.freeze({ available: false, name: 'using memories when he answers' }),
-  remember: Object.freeze({ available: false, name: 'writing memories by himself' }),
+  recall: Object.freeze({ available: true, name: 'using memories when he answers' }),
+  remember: Object.freeze({ available: true, name: 'writing memories by himself' }),
 });
 
 /**
@@ -87,6 +85,7 @@ const BEHAVIOURS = Object.freeze({
  * @property {string}   text
  * @property {string[]} about
  * @property {number}   at     when it was written (epoch ms)
+ * @property {string}   [channel]  the channel the conversation it came from was in, which limits where it may be repeated
  */
 
 /** Whether the operator has switched memory on (`MEMORY=on`, also 1, true, yes). */
@@ -135,7 +134,9 @@ function readEntry(raw, now) {
   if (!raw || typeof raw !== 'object' || typeof raw.id !== 'string' || !ENTRY_ID.test(raw.id) || !KINDS.includes(raw.kind)) return null;
   if (!isValidAbout(raw.kind, raw.about) || !Number.isFinite(raw.at) || raw.at > now() + MAX_FUTURE_MS) return null;
   if (cleanEntryText(raw.text, raw.kind) !== raw.text) return null;
-  return { id: raw.id, kind: raw.kind, text: raw.text, about: [...raw.about], at: raw.at };
+  if (raw.channel !== undefined && !engagement.isSnowflake(raw.channel)) return null;
+  const entry = { id: raw.id, kind: raw.kind, text: raw.text, about: [...raw.about], at: raw.at };
+  return raw.channel === undefined ? entry : { ...entry, channel: raw.channel };
 }
 
 /**

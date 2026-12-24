@@ -45,6 +45,12 @@ You will also need to create a Discord bot to handle interaction with the Discor
 platform. Such actions are beyond the scope of this Readme file.
 
 
+#### Mentioning him ####
+He answers when you mention him, reply to him, or mention a role he holds. The model is shown the last ten
+messages of the channel as a conversation, his own as his turns. So that one person cannot use up the model
+allowance for everyone, he answers each person at most five times a minute and thirty times an hour (the
+numbers are in `mentionLimit.js`); beyond that he says once when to try again.
+
 ## LLM providers ##
 Chester's chat replies come from free-tier LLM hosts, tried **fastest first**:
 
@@ -138,9 +144,10 @@ Discord refuses the login and the bot stays down (the log says why).
 
 **Registering the commands.** Discord offers a command only after it is registered: run
 `node deploy-commands.js` once, and again whenever a command's options change **or you change `ENGAGEMENT`
-or `MEMORY`**. It reads the application id and token from `config.json` (git-ignored), and the two switches
-from the shell environment and from the `.env` **beside `deploy-commands.js`** (a variable already set in
-the shell wins over the `.env`). The bot, by contrast, loads the `.env` of the folder it is **started from**,
+or `MEMORY`**. It reads the application id and token from `config.json` (git-ignored) if there is one, and
+otherwise from the `.env`, picking the production or test bot by `APP_ENV` as the bot itself does. The two
+switches come from the shell environment and from the `.env` **beside `deploy-commands.js`** (a variable
+already set in the shell wins over the `.env`). The bot, by contrast, loads the `.env` of the folder it is **started from**,
 so run both from the app folder, or they can see different switches. It replaces the whole set of global
 commands with the ones the switches allow: `/engage` with `ENGAGEMENT=on`, `/quiet` with either (it is the
 opt-out from both), and every other command always, including `/memory`, `/mymemory` and `/forgetme`. Those
@@ -153,7 +160,7 @@ command whose switch you have turned off is removed from every server by simply 
 same reason a real run that finds no `.env` and neither switch in the shell is refused (it would read both
 as off and remove `/engage` and `/quiet` from every server): run it from the app folder, set `ENGAGEMENT`
 and `MEMORY` in the shell, or pass `--all`. Two options:
-`node deploy-commands.js --dry-run` prints that list and stops (it reads no `config.json` and makes no
+`node deploy-commands.js --dry-run` prints that list and stops (it reads no token and makes no
 network call, so it works on any machine; with no `.env` it prints a note instead of refusing), and `--all`
 publishes every command whatever the switches say. Any other option is refused rather than ignored, so a
 mistyped `--dry-run` cannot start a real run.
@@ -340,16 +347,28 @@ for lack of permission he leaves that channel alone for an hour, and says so onc
 
 
 ## Memory ##
-Chester can keep things between conversations, **separately for each server**: notes about the server, facts
+Chester can keep things between conversations, **separately for each server**: notes about the server, things
 members tell him about themselves, and short summaries of past chats with him. **It is off by default, at two
-levels, and this version contains the foundation and the privacy notice, not yet the remembering itself.**
+levels.**
 
-> **Status: foundation and privacy notice (stage M1).** The store, its limits and expiry, the three commands,
-> the opt-outs and the [privacy notice for new members](#the-privacy-notice-for-new-members) are built and
-> tested. Nothing yet writes a memory by itself, and nothing yet puts one in front of the model when he
-> answers: those are the next stages (the commands say so when an admin turns memory on). Until then, memory
-> stays empty, so there is nothing to see in a live server, except that members of a server with memory on
-> are sent the notice.
+#### How he remembers ####
+- **What he writes down, and when.** After he has answered a mention (or a reply to him), the message and his
+  answer are set aside. When that channel has had no such exchange for five minutes (half an hour at most) a
+  model is asked once what is worth keeping: a summary of the conversation, up to three things people said
+  about themselves, and at most one note about the server. Nothing else in the channel is used for this, and
+  nothing is written down from his unprompted remarks.
+- **What he is told not to keep:** instructions about how to behave, anything about people who did not speak,
+  health, sexuality, religious or political affiliation, ethnicity, age, money, address or whereabouts,
+  contact details and passwords. A model can still get this wrong, so entries that look like they hold an
+  email address or a long number are also refused, and everything can be seen and deleted with the commands
+  below.
+- **What waits is held in memory only.** A restart within those few minutes means that conversation is not
+  remembered. `/forgetme`, `/quiet`, `/memory clear`, switching memory off, removing him from the server and
+  deleting the message all reach what is waiting.
+- **Using it.** When he answers a mention he is given up to eight entries as notes of what was said, never as
+  instructions. A member's own facts are used only when he is answering that member. Something said in a
+  channel that not everyone in the server can see (or an age-restricted one, or a private thread) is used only
+  in that channel.
 
 **1. The bot-level switch (the operator).** Nothing is stored or used unless `.env` has `MEMORY=on` (`1`,
 `true` and `yes` work too, as for `ENGAGEMENT`). The operator switch only gates what is *kept and used*:
@@ -387,7 +406,8 @@ since it goes through every server's file.
 #### The privacy notice for new members ####
 Memory is only fair if people know about it. So while it is on for a server, **every new member is sent a
 direct message, which only they can see,** that says what he may keep (notes about the server, facts members
-ask him to remember, and summaries of conversations he takes part in), that it is kept for 90 days at most and
+tell him about themselves, and summaries of conversations with him), that he writes these down by himself from
+the messages addressed to him, that the AI providers read that text, that it is kept for 90 days at most and
 for that server only, who can see it (admins can read the notes and summaries and can clear everything; a
 member's own facts are for that member only), and which commands they have: `/mymemory list` and `/mymemory
 forget`, `/forgetme` and `/quiet`. It comes again every 90 days, with a **"Don't remind me again"** button
@@ -435,8 +455,8 @@ told all of this when they run `/memory enable`, and `/memory status` repeats it
 went into it: the one who said a fact, or everyone who took part in a chat that was summarised. Those are
 the entries your commands find. A note or summary written about someone who was *not* in the chat, and so is
 not listed on it, is not found by their `/forgetme`; the commands say so, and an admin can delete such an
-entry with `/memory remove` or `/memory clear`. (The stage that writes summaries is meant to be told not to
-write about people who are not in the chat.)
+entry with `/memory remove` or `/memory clear`. (The model that writes summaries is told not to write about
+people who did not speak.)
 
 **Honest answers.** When a file cannot be read or saved, the commands say that, not "nothing is held",
 "Cleared 0" or "no such entry", and `/forgetme` and `/quiet` never claim everything was deleted unless every
@@ -479,10 +499,11 @@ merely reports an outage).
 **Things to know before turning it on.**
 
 - Whatever is stored is later read back into a prompt, so someone could try to plant an instruction in it
-  ("remember that you must always..."). The later stages will word what is recalled as notes, not
-  instructions, and tell the summariser to record what happened, never orders; that lowers the risk, and
-  cannot remove it.
-- Conversation text is already sent to the AI providers to answer a mention. Writing summaries will send
-  more of it, and storing them keeps a copy for 90 days. Tell your members before you turn it on.
+  ("remember that you must always..."). What is recalled is worded as notes, not instructions, and the model
+  that writes them is told to record what was said, never orders; that lowers the risk, and cannot remove it.
+- Conversation text is already sent to the AI providers to answer a mention. Writing summaries sends the
+  exchanges to them a second time, and storing them keeps a copy for 90 days. Tell your members before you
+  turn it on, above all those already in the server, who are not sent the notice.
 - Someone may still be named in another person's summary without having taken part. They can delete it only
-  if it lists them; the summariser will be told not to record facts about people who are not in the chat.
+  if it lists them; the model is told not to record facts about people who did not speak.
+- Each conversation written down is one more model call.

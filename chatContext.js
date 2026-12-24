@@ -10,6 +10,9 @@
  * therefore resolved to the names people actually see in the server (nickname,
  * else display name, else username), Chester's own mention is dropped, and
  * mentions of anyone else become `@Name`. A raw numeric id never reaches the model.
+ *
+ * The history is laid out as conversation turns (see buildChatPrompt), so that the model can tell
+ * what it said itself from what others said, and which message it is answering.
  */
 
 'use strict';
@@ -19,6 +22,19 @@ const { cleanContent } = require('discord.js');
 // A guild member fetch is one REST call; cap them so a busy channel can't turn
 // one mention into dozens. Members are cached once fetched, so later chats are free.
 const MAX_MEMBER_FETCHES = 15;
+
+// What Chester shows while he composes an answer. Another mention answered at the same time would read it
+// back as something he had said, so it is left out of the history.
+const THINKING_TEXT = '*Chester is thinking…*';
+
+// A model expects the history to begin with somebody else speaking; this stands in when the oldest
+// message is Chester's own (a daily quotation, say).
+const EARLIER_TEXT = '(earlier in this channel)';
+
+// Appended to the character prompt, which on its own says nothing about how the conversation is laid out.
+const LAYOUT_NOTE = 'How this conversation is laid out: it comes from one Discord channel, oldest first. '
+  + 'Each line written by a member starts with their name and a colon. Your own earlier messages are your earlier turns, with no name. '
+  + 'Answer only the message marked "Now reply to this", using the rest as background, and do not begin your answer with your own name.';
 
 const USER_MENTION = /<@!?(\d+)>/g;
 // Discord snowflakes are 17-20 digits.
@@ -91,15 +107,19 @@ async function readableText(msg, botId, book, { hide = () => false } = {}) {
   return text.replace(/[ \t]{2,}/g, ' ').trim();
 }
 
+/** A member's words on one line, so that nothing in a message can pass for a line from somebody else. */
+const oneLine = (text) => text.replace(/\s*[\r\n\u2028\u2029]+\s*/g, ' ');
+
 /**
- * Builds the user-message lines for the model.
+ * Builds the conversation turns for the model: the channel's recent messages, oldest first, with
+ * Chester's own as his turns and everyone else's as named lines, then the message to answer.
  *
- * @param {object} message   The message that mentioned Chester.
+ * @param {object} message   The message that mentioned Chester. It is left out of the history.
  * @param {Iterable<object>} recent  Recent channel messages, oldest first (a Collection or an array).
  * @param {object} botUser   Chester's own user (client.user).
- * @returns {Promise<{promptLines: string[], callerName: string, names: Map<string,string>}>}
- *   promptLines[0] is the caller's message labelled with their name; the rest are
- *   "Context: Name: text" lines. `names` maps every id seen to its display name.
+ * @returns {Promise<{turns: {role: 'user'|'assistant', content: string}[], callerName: string, callerText: string, names: Map<string,string>}>}
+ *   Turns alternate and end with the user. `callerText` is the caller's message as a person would
+ *   read it (empty when it was only a mention). `names` maps every id seen to its display name.
  */
 async function buildChatPrompt(message, recent, botUser) {
   const book = newNameBook();
@@ -109,18 +129,34 @@ async function buildChatPrompt(message, recent, botUser) {
   }
 
   const callerName = await displayNameOf(message.guild, message.author, message.member, book);
-  const callerText = (await readableText(message, botId, book)) || '(no message, only a mention of you)';
-  const promptLines = [`${callerName}: ${callerText}`];
+  const callerText = await readableText(message, botId, book);
+
+  const turns = [];
+  const say = (role, text) => {
+    const last = turns[turns.length - 1];
+    if (last?.role === role) last.content += `\n${text}`;
+    else turns.push({ role, content: text });
+  };
 
   for (const m of [...(recent?.values?.() ?? recent ?? [])]) {
+    if (m.id !== undefined && m.id === message.id) continue;   // the message being answered: it goes last
+    const own = Boolean(botId) && m.author?.id === botId;
+    if (own && m.content === THINKING_TEXT) continue;
     const text = await readableText(m, botId, book);
     if (!text) continue;   // attachments, embeds or stickers with no text
+    if (own) {
+      say('assistant', text);
+      continue;
+    }
     // Webhook authors aren't guild members, so don't try to fetch them.
     const name = await displayNameOf(m.guild, m.author, m.member, book, { canFetch: !m.webhookId });
-    promptLines.push(`Context: ${name}: ${text}`);
+    say('user', `${name}: ${oneLine(text)}`);
   }
 
-  return { promptLines, callerName, names: book.names };
+  if (turns[0]?.role === 'assistant') turns.unshift({ role: 'user', content: EARLIER_TEXT });
+  say('user', `Now reply to this:\n${callerName}: ${oneLine(callerText) || '(no message, only a mention of you)'}`);
+
+  return { turns, callerName, callerText, names: book.names };
 }
 
 /**
@@ -139,4 +175,7 @@ function humanizeIds(text, { names, botId, callerName } = {}) {
   });
 }
 
-module.exports = { buildChatPrompt, humanizeIds, readableText, displayNameOf, newNameBook, MAX_MEMBER_FETCHES };
+module.exports = {
+  buildChatPrompt, humanizeIds, readableText, displayNameOf, newNameBook, MAX_MEMBER_FETCHES,
+  THINKING_TEXT, EARLIER_TEXT, LAYOUT_NOTE,
+};

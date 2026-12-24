@@ -62,6 +62,7 @@ const MEMORY_METHODS = {
   stopReminders: 1,
   sweep: 0,
   drop: 1,
+  onErase: 1,
   counts: 1,
   health: 0,
 };
@@ -152,8 +153,8 @@ describe('the constants', () => {
       NOT_ALLOWED: 'not-allowed',
     });
     expect(memoryStore.BEHAVIOURS).toEqual({
-      recall: { available: false, name: 'using memories when he answers' },
-      remember: { available: false, name: 'writing memories by himself' },
+      recall: { available: true, name: 'using memories when he answers' },
+      remember: { available: true, name: 'writing memories by himself' },
     });
     expect(memoryStore.TTL_DAYS).toBe(90);
     expect(memoryStore.TTL_MS).toBe(90 * DAY);
@@ -447,7 +448,7 @@ const BEHIND_THE_DOOR = ['memoryRules', 'memoryFiles', 'memoryEntries', 'memoryN
 
 const ENTRY_METHODS = ['isOn', 'setOn', 'add', 'list', 'recall', 'remove', 'removeOwn', 'clear', 'forgetMember'];
 const NOTICE_METHODS = ['noticeFor', 'noteNotice', 'removeNotice', 'dueNotices', 'hasStoppedReminders', 'stopReminders'];
-const MAINTENANCE_METHODS = ['sweep', 'drop', 'counts', 'health'];
+const MAINTENANCE_METHODS = ['sweep', 'drop', 'onErase', 'counts', 'health'];
 const FILE_METHODS = ['load', 'commit', 'knownServerIds', 'drop', 'unreadable', 'persistent'];   // the last is a flag, not a method
 
 describe('the door and the files behind it', () => {

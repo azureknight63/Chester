@@ -105,8 +105,13 @@ describe('what the notice says', () => {
       expect(text).toContain(`${TTL_DAYS} days at most`);
       expect(text).toContain('for this server only');
       expect(text).toContain('notes about the server');
-      expect(text).toContain('facts that members ask me to remember');
+      expect(text).toContain('things you tell me about yourself');
       expect(text).toContain('summaries of conversations');
+      // he saves by himself, so the notice must say so, and from what, and who reads it
+      expect(text).toContain('I write these down by myself');
+      expect(text).toContain('only from messages that mention me or reply to me');
+      expect(text).toContain('AI services');
+      expect(text).toContain('only in that channel');
     }
   });
 

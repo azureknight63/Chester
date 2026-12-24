@@ -203,20 +203,19 @@ describe('/memory', () => {
     expect(reply.content).not.toContain(privacyNotice.ADMIN_NOTE);
   });
 
-  test('says what this version does not do yet, from what the store says it does not do', async () => {
-    const reply = await admin('enable', { enabled: true });
+  test('every behaviour is built, so nothing is said to be missing', async () => {
     const behaviours = Object.values(memoryStore.BEHAVIOURS);
     expect(behaviours.length).toBeGreaterThan(0);
-    for (const { available, name } of behaviours) expect(reply.content.includes(name)).toBe(!available);
-    expect(behaviours.some((b) => !b.available)).toBe(true);
+    expect(behaviours.every((b) => b.available)).toBe(true);
+    expect((await admin('enable', { enabled: true })).content).not.toMatch(/Not available in this version/);
   });
 
-  test('says nothing about missing features once every one is there', async () => {
+  test('a build that lacks one says which, from what the store says', async () => {
     const real = Object.getOwnPropertyDescriptor(memoryStore, 'BEHAVIOURS');
-    const all = Object.fromEntries(Object.entries(real.value).map(([k, v]) => [k, { ...v, available: true }]));
-    Object.defineProperty(memoryStore, 'BEHAVIOURS', { value: all, configurable: true });
+    const some = { ...real.value, dreaming: { available: false, name: 'dreaming of cheese' } };
+    Object.defineProperty(memoryStore, 'BEHAVIOURS', { value: some, configurable: true });
     try {
-      expect((await admin('enable', { enabled: true })).content).not.toMatch(/Not available in this version/);
+      expect((await admin('enable', { enabled: true })).content).toContain('Not available in this version yet: dreaming of cheese.');
     } finally {
       Object.defineProperty(memoryStore, 'BEHAVIOURS', real);
     }
