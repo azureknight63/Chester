@@ -7,7 +7,8 @@
  * channel via an incoming webhook.
  *
  * Design principles:
- *   - No PII: guild hashes are counted, never displayed; user info is absent.
+ *   - No PII: a server appears only as a short keyed hash (see analytics.js), never
+ *     by name or ID; user info is absent.
  *   - Self-contained: depends only on axios (already a project dep) and the
  *     stats snapshot produced by analytics.getSnapshotAndReset().
  *   - Graceful degradation: if the webhook URL is missing or the POST fails,
@@ -16,23 +17,46 @@
 
 const axios = require('axios');
 
+const MINUTE_MS = 60_000;
+const WEEK_MINUTES = 7 * 24 * 60; // 10 080
+const MAX_FIELD_CHARS = 1024;     // Discord refuses a longer field value, and the whole report with it
+
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
+/** The lines joined into one field value: whole lines only, with a count of those left out. */
+function fieldValue(lines) {
+    const all = lines.join('\n');
+    if (all.length <= MAX_FIELD_CHARS) return all;
+    const more = (n) => `...and ${n} more`;
+    let room = MAX_FIELD_CHARS - more(lines.length).length;
+    let shown = 0;
+    while (lines[shown].length + 1 <= room) {
+        room -= lines[shown].length + 1; // the line and its newline
+        shown += 1;
+    }
+    return [...lines.slice(0, shown), more(lines.length - shown)].join('\n');
+}
+
 /**
- * Computes uptime % from heartbeat ticks vs expected ticks in a 7-day window.
- * Each tick represents one minute. Expected = 7 * 24 * 60 = 10 080 ticks.
+ * Computes uptime % from heartbeat ticks vs the minutes of the reporting window.
+ * Each tick represents one minute. The window runs from windowStart to now, so a
+ * first, partial week is not read low and a window that covers a missed report is
+ * not flattered. Without a usable windowStart, a week (10 080 minutes) is assumed.
  *
- * If the bot restarted mid-week the tick count will be < 10 080, which is
- * correctly reflected as < 100 % uptime.
+ * Minutes during which the bot was not running have no tick, which is correctly
+ * reflected as < 100 % uptime.
  *
  * @param {number} ticks
+ * @param {string} [windowStart]  ISO time the window began
+ * @param {number} [now]          epoch milliseconds
  * @returns {string}  e.g. "98.45%"
  */
-function formatUptime(ticks) {
-    const EXPECTED_TICKS = 7 * 24 * 60; // 10 080
-    const pct = Math.min((ticks / EXPECTED_TICKS) * 100, 100);
+function formatUptime(ticks, windowStart, now = Date.now()) {
+    const elapsed = Math.floor((now - Date.parse(windowStart)) / MINUTE_MS);
+    const expected = elapsed >= 1 ? elapsed : WEEK_MINUTES; // NaN is not >= 1
+    const pct = Math.min((ticks / expected) * 100, 100);
     return `${pct.toFixed(2)}%`;
 }
 
@@ -63,7 +87,7 @@ function formatServerGrowth(current, previous) {
 
     const delta = current - previous;
     const pct = previous === 0
-        ? (delta > 0 ? '+∞' : '0.0')
+        ? (delta > 0 ? '∞' : '0.0')
         : ((delta / previous) * 100).toFixed(1);
 
     const sign = delta >= 0 ? '+' : '';
@@ -80,20 +104,18 @@ function formatCommandCounts(commandCounts) {
     const entries = Object.entries(commandCounts);
     if (entries.length === 0) return 'No slash commands used this week.';
 
-    return entries
+    return fieldValue(entries
         .sort((a, b) => b[1] - a[1]) // descending by usage
-        .map(([name, count]) => `\`/${name}\`: ${count}`)
-        .join('\n');
+        .map(([name, count]) => `\`/${name}\`: ${count}`));
 }
 
 function formatChatByGuild(chatByGuild) {
     const entries = Object.entries(chatByGuild);
     if (entries.length === 0) return 'No chat interactions this week.';
 
-    return entries
+    return fieldValue(entries
         .sort((a, b) => b[1] - a[1])
-        .map(([hash, count], i) => `Server ${i + 1} (\`${hash}\`): ${count}`)
-        .join('\n');
+        .map(([hash, count], i) => `Server ${i + 1} (\`${hash}\`): ${count}`));
 }
 
 /**
@@ -108,13 +130,12 @@ function formatModelCounts(modelCounts) {
 
     const total = entries.reduce((sum, [_, count]) => sum + count, 0);
 
-    return entries
+    return fieldValue(entries
         .sort((a, b) => b[1] - a[1]) // descending by usage
         .map(([name, count]) => {
             const pct = ((count / total) * 100).toFixed(1);
             return `\`${name}\`: ${pct}% (${count})`;
-        })
-        .join('\n');
+        }));
 }
 
 // ---------------------------------------------------------------------------
@@ -158,7 +179,7 @@ async function sendReport(snapshot) {
         title: '📊 Chester Weekly Usage Report',
         description:
             `Reporting window: <t:${Math.floor(new Date(windowStart).getTime() / 1000)}:f> → ${reportDate}\n` +
-            `*All data is anonymous. No user or server identifiers are stored.*`,
+            `*No names or IDs of users or servers are stored: a server appears only as a pseudonymous hash.*`,
         color: 0x5865F2, // Discord blurple
         fields: [
             {
@@ -178,7 +199,7 @@ async function sendReport(snapshot) {
             },
             {
                 name: '🟢 Bot Process Uptime',
-                value: formatUptime(uptimeTicks),
+                value: formatUptime(uptimeTicks, windowStart),
                 inline: true,
             },
             {
@@ -196,10 +217,16 @@ async function sendReport(snapshot) {
         timestamp: new Date().toISOString(),
     };
 
-    await axios.post(webhookUrl, { embeds: [embed] }, {
-        headers: { 'Content-Type': 'application/json' },
-        timeout: 10_000,
-    });
+    try {
+        await axios.post(webhookUrl, { embeds: [embed] }, {
+            headers: { 'Content-Type': 'application/json' },
+            timeout: 10_000,
+        });
+    } catch (err) {
+        // The counters were reset before this was sent, so the log now holds the only copy of the week's figures.
+        console.error('[Analytics] The report could not be posted. Its figures:', JSON.stringify(snapshot));
+        throw err;
+    }
 
     console.log('[Analytics] Weekly report sent successfully.');
     return true;

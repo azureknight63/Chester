@@ -6,26 +6,29 @@
  * Anonymous, privacy-safe usage statistics store for Chester.
  *
  * Design principles:
- *   - No PII: guild IDs are stored only as an opaque truncated hash;
+ *   - No PII: a guild ID is stored only as a short keyed hash (HMAC with a random
+ *     secret that is kept in ANALYTICS_FILE and is never part of a snapshot);
  *     usernames and user IDs are never touched.
- *   - In-memory + persistent: counters live in memory and are debounced-written
- *     to ANALYTICS_FILE so a graceful restart preserves the week's data.
+ *   - In-memory + persistent: counters live in memory and are written to
+ *     ANALYTICS_FILE within DEBOUNCE_MS of a change, so a restart keeps the week's data.
  *   - Weekly reset: getSnapshotAndReset() returns the current window's stats,
  *     clears counters, and records previousServerCount for WoW comparison.
- *   - Uptime tracking is process-local (resets on crash/restart); the report
- *     notes the measurement window start time.
+ *   - Uptime ticks are persisted with the rest, so they carry across restarts: only
+ *     the minutes during which the bot is not running go uncounted.
  */
 
 const fsp = require('node:fs').promises;
 const path = require('node:path');
 const crypto = require('node:crypto');
+const engagement = require('./engagement');
+const { firstLine } = require('./engagementLog');
 
 // ---------------------------------------------------------------------------
 // Config
 // ---------------------------------------------------------------------------
 
 const ANALYTICS_FILE = path.join(__dirname, 'analytics_data.json');
-const DEBOUNCE_MS = 2_000; // max wait before flushing to disk
+const DEBOUNCE_MS = 2_000; // the longest a change waits before it is written
 
 // ---------------------------------------------------------------------------
 // Internal state
@@ -57,22 +60,24 @@ function makeEmptyStats() {
 let _stats = makeEmptyStats();
 let _persistTimer = null;
 let _initialized = false;
+let _hashKey = null;   // the secret of the guild hashes: made on first use, kept in the data file
 
 // ---------------------------------------------------------------------------
 // Hashing (privacy)
 // ---------------------------------------------------------------------------
 
 /**
- * Returns a 12-character hex digest of the input string.
- * Used to anonymise guild IDs before storing them.
- * One-way and unlinkable to the original Snowflake.
+ * Returns a 12-character keyed hash of the input string, stored in place of a guild ID.
+ * The key is random and secret, so knowing an ID is not enough to work out its hash from
+ * what a report shows. An ID keeps its hash for as long as the data file keeps the key.
  *
  * @param {string} value
  * @returns {string}
  */
 function anonymizeId(value) {
+    _hashKey ??= crypto.randomBytes(32).toString('hex');
     return crypto
-        .createHash('sha256')
+        .createHmac('sha256', _hashKey)
         .update(String(value))
         .digest('hex')
         .slice(0, 12);
@@ -83,23 +88,21 @@ function anonymizeId(value) {
 // ---------------------------------------------------------------------------
 
 /**
- * Debounced persist — schedules a disk write DEBOUNCE_MS after the last call.
- * Multiple rapid mutations collapse into a single write.
+ * Schedules a disk write within DEBOUNCE_MS. Mutations made while one is waiting go out
+ * with it; they do not put it off, so steady traffic cannot keep it from being written.
  */
 function schedulePersist() {
-    if (_persistTimer) clearTimeout(_persistTimer);
+    if (_persistTimer) return;
     _persistTimer = setTimeout(async () => {
         _persistTimer = null;
         await _persistNow();
     }, DEBOUNCE_MS);
 }
 
-/** Immediately writes the current stats to disk atomically. */
+/** Immediately writes the current stats to disk: whole or not at all, readable by the bot's own user only. */
 async function _persistNow() {
     try {
-        const tmpPath = ANALYTICS_FILE + '.tmp';
-        await fsp.writeFile(tmpPath, JSON.stringify(_stats, null, 2), 'utf8');
-        await fsp.rename(tmpPath, ANALYTICS_FILE);
+        engagement.writeFileAtomically(ANALYTICS_FILE, JSON.stringify({ ..._stats, hashKey: _hashKey }, null, 2));
     } catch (err) {
         console.error('[Analytics] Failed to persist stats:', err.message);
     }
@@ -112,11 +115,13 @@ async function _persistNow() {
 async function _load() {
     try {
         const raw = await fsp.readFile(ANALYTICS_FILE, 'utf8');
-        const parsed = JSON.parse(raw);
+        const { hashKey, ...saved } = JSON.parse(raw);
+        _hashKey = typeof hashKey === 'string' && hashKey ? hashKey : null;
         // Merge with defaults so new fields added in future versions are present.
-        _stats = Object.assign(makeEmptyStats(), parsed);
-    } catch {
-        // File missing or corrupt — start fresh.
+        _stats = Object.assign(makeEmptyStats(), saved);
+    } catch (err) {
+        // A missing file is a first run. Anything else is said, since the next write replaces what is there.
+        if (err?.code !== 'ENOENT') console.error('[Analytics] Could not load the saved stats, so they start from zero:', firstLine(err));
         _stats = makeEmptyStats();
     }
     _initialized = true;
@@ -251,6 +256,7 @@ module.exports = {
         _stats = makeEmptyStats();
         _initialized = false;
         _initPromise = null;
+        _hashKey = null;
         if (_persistTimer) { clearTimeout(_persistTimer); _persistTimer = null; }
     },
 };
