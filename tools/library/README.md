@@ -16,9 +16,13 @@ The `/library` command (`commands/library.js`) serves whichever the reader asks 
 node tools/library/build.js                 # every book in catalog.json
 node tools/library/build.js --only 130,204  # just those Gutenberg ids
 node tools/library/build.js --out C:\temp\preview --no-pdf
+node tools/library/build.js --report        # also count what each conversion dropped (contents tables etc.)
 ```
 
+* An unknown or misspelt option stops the run before anything is written.
 * Sources are downloaded once from gutenberg.org into `tools/library/.cache/` (git-ignored).
+* An illustration Gutenberg does not have (404) is named in a warning, left out, and makes the run exit with status 1.
+  Any other download failure fails that book, and its files in `library/` are left as they were.
 * PDFs and covers are rendered by a locally installed Chrome, Chromium or Edge; set `CHROME_PATH` if it is not found.
 * Output is reproducible: the EPUB timestamp is fixed (override with `LIBRARY_BUILD_DATE`).
 * Every EPUB is checked for well-formed XML and missing files before it is written.

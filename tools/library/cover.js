@@ -1,10 +1,9 @@
 'use strict';
 /** Typographic bookcloth cover: gilt double rule, small caps title, a little fleuron. Rendered to PNG by headless Chrome. */
 const fs = require('fs');
-const os = require('os');
 const path = require('path');
 const { esc } = require('./convert');
-const { screenshot, pngToJpeg } = require('./chrome');
+const { screenshot, pngToJpeg, withTempDir } = require('./chrome');
 
 // bookcloth colours: [cloth, deeper cloth]
 const CLOTHS = [
@@ -52,14 +51,13 @@ body{background:radial-gradient(ellipse at 50% 40%, ${c1} 0%, ${c2} 100%);
 
 /** Write an 800x1200 JPEG cover to `outJpg`. */
 async function makeCover(entry, author, outJpg) {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'chester-cover-'));
-  const file = path.join(tmp, 'cover.html');
-  fs.writeFileSync(file, coverHtml(entry, author));
-  try {
+  await withTempDir('chester-cover-', async (tmp) => {
+    const file = path.join(tmp, 'cover.html');
+    fs.writeFileSync(file, coverHtml(entry, author));
     const png = path.join(tmp, 'cover.png');
     await screenshot(file, png, 800, 1200);
     await pngToJpeg(png, outJpg);
-  } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+  });
   return outJpg;
 }
 

@@ -6,8 +6,16 @@ const attr = (s) => esc(s).replace(/"/g, '&quot;');
 
 const DROPCAP_START = /^(?:<[^>]+>)*[“"‘'(\[]?(?:<[^>]+>)*[A-Za-z]/;
 
+/** The sections that Contents lists, in the EPUB and the PDF alike. */
+const tocSections = (sections) => sections.filter((s) => s.kind !== 'front' && s.plainTitle);
+/** A section known only by its number ("IV"), which Contents then shows once. */
+const isNumberOnlyTitle = (s) => s.plainTitle === s.num;
+/** Maps an illustration's `src` to its place inside the book, or null for one that was not downloaded. */
+const imageHrefFor = (images) => (src) => (images.has(src) ? `images/${images.get(src).name}` : null);
+
 function renderBlocks(blocks, ctx = {}) {
   const out = [];
+  const firstClass = ctx.firstClass || 'first'; // quotations have their own, without the drop cap
   let first = true; // next paragraph opens a section / follows a break => no indent, drop cap
   for (const b of blocks) {
     switch (b.t) {
@@ -19,7 +27,7 @@ function renderBlocks(blocks, ctx = {}) {
       }
       case 'p': {
         const cls = [b.cls || ''];
-        if (first && !b.cls) cls.push('first');
+        if (first && !b.cls) cls.push(firstClass);
         out.push(`<p${cls.join(' ').trim() ? ` class="${cls.join(' ').trim()}"` : ''}>${b.html}</p>`);
         first = false;
         break;
@@ -34,7 +42,7 @@ function renderBlocks(blocks, ctx = {}) {
         break;
       }
       case 'quote':
-        out.push(`<blockquote>${renderBlocks(b.blocks, ctx).replace(/class="first"/g, 'class="qfirst"').replace(/<p class="first">/g, '<p class="qfirst">')}</blockquote>`);
+        out.push(`<blockquote>${renderBlocks(b.blocks, { ...ctx, firstClass: 'qfirst' })}</blockquote>`);
         first = true;
         break;
       case 'hr':
@@ -92,4 +100,4 @@ function renderSection(s, ctx) {
   return `<section id="${s.id}" class="chapter${sectionKind(s, ctx)}" epub:type="chapter">\n${head}\n${body}\n</section>`;
 }
 
-module.exports = { renderBlocks, renderSection };
+module.exports = { renderBlocks, renderSection, tocSections, isNumberOnlyTitle, imageHrefFor };
