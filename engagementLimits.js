@@ -12,7 +12,7 @@
 
 'use strict';
 
-// The units the timings below are written in, here and in engagementBackoff.js.
+// The time units, shared: the other modules that count in minutes, hours or days take them from here.
 const MINUTE_MS = 60_000;
 const HOUR_MS = 60 * MINUTE_MS;
 const DAY_MS = 24 * HOUR_MS;

@@ -684,6 +684,16 @@ describe('chester.js: with MEMORY=on, what was said to him is written down later
   });
 });
 
+describe('chester.js: welcome records expire with engagement off', () => {
+  test('logging in starts the sweep that the absent greeter would have done', () => {
+    const sweep = jest.spyOn(require('../engagementGreeter'), 'sweepWelcomedWhileOff').mockImplementation(() => () => { });
+    client.user = { ...client.user, tag: 'Chester#0447' };
+    client.emit('clientReady');
+    expect(sweep).toHaveBeenCalledTimes(1);
+    sweep.mockRestore();
+  });
+});
+
 describe('chester.js: the daily quotation', () => {
   test('the job is scheduled every 15 minutes (each channel is sent its own 06:00), and a failing run ends quietly', async () => {
     const daily = scheduled.filter((s) => s.expression === require('../dailyQuotes').CRON_SCHEDULE);

@@ -31,10 +31,10 @@
 'use strict';
 
 const {
-  LEVEL_OFF, LEVELS, DEFAULT_HOURS, MAX_CHANNELS, AVAILABLE, ERROR_CODES, isEnabled, defaultFile,
+  LEVEL_OFF, LEVELS, DEFAULT_HOURS, MAX_CHANNELS, AVAILABLE, ERROR_CODES, isSwitchedOn, isEnabled, defaultFile,
 } = require('./engagementConfig');
 const { neededIntents, gatewayIntents, explainLoginFailure } = require('./engagementIntents');
-const { isValidTimeZone, isHour, isSnowflake } = require('./engagementRecords');
+const { isValidTimeZone, isHour, isSnowflake, isPlainObject } = require('./engagementRecords');
 const { writeDurably, writeFileAtomically, removeQuietly, withoutBom } = require('./engagementPersistence');
 const { createStore, getStore, _resetShared } = require('./engagementStore');
 
@@ -45,6 +45,7 @@ module.exports = {
   MAX_CHANNELS,
   AVAILABLE,
   ERROR_CODES,
+  isSwitchedOn,
   isEnabled,
   neededIntents,
   gatewayIntents,
@@ -52,6 +53,7 @@ module.exports = {
   isValidTimeZone,
   isHour,
   isSnowflake,
+  isPlainObject,
   writeDurably,
   writeFileAtomically,
   removeQuietly,

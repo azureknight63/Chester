@@ -17,6 +17,7 @@ const EXPORTS = {
   MAX_CHANNELS: 'number',
   AVAILABLE: 'object',
   ERROR_CODES: 'object',
+  isSwitchedOn: 'function',
   isEnabled: 'function',
   neededIntents: 'function',
   gatewayIntents: 'function',
@@ -24,6 +25,7 @@ const EXPORTS = {
   isValidTimeZone: 'function',
   isHour: 'function',
   isSnowflake: 'function',
+  isPlainObject: 'function',
   writeDurably: 'function',
   writeFileAtomically: 'function',
   removeQuietly: 'function',
@@ -264,9 +266,9 @@ describe('the time zone cache', () => {
 // ---------------------------------------------------------------------------------------------------
 
 const HOME = {
-  engagementConfig: ['LEVEL_OFF', 'LEVELS', 'DEFAULT_HOURS', 'MAX_CHANNELS', 'AVAILABLE', 'ERROR_CODES', 'isEnabled', 'defaultFile'],
+  engagementConfig: ['LEVEL_OFF', 'LEVELS', 'DEFAULT_HOURS', 'MAX_CHANNELS', 'AVAILABLE', 'ERROR_CODES', 'isSwitchedOn', 'isEnabled', 'defaultFile'],
   engagementIntents: ['neededIntents', 'gatewayIntents', 'explainLoginFailure'],
-  engagementRecords: ['isValidTimeZone', 'isHour', 'isSnowflake'],
+  engagementRecords: ['isValidTimeZone', 'isHour', 'isSnowflake', 'isPlainObject'],
   engagementPersistence: ['writeDurably', 'writeFileAtomically', 'removeQuietly', 'withoutBom'],
   engagementStore: ['createStore', 'getStore', '_resetShared'],
 };

@@ -11,12 +11,18 @@
 'use strict';
 
 const { ChannelType, PermissionFlagsBits: Permission } = require('discord.js');
+const engagement = require('./engagement');
 
 const DISCORD_EPOCH = 1420070400000n;                  // a snowflake id holds the time it was made, counted from here
-const SNOWFLAKE_SHAPE = /^\d{5,25}$/;                  // an id that BigInt can read (a malformed one must not throw)
 
 /** Chester as a member of the guild (a user object when that is not cached). */
 const selfOf = (guild, client) => guild?.members?.me ?? client.user;
+
+/** Whether a message is for everyone (`@everyone` or `@here`, whether or not Discord let it notify anyone). */
+function mentionsEveryone(message) {
+  const content = typeof message.content === 'string' ? message.content : '';
+  return Boolean(message.mentions?.everyone) || content.includes('@everyone') || content.includes('@here');
+}
 
 /**
  * Whether Chester (`me`: see selfOf) can post in a channel: he has View Channel and Send Messages there, and no moderator
@@ -32,8 +38,7 @@ const canSpeakIn = (channel, me) => me?.isCommunicationDisabled?.() !== true
 function isAddressed(message, client) {
   const me = selfOf(message.guild, client);
   if (!me || typeof message.mentions?.has !== 'function') return true;
-  const content = typeof message.content === 'string' ? message.content : '';
-  return message.mentions.has(me) || content.includes('@everyone') || content.includes('@here');
+  return message.mentions.has(me) || mentionsEveryone(message);
 }
 
 /** A message a person wrote: it has an author who is not a bot, and it is not a webhook post or a system message. */
@@ -59,8 +64,8 @@ const isStarterChannel = (channel, guildId) => channel?.type === ChannelType.Gui
   && String(channel.guildId) === String(guildId)
   && typeof channel.messages?.fetch === 'function';
 
-/** When the last message of a channel or thread was made, from its id; null when it has none, or an id that is not one. */
-const lastMessageTime = (channel) => (SNOWFLAKE_SHAPE.test(String(channel.lastMessageId ?? '')) ? snowflakeTime(channel.lastMessageId) : null);
+/** When the last message of a channel or thread was made, from its id; null when it has none, or an id that is not one (BigInt would throw on it). */
+const lastMessageTime = (channel) => (engagement.isSnowflake(String(channel.lastMessageId ?? '')) ? snowflakeTime(channel.lastMessageId) : null);
 
 /**
  * When a channel last had anything said in it, from the id of its last message (or when it was
@@ -81,6 +86,7 @@ function lastActivityAt(channel) {
 module.exports = {
   selfOf,
   canSpeakIn,
+  mentionsEveryone,
   isAddressed,
   isPerson,
   offLimitsThread,

@@ -47,7 +47,8 @@ function sanitizeGuild(raw) {
   if (!raw || typeof raw !== 'object') return guild;
   if (LEVELS.includes(raw.level)) guild.level = raw.level;
   if (Array.isArray(raw.channels)) {
-    guild.channels = [...new Set(raw.channels.map(String).filter(isSnowflake))].slice(0, MAX_CHANNELS);
+    // Strings only, as for opt-outs: an id written as a number has already lost digits, and would name another channel.
+    guild.channels = [...new Set(raw.channels.filter(isSnowflake))].slice(0, MAX_CHANNELS);
   }
   if (raw.greet && typeof raw.greet === 'object') {
     guild.greet.on = raw.greet.on === true;
@@ -92,15 +93,16 @@ function fromSaved(saved) {
     }
   }
 
-  if (saved.optOut !== undefined) {
-    if (!Array.isArray(saved.optOut)) {
-      unusable.push('"optOut" is not a list');
-    } else {
-      // Strings only: an id written as a number has already lost digits when it was parsed.
-      const ids = saved.optOut.filter(isSnowflake);
-      if (ids.length !== saved.optOut.length) unusable.push(`${saved.optOut.length - ids.length} opt-out entries are not valid ids`);
-      data.optOut = [...new Set(ids)];
-    }
+  if (saved.optOut === undefined) {
+    // The writer always writes the list, so a file that holds other things without it has lost it (a hand edit, say).
+    if (Object.keys(saved).length > 0) unusable.push('"optOut" is missing');
+  } else if (!Array.isArray(saved.optOut)) {
+    unusable.push('"optOut" is not a list');
+  } else {
+    // Strings only: an id written as a number has already lost digits when it was parsed.
+    const ids = saved.optOut.filter(isSnowflake);
+    if (ids.length !== saved.optOut.length) unusable.push(`${saved.optOut.length - ids.length} opt-out entries are not valid ids`);
+    data.optOut = [...new Set(ids)];
   }
   return { data, unusable };
 }
@@ -117,6 +119,7 @@ module.exports = {
   isValidTimeZone,
   isHour,
   isSnowflake,
+  isPlainObject,
   emptyData,
   defaultGuild,
   sanitizeGuild,

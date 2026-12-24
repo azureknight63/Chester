@@ -35,8 +35,10 @@ const { CLOCK_SKEW_MS } = require('./engagementJoins');
 const { HOUR_MS } = require('./engagementLimits');
 const { firstLine } = require('./engagementLog');
 
-// How many welcomes are remembered at most (the cap is about 80 an hour per server). When the oldest has to
-// go, `since` moves up to its time, so that nobody whose welcome was forgotten can be welcomed again.
+// How many welcomes are remembered at most. One server can add 500 an hour (everyone present is recorded: 50 waiting,
+// MAX_WAITING, times 10 posts, MAX_WELCOMES_PER_HOUR, engagementGreeter.js), so a raid that goes on can fill this before
+// anything expires. When the oldest has to go, `since` moves up to its time, so that nobody whose welcome was forgotten
+// can be welcomed again.
 const MAX_WELCOMED_KEPT = 20_000;
 const WELCOMED_FILE_VERSION = 1;
 const MAX_FILE_BYTES = 4 * 1024 * 1024;   // a full record is about a megabyte: a larger file is not one of ours
@@ -59,8 +61,11 @@ function isUsableRecord(saved, t) {
   return Boolean(saved.welcomed) && typeof saved.welcomed === 'object' && !Array.isArray(saved.welcomed);
 }
 
+/** Whether a welcome made at `when` has been remembered long enough at time `t`. */
+const isExpired = (when, t, keepMs) => t - when >= keepMs;
+
 /** Whether one saved welcome is believed and still wanted at `t`: a well-formed key, a time that is not from the future, and not expired. */
-const isKeptEntry = (key, when, t, keepMs) => KEY_PATTERN.test(key) && Number.isFinite(when) && when <= t + CLOCK_SKEW_MS && t - when < keepMs;
+const isKeptEntry = (key, when, t, keepMs) => KEY_PATTERN.test(key) && Number.isFinite(when) && when <= t + CLOCK_SKEW_MS && !isExpired(when, t, keepMs);
 
 /**
  * @param {object}   options
@@ -82,6 +87,7 @@ function createWelcomedRecord({ file, now, log, keepMs, maxKept = MAX_WELCOMED_K
   let sweptAt = -Infinity;
 
   const keyOf = (guildId, id) => `${guildId}:${id}`;
+  const trusted = () => Boolean(file) && !unreadable && !unsaved;   // there is a record on disk, and it is sound
   const drop = (key) => { at.delete(key); replaced.delete(key); };
 
   function save() {
@@ -145,7 +151,7 @@ function createWelcomedRecord({ file, now, log, keepMs, maxKept = MAX_WELCOMED_K
   /** Drops the welcomes that have expired, oldest first, and the oldest beyond the cap. */
   function prune(t) {
     for (const [key, when] of at) {
-      if (t - when < keepMs) break;   // oldest first: the rest are younger
+      if (!isExpired(when, t, keepMs)) break;   // oldest first: the rest are younger
       drop(key);
     }
     while (at.size > maxKept) {
@@ -198,18 +204,18 @@ function createWelcomedRecord({ file, now, log, keepMs, maxKept = MAX_WELCOMED_K
       if (changed) save();
     },
 
-    /** Once an hour: lets go of every welcome that has expired, and writes the record again if there were any. */
+    /** Once an hour: lets go of every welcome that has expired, and writes the record again if there were any, or if the last write failed. */
     sweep(t) {
       load();
       if (t - sweptAt < SWEEP_EVERY_MS) return;
       sweptAt = t;
       let dropped = false;
       for (const [key, when] of at) {
-        if (t - when < keepMs) continue;
+        if (!isExpired(when, t, keepMs)) continue;
         drop(key);
         dropped = true;
       }
-      if (dropped) save();
+      if (dropped || unsaved) save();   // a write that failed for a passing reason is made good here, not only by the next welcome
     },
 
     /**
@@ -219,13 +225,13 @@ function createWelcomedRecord({ file, now, log, keepMs, maxKept = MAX_WELCOMED_K
     coversJoin(joinedAt) {
       load();
       // `since` is not enough: the cap moves it up whether or not there is a record on disk to rely on.
-      return Boolean(file) && !unreadable && !unsaved && Number.isFinite(since) && joinedAt >= since + CLOCK_SKEW_MS;
+      return trusted() && Number.isFinite(since) && joinedAt >= since + CLOCK_SKEW_MS;
     },
 
     /** For the tests. */
     status() {
       load();
-      return { since, kept: at.size, trouble: !file || unreadable || unsaved };
+      return { since, kept: at.size, trouble: !trusted() };
     },
   };
 }

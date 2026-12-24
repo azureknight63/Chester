@@ -228,7 +228,7 @@ down) that channel is tried again after ten minutes, behind the other quiet chan
 looks themselves are limited too: a server gets at most twelve a day, however many channels are quiet.
 Only ordinary text channels are used (not threads, forums or announcement channels). These looks come after
 any waiting messages and use the same providers and limits; if the channel wakes up while the model is
-thinking, nothing is posted. Anyone who replies to his post, or mentions him, is answered the normal way.
+thinking, or someone whose words or name it was shown runs `/quiet`, nothing is posted. Anyone who replies to his post, or mentions him, is answered the normal way.
 
 **Greetings.** `/engage greet enabled:True [channel]` turns greetings on for the server, in the channel
 named, else the one chosen before, else the server's system channel. The channel must be an ordinary text or
@@ -250,9 +250,9 @@ unknown channel): after a timeout or a network error the message may be up alrea
 the worse outcome, so it is kept. When the settings are kept on disk (not with `ENGAGEMENT_FILE=off`) the
 record is kept too, beside them in `engagement.welcomed.json`, for a little over three days and for 20,000
 welcomes at most, so that it outlasts a restart; it begins the first time the bot starts with it, and what
-has expired is removed from the file within the hour. `/quiet` does not erase a member from it: their id
-and the time of their welcome can stay in that file for about three days after they opt out (an id and a
-time, nothing else; the opt-out wins anyway: he does not welcome them).
+has expired is removed from the file within the hour. Neither `/quiet` nor `/forgetme` erases a member from
+it: their id and the time of their welcome can stay in that file for about three days afterwards (an id and
+a time, nothing else; an opt-out wins anyway: he does not welcome them).
 
 *What is said.* Joins are gathered for two minutes and then welcomed together, in **one** message:
 *"Welcome @a, @b and @c! ..."*, followed by a sentence or two in Chesterton's voice. Only the newcomers
@@ -324,12 +324,13 @@ you do `engagement.json`.
 
 **If the file goes wrong.** Settings, above all opt-outs, are never silently overwritten:
 
-- A file that is not valid JSON (a write cut short, say) is moved aside as `engagement.json.corrupt-<time>`.
+- A file that is not valid JSON (a write cut short, say) is kept aside as `engagement.json.corrupt-<time>`.
   He then starts with the `/quiet` opt-outs that can still be read out of it and no other settings, so
-  servers are back at level `off`. The log says how many opt-outs were recovered, and `/engage status`
+  servers are back at level `off`. When there are opt-outs to carry over, the file is copied rather than
+  moved and is replaced only once they have been saved, so a full disk cannot lose them. The log says how many opt-outs were recovered, and `/engage status`
   carries a note. If you restore the original, do it while the bot is stopped, or it is overwritten.
 - A file that is valid JSON but only partly understood (a hand edit with a wrong type, an opt-out id that is
-  not a string) is used as far as it can be, and a copy of the original is kept as
+  not a string, the list of opt-outs missing) is used as far as it can be, and a copy of the original is kept as
   `engagement.json.corrupt-<time>`, with a log line saying what was left out. A byte-order mark added by a
   Windows editor is not a problem.
 - A file that cannot be read (or a damaged one that cannot be moved or copied aside) is left alone: every

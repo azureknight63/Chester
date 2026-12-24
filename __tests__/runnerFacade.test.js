@@ -259,7 +259,7 @@ describe('what each piece of the runner exports', () => {
       'BLOCKED_MS', 'CHANNEL_REFUSED', 'DAY_MS', 'FETCH_LIMIT', 'HOUR_MS' /* added */, 'IDLE_FORGET_MS', 'LLM_OPTIONS', 'MAX_TARGET_AGE_MS', 'MESSAGE_SKIPPED',
       'MINUTE_MS' /* added */, 'PROACTIVE_PROVIDERS', 'SETTLE_LIMIT_MS', 'SETTLE_MS', 'STARTER_CONTEXT_MAX_AGE_MS', 'STARTER_RETRY_MS', 'STARTER_SHORTLIST', 'TICK_MS',
     ],
-    engagementChannel: ['canSpeakIn', 'isAddressed', 'isNewer', 'isPerson', 'isStarterChannel', 'lastActivityAt', 'newestId', 'newestMessage', 'offLimitsThread', 'selfOf', 'snowflakeTime'],
+    engagementChannel: ['canSpeakIn' /* added */, 'isAddressed', 'mentionsEveryone' /* added */, 'isNewer', 'isPerson', 'isStarterChannel', 'lastActivityAt', 'newestId', 'newestMessage', 'offLimitsThread', 'selfOf', 'snowflakeTime'],
     engagementRunnerState: ['createRunnerState', 'newChannelEntry' /* added */],
     engagementWatch: ['createWatcher'],
     engagementAct: ['createActor'],
@@ -284,6 +284,62 @@ describe('what each piece of the runner exports', () => {
     expect(limits.STARTER_RETRY_MS).toBe(600_000);
     expect(backoffModule.BACKOFF_START_MS).toBe(300_000);
     expect(backoffModule.BACKOFF_MAX_MS).toBe(3_600_000);
+  });
+});
+
+describe('whether a message is for everyone', () => {
+  test.each([
+    ['Discord marked it as one', { mentions: { everyone: true }, content: 'look' }, true],
+    ['it says @everyone without the permission to ping', { mentions: { everyone: false }, content: 'hey @everyone' }, true],
+    ['it says @here', { mentions: {}, content: '@here now' }, true],
+    ['it is an ordinary message', { mentions: { everyone: false }, content: 'everyone is here' }, false],
+    ['it has no text and no mentions', {}, false],
+  ])('%s', (_name, message, expected) => {
+    expect(channelModule.mentionsEveryone(message)).toBe(expected);
+  });
+});
+
+describe('asking the model, on the runner\'s behalf', () => {
+  function outcomes({ chat = jest.fn(async () => ({ text: 'ok', model: 'groq:test' })), available = true, active = 0 } = {}) {
+    const state = createRunnerState({ log: quiet() });
+    const llm = { chat, isAvailable: jest.fn(() => available) };
+    const onLlmCall = jest.fn();
+    const made = createOutcomes({ llm, traffic: { active: () => active }, now: () => NOON, log: quiet(), onLlmCall, state });
+    return { ...made, llm, onLlmCall, state };
+  }
+
+  test('a call is made on the terms of unprompted work, and its answer counted and handed back', async () => {
+    const { askModel, llm, onLlmCall } = outcomes();
+    expect(await askModel(['a prompt'])).toEqual({ text: 'ok', model: 'groq:test' });
+    expect(llm.chat).toHaveBeenCalledWith(['a prompt'], { providers: ['groq', 'cerebras'], skipResting: true, max_tokens: 1024, temperature: 0.7 });
+    expect(onLlmCall).toHaveBeenCalledWith(true, 'groq:test');
+  });
+
+  test('a call that fails gives null, is counted, and begins the pause', async () => {
+    const { askModel, modelBlocked, onLlmCall } = outcomes({ chat: jest.fn(async () => { throw new Error('down'); }) });
+    expect(await askModel(['a prompt'])).toBeNull();
+    expect(onLlmCall).toHaveBeenCalledWith(false);
+    expect(modelBlocked(NOON)).toBe('paused');
+  });
+
+  test.each([
+    [{}, null],
+    [{ active: 1 }, 'mention'],
+    [{ available: false }, 'no-model'],
+    [{ active: 1, available: false }, 'mention'],
+  ])('what stands in the way: %p gives %p', (options, expected) => {
+    expect(outcomes(options).modelBlocked(NOON)).toBe(expected);
+  });
+});
+
+describe('what is said when Discord refuses a channel', () => {
+  test('says how long it is left alone, from the length it really is', () => {
+    const state = createRunnerState({ log: quiet() });
+    const complain = jest.fn();
+    state.complain = complain;
+    const { actionFailed } = createOutcomes({ now: () => NOON, log: quiet(), onLlmCall: jest.fn(), state });
+    actionFailed('400000000000000001', { code: 50013 }, NOON);
+    expect(complain).toHaveBeenCalledWith(expect.any(String), expect.stringContaining('leaving it alone for 60 min.'), NOON);
   });
 });
 
@@ -502,7 +558,7 @@ describe('the pieces of the runner share the one memory they are handed', () => 
     const channelInfo = { id: '400000000000000001', isThread: false, parentId: null };
 
     test('is for the server and the channel it is governed by, with the times of that first activity and nothing considered yet', () => {
-      expect(newChannelEntry(channelInfo, GUILD_ID, NOON)).toEqual({ guildId: GUILD_ID, governedId: '400000000000000001', firstAt: NOON, newestAt: NOON, dirty: false, seenThrough: null });
+      expect(newChannelEntry(channelInfo, GUILD_ID, NOON)).toEqual({ guildId: GUILD_ID, governedId: '400000000000000001', firstAt: NOON, burstAt: NOON, newestAt: NOON, dirty: false, seenThrough: null });
     });
 
     test('is governed by the parent when the activity was in a thread, and holds the server id as text', () => {

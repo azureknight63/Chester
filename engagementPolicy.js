@@ -25,10 +25,7 @@
 'use strict';
 
 const { isValidTimeZone, isHour, DEFAULT_HOURS } = require('./engagement');
-
-const MINUTE = 60_000;
-const HOUR = 60 * MINUTE;
-const DAY = 24 * HOUR;
+const { MINUTE_MS: MINUTE, HOUR_MS: HOUR, DAY_MS: DAY } = require('./engagementLimits');
 
 /** The behaviours a level can allow. */
 const BEHAVIOURS = Object.freeze(['react', 'chime', 'start']);
@@ -69,13 +66,18 @@ const RULES = Object.freeze({
 });
 
 /**
- * How long the Governor must remember something he did. A day, except for conversation-starters,
- * whose cap looks back as far as the longest starterEveryMs of any level. Derived from RULES, so a
- * longer window cannot be set without the Governor remembering that long (it would otherwise
- * forget a starter after a day and allow the next one early).
+ * How long the Governor must remember something: a day, or longer where a level's window is longer.
+ * Derived from RULES, so a longer window cannot be set without the Governor remembering that long (it
+ * would otherwise forget after a day and allow the next one early).
  */
-const STARTER_MEMORY_MS = Math.max(DAY, ...Object.values(RULES).map((rules) => rules.starterEveryMs ?? 0));
-const retentionMs = (kind) => (kind === 'start' ? STARTER_MEMORY_MS : DAY);
+const longestOf = (field) => Math.max(DAY, ...Object.values(RULES).map((rules) => rules[field] ?? 0));
+const STARTER_MEMORY_MS = longestOf('starterEveryMs');
+const CHIME_MEMORY_MS = longestOf('chimeCooldownMs');
+const EVALUATION_MEMORY_MS = longestOf('evalEveryMs');
+const retentionMs = (kind) => {
+  if (kind === 'start') return STARTER_MEMORY_MS;
+  return kind === 'chime' ? CHIME_MEMORY_MS : DAY;
+};
 
 /** One line per level, for /engage and the docs. */
 const LEVEL_BLURB = Object.freeze({
@@ -291,7 +293,7 @@ class Governor {
       }
     }
     for (const [channelId, t] of this.evaluated) {
-      if (!(now - t >= DAY)) break;   // !(a >= b), not (a < b): keeps prune(NaN) leaving the schedule alone, as it always has
+      if (!(now - t >= EVALUATION_MEMORY_MS)) break;   // !(a >= b), not (a < b): keeps prune(NaN) leaving the schedule alone, as it always has
       this.evaluated.delete(channelId);
     }
   }
@@ -406,7 +408,7 @@ class Governor {
 
   /** What he has done in a server over the last 24 hours (for /engage status). */
   usage(guildId, now = Date.now()) {
-    const where = { guildId: String(guildId) };
+    const where = { guildId: idOf(guildId) };
     return Object.fromEntries(BEHAVIOURS.map((behaviour) => [behaviour, this.count(behaviour, now, DAY, where)]));
   }
 

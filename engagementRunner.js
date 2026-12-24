@@ -23,7 +23,7 @@
  *   engagementWatch.js     noticing activity, forgetting, and which channel is due
  *   engagementReader.js    reading a channel as the model will be shown it
  *   engagementAct.js       carrying out the model's answer: reactions and a reply
- *   engagementOutcomes.js  what a refused action, a failed call or an answer changes
+ *   engagementOutcomes.js  what a refused action, a failed call or an answer changes, and the asking of the model
  *   engagementStarter.js   choosing a silent channel and its sayings, and posting a starter
  *   engagementWelcome.js   how the greeter asks the model
  * What stays in this file is the order of things: the two kinds of look and a turn of the timer, with
@@ -152,12 +152,12 @@ function createRunner({
 
   // Each part is made from that context and, by name, the functions of earlier parts that it needs.
   const { allowedNow, abilities, mayStartIn } = createAccess(ctx);
-  const { actionFailed, modelFailed, modelAnswered, complainUnreadable } = createOutcomes(ctx);
+  const { actionFailed, modelBlocked, askModel, complainUnreadable } = createOutcomes(ctx);
   const watcher = createWatcher(ctx, { abilities });
   const { readChannel } = createReader(ctx);
   const { act } = createActor(ctx, { allowedNow, actionFailed });
   const starters = createStarters(ctx, { mayStartIn, actionFailed });
-  const greeter = createWelcome(ctx, { modelFailed, modelAnswered });
+  const greeter = createWelcome(ctx, { modelBlocked, askModel });
   let busy = false;
   let timer = null;
 
@@ -167,7 +167,7 @@ function createRunner({
    * One look at one channel: read, ask the model once, act. It is given what watcher.nextDue()
    * chose (its entry is a WatchedChannel) and resolves to one of the words tick() lists.
    */
-  async function evaluate({ watchedId, channel, entry, can }, t) {
+  async function evaluate({ watchedId, channel, entry }, t) {
     // The pause comes first: whatever happens next, this channel is not looked at again before it has passed.
     governor.markEvaluated({ channelId: entry.governedId }, t);
     entry.dirty = false;
@@ -199,14 +199,11 @@ function createRunner({
       canReact: nowCan.react,
       canReply: nowCan.chime,
     });
-    let result;
-    try {
-      result = await llm.chat(prompt, { ...LLM_OPTIONS });
-    } catch (err) {
+    const result = await askModel(prompt);
+    if (!result) {
       entry.dirty = true;   // judge the same messages when he is back, if they are still fresh enough
-      return modelFailed(err);
+      return 'model-failed';
     }
-    modelAnswered(result);
     entry.seenThrough = reading.newestId ?? entry.seenThrough;
 
     const judgement = judge.parseJudgement(result.text, { count: fresh.length, canReact: nowCan.react, canReply: nowCan.chime });
@@ -250,15 +247,12 @@ function createRunner({
     if (!mayStartIn(channel, guildId, now())) return 'not-allowed';   // changed while it was read: nothing is sent to the model
 
     starters.noteStarterLook(guildId, now());
-    let result;
-    try {
-      result = await llm.chat(judge.buildStarterPrompt({ channelName: channel.name, topic: channel.topic, context, quotes: sayings }), { ...LLM_OPTIONS });
-    } catch (err) {
+    const result = await askModel(judge.buildStarterPrompt({ channelName: channel.name, topic: channel.topic, context, quotes: sayings }));
+    if (!result) {
       // The pause after a failure holds everything back; this channel then waits behind the others rather than ahead of them.
       starterNextAt.set(watchedId, now() + STARTER_RETRY_MS);
-      return modelFailed(err);
+      return 'model-failed';
     }
-    modelAnswered(result);
 
     const verdict = judge.parseStarter(result.text, { count: sayings.length });
     if (!verdict.readable) {
@@ -303,10 +297,10 @@ function createRunner({
       // Whatever the greeter did, a refusal included, was this turn's work.
       const welcomed = await greeter.tick(t);
       if (welcomed) return welcomed;
-      if (traffic.active() > 0) return 'mention';
-      if (backoff.pausedAt(t)) return 'paused';
-      watcher.forgetStale(t);
-      if (!llm.isAvailable({ providers: PROACTIVE_PROVIDERS })) {
+      const blocked = modelBlocked(t);
+      if (blocked === 'mention' || blocked === 'paused') return blocked;
+      watcher.forgetStale(t);   // before the no-model exit: tidying does not wait for a model
+      if (blocked) {
         complain('no-model', '[Engagement] No Groq or Cerebras model is ready (no key, or all of them resting), so no unprompted activity for now.', t);
         return 'no-model';
       }

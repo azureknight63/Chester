@@ -5,10 +5,10 @@
 // (comments, defaults, one shared constant): a name that is added, dropped or renamed shows up here.
 
 const EXPORTS = {
-  engagementConfig: ['LEVEL_OFF', 'LEVELS', 'DEFAULT_HOURS', 'MAX_HOUR', 'MAX_CHANNELS', 'AVAILABLE', 'ERROR_CODES', 'isEnabled', 'defaultFile'],
+  engagementConfig: ['LEVEL_OFF', 'LEVELS', 'DEFAULT_HOURS', 'MAX_HOUR', 'MAX_CHANNELS', 'AVAILABLE', 'ERROR_CODES', 'isSwitchedOn', 'isEnabled', 'defaultFile'],
   engagementIntents: ['neededIntents', 'gatewayIntents', 'explainLoginFailure'],
   engagementRecords: [
-    'isValidTimeZone', 'isHour', 'isSnowflake', 'emptyData', 'defaultGuild', 'sanitizeGuild', 'isDefaultGuild', 'fromSaved', 'salvageOptOut',
+    'isValidTimeZone', 'isHour', 'isSnowflake', 'isPlainObject', 'emptyData', 'defaultGuild', 'sanitizeGuild', 'isDefaultGuild', 'fromSaved', 'salvageOptOut',
   ],
   engagementPersistence: ['writeDurably', 'writeFileAtomically', 'removeQuietly', 'withoutBom', 'createSettingsFile'],
   engagementStore: ['createStore', 'getStore', '_resetShared'],
@@ -17,7 +17,7 @@ const EXPORTS = {
   engagementWelcomed: ['MAX_WELCOMED_KEPT', 'WELCOMED_FILE_VERSION', 'welcomedFileFor', 'createWelcomedRecord'],
   engagementGreeter: [
     'QUARANTINE_FLAGS', 'GATHER_MS', 'MAX_WAITING', 'MAX_NAMED', 'MAX_WELCOMES_PER_HOUR', 'REMEMBER_WELCOMED_MS', 'KEEP_WELCOMED_MS',
-    'FIXED_WELCOMES', 'createGreeter',
+    'FIXED_WELCOMES', 'createGreeter', 'sweepWelcomedWhileOff',
   ],
 };
 

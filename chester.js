@@ -12,6 +12,8 @@ const analytics = require('./analytics');
 const analyticsReport = require('./analyticsReport');
 const engagement = require('./engagement');
 const engagementRunner = require('./engagementRunner');
+const engagementGreeter = require('./engagementGreeter');
+const { mentionsEveryone } = require('./engagementChannel');
 const memoryStore = require('./memoryStore');
 const memoryNotice = require('./memoryNotice');
 const { firstLine } = require('./engagementLog');
@@ -362,6 +364,7 @@ if (memoryNotifier) listenForMembers(memoryNotifier);
 discordClient.on('clientReady', () => {
 	console.log(`Logged in to Discord as ${discordClient.user.tag}!`);
 	engagementRun?.start();
+	if (!engagementRun) engagementGreeter.sweepWelcomedWhileOff();   // what the record of welcomes holds still expires
 	memoryNotifier?.start();
 	memoryStore.startSweeping();   // removes expired memories from disk, whatever MEMORY says: it only ever deletes
 });
@@ -431,9 +434,7 @@ discordClient.on('messageCreate', async (message) => {
 	let mentionDone = () => { };   // set once this turns out to be a mention (see below)
 	try {
 		if (message.author.bot) return; // Do not respond to this bot's own messages. That would be silly.
-		if (message.mentions.everyone || message.content.includes('@everyone') || message.content.includes('@here')) {
-			return; // Check if the message mentions @everyone or @here.
-		}
+		if (mentionsEveryone(message)) return;
 		// has() counts a mention of a role Chester holds as a mention of him, as well as one of him.
 		if (!message.mentions.has(discordClient.user)) return;
 

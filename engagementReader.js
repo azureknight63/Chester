@@ -24,6 +24,9 @@ function createReader({ client, store }) {
    * replied to by him, and not too old. `seenThrough` is the newest message id already considered
    * (null: none, as when looking for a starter, which does not use `fresh`). `newestAuthorId` is
    * who wrote the newest message of all, whether or not it is shown.
+   *
+   * @returns {Promise<{rows: {message: object, name: string, text: string, fresh: boolean}[], book: {names: Map<string, string>},
+   *   botId: string|undefined, newestId: string|null, newestAuthorId: string|undefined}>}
    */
   async function readChannel(channel, seenThrough, t) {
     const fetched = await channel.messages.fetch({ limit: FETCH_LIMIT });
