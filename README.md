@@ -33,13 +33,13 @@ sudo apt-get install -y libnss3 libgconf-2-4 libxss1 libasound2
 curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.39.5/install.sh | bash
 source ~/.nvm/nvm.sh
 
-# Install Node.js version 21.2.0
-nvm install 21.2.0
-nvm use 21.2.0
-nvm alias default 21.2.0
+# Install Node.js 24 (package.json asks for 24 or later)
+nvm install 24
+nvm use 24
+nvm alias default 24
 
-# Install the project dependencies
-npm install axios@^1.6.3 discord.js@^14.16.0 jsdom@^23.0.1 @huggingface/inference@^4.4.0 dotenv@^17.1.0 grep@^0.1.0 node-cron@^3.0.3
+# Install the project dependencies, at the versions in package-lock.json
+npm ci
 
 
 You will also need to create a Discord bot to handle interaction with the Discord
@@ -76,7 +76,15 @@ only in the default order is skipped silently.
   slug or a comma-separated list), defaulting to the slugs in `providers.js`.
 - Adding another OpenAI-compatible host is one entry in `providers.js`.
 
-**Check your setup** (spends no tokens; it only asks each host for its model list):
+**What is sent to them.** To answer a mention, the model is given his instructions, up to the last ten messages
+of the channel (other members' as well as the asker's) and anything he [remembers](#memory) that bears on it.
+OpenRouter's free models are run by third-party hosts, some of which may log or train on what they are sent,
+depending on the privacy settings of your OpenRouter account; Chester does not ask OpenRouter to leave any of
+them out. To keep conversations off OpenRouter, set `LLM_PROVIDERS=groq,cerebras`. Tell your members what
+applies to your set-up.
+
+**Check your setup** (spends no tokens; it only asks each host for its model list, and OpenRouter, whose list
+is public, about the key):
 
     npm run check:providers
 
@@ -103,8 +111,12 @@ OpenRouter's *daily* free-model cap is handled separately: it is per account, so
 whole provider rests until 00:00 UTC instead of each model failing in turn.
 
 **How failures are remembered.** A model that fails goes to the back of the queue, resting longer each
-time it keeps failing (30 min, 1 h, 2 h ... up to 24 h) and is restored by a success. The memory
-survives restarts (`.model_health.json`, git-ignored). Each attempt has a hard time limit
+time it keeps failing, and is restored by a success. A rate limit, a server error, a host that cannot be
+reached, or a request refused for what was in it (400, 413, 422) rests it briefly (1, 2, 4 ... up to 10 min,
+or what a 429's `Retry-After` says); a timeout, an empty reply or another 4xx rests it for longer (30 min,
+1 h, 2 h ... up to 24 h). That memory survives restarts (`.model_health.json`, git-ignored). A rejected key
+(401) or an account without quota (402) rests the whole provider for 30 minutes instead, in memory only, so a
+restart after putting it right starts clean. Each attempt has a hard time limit
 (`LLM_TIMEOUT_MS`, default 30 s) and one reply has an overall limit (`LLM_TOTAL_TIMEOUT_MS`, default 90 s).
 Replies are asked to use low reasoning effort (`LLM_REASONING_EFFORT`, `off` to disable) because most
 free models are reasoning models whose hidden thinking uses up the token budget.

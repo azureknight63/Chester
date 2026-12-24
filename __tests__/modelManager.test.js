@@ -14,6 +14,7 @@ jest.mock('fs');
 
 let axios;
 let fs;
+let engagement;
 
 function makeModel(overrides = {}) {
     return {
@@ -39,13 +40,22 @@ beforeEach(() => {
     jest.resetModules();
     axios = require('axios');
     fs = require('fs');
+    engagement = require('../engagement');
     process.env.OPENROUTER_API_KEY = 'test-key';
     fs.readFileSync.mockImplementation(() => {
         throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
     });
-    fs.writeFileSync.mockImplementation(() => { });
+    // The disk takes every byte it is given, so that the atomic writer runs to the end.
+    fs.openSync.mockReturnValue(7);
+    fs.writeSync.mockImplementation((_fd, bytes, done) => bytes.length - done);
+    fs.fsyncSync.mockImplementation(() => { });
+    fs.closeSync.mockImplementation(() => { });
+    fs.rmSync.mockImplementation(() => { });
     fs.renameSync.mockImplementation(() => { });
 });
+
+/** What was written to the cache's temporary file. */
+const writtenText = () => Buffer.concat(fs.writeSync.mock.calls.map((c) => c[1])).toString('utf8');
 
 function load() { return require('../modelManager'); }
 
@@ -175,20 +185,38 @@ describe('deduplication', () => {
 });
 
 describe('writeCache — atomic write', () => {
-    test('writes to .tmp file then renames to final cache path', async () => {
+    test('writes a .tmp file, flushes it to disk, then renames it over the cache', async () => {
         mockFetches([], [MODEL_A]);
         await load().refreshModels();
-        const tmpWrite = fs.writeFileSync.mock.calls.find(([p]) => String(p).endsWith('.tmp'));
-        const renameCall = fs.renameSync.mock.calls[0];
-        expect(tmpWrite).toBeDefined();
-        expect(renameCall[0]).toMatch(/\.tmp$/);
-        expect(renameCall[1]).toMatch(/model_cache\.json$/);
+        expect(fs.openSync.mock.calls[0][0]).toMatch(/model_cache\.json\.tmp$/);
+        const [from, to] = fs.renameSync.mock.calls[0];
+        expect(from).toMatch(/\.tmp$/);
+        expect(to).toMatch(/model_cache\.json$/);
+        expect(fs.fsyncSync.mock.invocationCallOrder[0]).toBeLessThan(fs.renameSync.mock.invocationCallOrder[0]);
+    });
+
+    test('a rename that fails leaves no temporary file behind', async () => {
+        jest.spyOn(console, 'error').mockImplementation(() => { });
+        fs.renameSync.mockImplementation(() => { throw new Error('EBUSY'); });
+        mockFetches([], [MODEL_A]);
+        await load().refreshModels();
+        const removals = fs.rmSync.mock.calls.map((c, i) => [c[0], fs.rmSync.mock.invocationCallOrder[i]]);
+        const after = removals.filter(([, order]) => order > fs.renameSync.mock.invocationCallOrder[0]);
+        expect(after.map(([file]) => file)).toEqual([expect.stringMatching(/model_cache\.json\.tmp$/)]);
     });
 
     test('writeCache failure is non-fatal — refreshModels still returns results', async () => {
-        fs.writeFileSync.mockImplementation(() => { throw new Error('disk full'); });
+        jest.spyOn(console, 'error').mockImplementation(() => { });
+        fs.openSync.mockImplementation(() => { throw new Error('disk full'); });
         mockFetches([], [MODEL_A]);
         expect(await load().refreshModels()).toContain('vendor/model-a');
+    });
+
+    test('goes through the writer the other files the bot keeps use', async () => {
+        const write = jest.spyOn(engagement, 'writeFileAtomically');
+        mockFetches([], [MODEL_A]);
+        await load().refreshModels();
+        expect(write).toHaveBeenCalledWith(expect.stringMatching(/model_cache\.json$/), expect.any(String));
     });
 });
 
@@ -205,7 +233,7 @@ describe('cache — versioning', () => {
     test('refreshed lists are written to disk with the current version', async () => {
         mockFetches([], [MODEL_A]);
         await load().refreshModels();
-        const written = JSON.parse(fs.writeFileSync.mock.calls[0][1]);
+        const written = JSON.parse(writtenText());
         expect(written.version).toBe(2);
         expect(written.models).toEqual(['vendor/model-a']);
     });
@@ -316,5 +344,77 @@ describe('roleplay fetch failure — graceful degradation', () => {
             .mockRejectedValueOnce(new Error('timeout'))
             .mockRejectedValueOnce(new Error('503 unavailable'));
         await expect(load().refreshModels()).rejects.toThrow('503 unavailable');
+    });
+});
+
+describe('a fetch that fails while there is an old list', () => {
+    const HOUR = 60 * 60 * 1000;
+    let now;
+
+    const oldCache = (overrides = {}) => JSON.stringify({
+        version: 2, fetchedAt: now - 25 * HOUR, models: ['vendor/old-a', 'vendor/old-b'], ...overrides,
+    });
+    const offline = () => axios.get.mockRejectedValue(new Error('503 unavailable'));
+
+    beforeEach(() => {
+        now = 1_000_000_000_000;
+        jest.spyOn(Date, 'now').mockImplementation(() => now);
+        jest.spyOn(console, 'warn').mockImplementation(() => { });
+        jest.spyOn(console, 'log').mockImplementation(() => { });
+    });
+
+    test('the old list is used', async () => {
+        fs.readFileSync.mockReturnValue(oldCache());
+        offline();
+        expect(await load().getFreeModels()).toEqual(['vendor/old-a', 'vendor/old-b']);
+    });
+
+    test('nothing is fetched again for an hour, and then it is', async () => {
+        fs.readFileSync.mockReturnValue(oldCache());
+        offline();
+        const { getFreeModels } = load();
+        await getFreeModels();
+        const fetches = axios.get.mock.calls.length;
+        now += HOUR - 1000;
+        await getFreeModels();
+        expect(axios.get).toHaveBeenCalledTimes(fetches);
+
+        now += 2000;
+        axios.get.mockResolvedValue(envelope([MODEL_A]));
+        expect(await getFreeModels()).toEqual(['vendor/model-a']);
+    });
+
+    test('a later refresh that works replaces the old list at once', async () => {
+        fs.readFileSync.mockReturnValue(oldCache());
+        offline();
+        const { getFreeModels, refreshModels } = load();
+        await getFreeModels();
+        axios.get.mockResolvedValue(envelope([MODEL_A]));
+        await refreshModels();                                  // the daily job
+        now += 3 * HOUR;
+        axios.get.mockClear();
+        expect(await getFreeModels()).toEqual(['vendor/model-a']);
+        expect(axios.get).not.toHaveBeenCalled();
+    });
+
+    test('a list written by older ranking rules is not fallen back on', async () => {
+        fs.readFileSync.mockReturnValue(oldCache({ version: 1 }));
+        offline();
+        await expect(load().getFreeModels()).rejects.toThrow('503 unavailable');
+    });
+});
+
+describe('the request to OpenRouter', () => {
+    test('carries the attribution of this repository and the trimmed key', async () => {
+        process.env.OPENROUTER_API_KEY = '  test-key \n';
+        mockFetches([], [MODEL_A]);
+        await load().refreshModels();
+        const [url, config] = axios.get.mock.calls[0];
+        expect(url).toBe('https://openrouter.ai/api/v1/models');
+        expect(config.headers).toEqual({
+            Authorization: 'Bearer test-key',
+            'HTTP-Referer': 'https://github.com/azureknight63/Chester',
+            'X-Title': 'Chester',
+        });
     });
 });

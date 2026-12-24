@@ -139,3 +139,24 @@ describe('registry sanity', () => {
     expect(p.ranked === true || (typeof p.defaultModel === 'string' && p.defaultModel.length > 0)).toBe(true);
   });
 });
+
+describe('safeText', () => {
+  const { safeText } = require('../providers');
+
+  test('the key is blanked before the cut, so no part of it can be left showing', () => {
+    const key = 'sk-abcdefghijklmnopqrstuvwxyz';
+    const out = safeText(`${'x'.repeat(190)}${key}`, key);
+    expect(out).toHaveLength(195);                  // 190 x's and "[key]"
+    expect(out.endsWith('[key]')).toBe(true);
+    expect(out).not.toContain('sk-a');
+  });
+
+  test('line breaks, escapes and direction overrides become spaces', () => {
+    expect(safeText('a\r\nb\u001b[31mc\u202ed\u2028e')).toBe('a b [31mc d e');
+  });
+
+  test('something that is not text is written as JSON, and nothing at all is not a crash', () => {
+    expect(safeText({ code: 429 })).toBe('{"code":429}');
+    expect(safeText(undefined)).toBe('undefined');
+  });
+});

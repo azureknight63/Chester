@@ -11,10 +11,14 @@
  *      modelManager) plus a hard fallback; every other provider contributes its
  *      configured model(s).
  *   3. Candidates are tried in that order, but anything that failed recently goes
- *      to the back of the queue. A model that keeps failing is rested for longer
- *      each time (30 min, 1 h, 2 h ... up to 24 h), and that memory survives
- *      restarts. A provider whose key was rejected, or whose daily quota is spent,
- *      rests as a whole.
+ *      to the back of the queue, and is rested for longer each time it keeps
+ *      failing. A rate limit, a server error, a host that could not be reached or
+ *      a request refused for what was in it (400, 413, 422) rests briefly (1, 2,
+ *      4 ... up to 10 min; TRANSIENT_REST), except that a 429's Retry-After
+ *      decides when it sends one. A timeout, an empty reply or another 4xx rests
+ *      30 min, 1 h, 2 h ... up to 24 h (STRUCTURAL_REST). That memory survives
+ *      restarts. A provider whose key was rejected, which has no usable quota or
+ *      whose daily quota is spent rests as a whole.
  *   4. Throw only if every candidate fails, or the overall deadline passes.
  *
  * Every attempt has a hard wall-clock limit. axios's own `timeout` only measures
@@ -32,10 +36,14 @@ const fs = require('fs');
 const path = require('path');
 const axios = require('axios');
 const cron = require('node-cron');
+const engagement = require('./engagement');   // for the one crash-safe file writer
 const { getFreeModels, refreshModels } = require('./modelManager');
 const {
   PROVIDERS,
-  REASONING_KEYS,
+  DEFAULT_OPENROUTER_FALLBACK,
+  blamesReasoning,
+  withoutReasoning,
+  safeText,
   requestedProviders,
   openrouterFallback,
   credential,
@@ -56,21 +64,41 @@ const DEFAULT_MODEL_TIMEOUT_MS = 30_000;
 const DEFAULT_TOTAL_TIMEOUT_MS = 90_000;
 // Don't start another attempt with less than this left of the overall budget.
 const MIN_ATTEMPT_MS = 3_000;
+// A timeout counts against a model only if the attempt had at least this share of the per-model
+// limit: one cut short because earlier attempts used the overall budget says nothing about it.
+const FAIR_SHARE = 0.9;
+// What a reply is asked for when the caller does not say.
+const DEFAULT_MAX_TOKENS = 1024;
+const DEFAULT_TEMPERATURE = 0.8;
+// The largest response that is read. A chat completion is a few kilobytes.
+const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
+// `err.code` of an attempt that ran out of time.
+const TIMEOUT_CODE = 'LLM_TIMEOUT';
 
 // A failed model is tried last until its rest period ends. Every consecutive
-// failure doubles the rest, up to a cap; a success clears it. Rate limits and
-// server errors are transient, so they rest briefly; a timeout, an empty reply or
-// a 4xx usually means the model is unsuited or gone.
+// failure doubles the rest, up to a cap; a success clears it. Rate limits, server
+// errors and an unreachable host are transient, so they rest briefly, and so does
+// a request refused for what was in it; a timeout, an empty reply or another 4xx
+// usually means the model is unsuited or gone.
 const TRANSIENT_REST = { base: 60_000, cap: 10 * 60_000 };
 const STRUCTURAL_REST = { base: 30 * 60_000, cap: 24 * 60 * 60_000 };
+// Statuses that are about what was sent (malformed, too large, unacceptable) more than about the model.
+// Anyone can write a message that draws one, so they must not bench a model for hours.
+const REQUEST_STATUSES = new Set([400, 413, 422]);
 const HEALTH_RETENTION_MS = 7 * 24 * 60 * 60_000;
 // When a 429 says how long to wait (Retry-After), believe it, within sane bounds.
 const RETRY_AFTER_MIN_MS = 30_000;
 const RETRY_AFTER_MAX_MS = 12 * 60 * 60_000;
 
-/** served id (see providers.servedId) -> { failures, until }, until in epoch ms. Loaded lazily from disk. */
+/**
+ * served id (see providers.servedId) -> { failures, until, failedAt }, the last two in epoch ms
+ * (failedAt only for failures of this process). Loaded lazily from disk.
+ */
 const health = new Map();
 let healthLoaded = false;
+
+/** Served ids whose host refused the reasoning parameters: they are not sent there again until a restart. */
+const noReasoning = new Set();
 
 /** provider -> epoch ms until which the whole provider is tried last. In memory only. */
 const providerRest = new Map();
@@ -108,17 +136,15 @@ function loadHealth() {
 function saveHealth() {
   const file = healthFile();
   if (!file) return;
-  const tmp = `${file}.tmp`;
   try {
-    fs.writeFileSync(tmp, JSON.stringify(Object.fromEntries(health), null, 2), 'utf8');
-    fs.renameSync(tmp, file);
+    engagement.writeFileAtomically(file, JSON.stringify(Object.fromEntries(health), null, 2));
   } catch (err) {
     console.error('[LLM] Could not save model health:', err.message);   // non-fatal
   }
 }
 
 const providerResting = (provider) => (providerRest.get(provider) ?? 0) > Date.now();
-const isCoolingDown = (c) => (health.get(c.id)?.until ?? 0) > Date.now() || providerResting(c.provider);
+const isResting = (c) => (health.get(c.id)?.until ?? 0) > Date.now() || providerResting(c.provider);
 
 /** Milliseconds a 429's Retry-After asks for (seconds or an HTTP date), or null when absent. */
 function retryAfterMs(err) {
@@ -142,31 +168,64 @@ function restProvider(provider, ms, why) {
   console.warn(`[LLM] ${PROVIDERS[provider].label}: ${why}; trying other providers first for ${Math.round(ms / 60_000)} min.`);
 }
 
-function recordFailure(candidate, err) {
+/** Whether the request got no answer at all (DNS, a refused or reset connection), leaving axios's own timeout aside. */
+const neverAnswered = (err) => Boolean(err.request) && !err.response && err.code !== 'ECONNABORTED';
+
+/** Whether a failure is likely to pass by itself, so that the model should only rest briefly. */
+function isTransient(err) {
+  const status = err.response?.status;
+  return status === 429 || status >= 500 || REQUEST_STATUSES.has(status) || neverAnswered(err);
+}
+
+/** OpenRouter's daily cap is on free models only: a fallback the operator pays for is not stopped by it. */
+function isPaidFallback(model) {
+  return model === openrouterFallback() && model !== DEFAULT_OPENROUTER_FALLBACK && !model.endsWith(':free');
+}
+
+/**
+ * Remembers a failed attempt.
+ *
+ * @param {number} attemptStart  When the attempt began, in epoch ms.
+ * @returns {null|function(object): boolean}  When the failure condemns more than this model, a test for
+ *          the candidates that would fail the same way.
+ */
+function recordFailure(candidate, err, attemptStart) {
   const { id, provider } = candidate;
   const status = err.response?.status;
   const body = JSON.stringify(err.response?.data ?? '').toLowerCase();
 
-  // Failures that condemn the provider, not just this model.
+  // A rejected key or an empty account condemns the provider and says nothing about the model, so only
+  // the provider rests, in memory: once the key or the bill is put right, a restart is a clean start.
   if (status === 401 || status === 402) {
     restProvider(provider, STRUCTURAL_REST.base, status === 401 ? 'API key rejected' : 'no usable quota');
-  } else if (status === 429 && body.includes('free-models-per-day')) {
-    // OpenRouter's daily cap is per account, so every :free model is dead until 00:00 UTC.
-    restProvider(provider, msUntilNextUtcMidnight(), 'daily free-model quota spent');
+    return (c) => c.provider === provider;
   }
 
-  const rest = status === 429 || status >= 500 ? TRANSIENT_REST : STRUCTURAL_REST;
-  const failures = (health.get(id)?.failures ?? 0) + 1;
+  let condemned = null;
+  if (status === 429 && body.includes('free-models-per-day')) {
+    // OpenRouter's daily cap is per account, so every :free model is dead until 00:00 UTC.
+    restProvider(provider, msUntilNextUtcMidnight(), 'daily free-model quota spent');
+    condemned = (c) => c.provider === provider && !isPaidFallback(c.model);
+  }
+
+  const rest = isTransient(err) ? TRANSIENT_REST : STRUCTURAL_REST;
+  const previous = health.get(id);
+  // Attempts that were in flight together fail together: that is one failure, not several in a row.
+  const together = previous?.failedAt > attemptStart;
+  const failures = together ? previous.failures : (previous?.failures ?? 0) + 1;
   let ms = Math.min(rest.cap, rest.base * 2 ** (failures - 1));
   if (status === 429) {
     const hinted = retryAfterMs(err);
     if (hinted !== null) ms = Math.min(RETRY_AFTER_MAX_MS, Math.max(RETRY_AFTER_MIN_MS, hinted));
   }
-  health.set(id, { failures, until: Date.now() + ms });
+  const now = Date.now();
+  health.set(id, { failures, until: together ? Math.max(previous.until, now + ms) : now + ms, failedAt: now });
   saveHealth();
+  return condemned;
 }
 
 function recordSuccess(candidate) {
+  providerRest.delete(candidate.provider);   // it answered, so whatever rested the provider is over
   if (health.delete(candidate.id)) saveHealth();
 }
 
@@ -176,7 +235,8 @@ function recordSuccess(candidate) {
  */
 function explain(err, provider) {
   const cfg = PROVIDERS[provider];
-  const detail = err.response?.data?.error?.message ?? err.message;
+  // One short line without the key: a host may echo back what it was sent.
+  const detail = safeText(err.response?.data?.error?.message ?? err.message, credential(provider));
   switch (err.response?.status) {
     case 401: return `${cfg.label} rejected the API key (check ${cfg.keyEnv}): ${detail}`;
     case 402: return `${cfg.label} reports no usable quota, so billing or credit is needed: ${detail}`;
@@ -189,6 +249,9 @@ const envMs = (name, fallback) => {
   const n = parseInt(process.env[name] ?? '', 10);
   return Number.isFinite(n) && n > 0 ? n : fallback;
 };
+
+/** The wall-clock limit for one attempt when the caller does not give one. */
+const modelTimeoutMs = () => envMs('LLM_TIMEOUT_MS', DEFAULT_MODEL_TIMEOUT_MS);
 
 // ---------------------------------------------------------------------------
 // Which providers are in play
@@ -234,8 +297,9 @@ function noProviderReason(names, only) {
 const candidateOf = (provider, model) => ({ provider, model, id: servedId(provider, model) });
 
 /**
- * The providers to use right now: those named by LLM_PROVIDERS (OpenRouter alone
- * when unset) that also have an API key. Others are skipped and said so once.
+ * The providers to use right now: those named by LLM_PROVIDERS (DEFAULT_PROVIDERS:
+ * groq, cerebras, openrouter when unset) that also have an API key. Others are
+ * skipped, and one that was named is said so once.
  *
  * @param {string[]|null} [only]  Narrow the operator's chain to these providers for one
  *                                call (the order stays the operator's). The "providers in
@@ -291,10 +355,8 @@ async function candidatesFor(provider) {
  * provider, then the ones that have as a last resort. It is a generator so that a
  * provider's candidates (for OpenRouter, a network-backed model list) are only
  * looked up once the chain actually reaches that provider; when the first host
- * answers, the rest cost nothing.
- *
- * `healthy` marks candidates that were not resting when they were queued, which
- * chat() uses to skip the rest of a provider that was condemned mid-call.
+ * answers, the rest cost nothing. Whether a candidate is resting is asked as the
+ * chain reaches it, so one whose provider was just condemned goes to the back.
  *
  * With `skipResting` the resting ones are never offered, not even last: a provider that is
  * resting is passed over before its candidates are looked up at all, so optional work
@@ -305,13 +367,13 @@ async function* waterfall(active, { skipResting = false } = {}) {
   for (const provider of active) {
     if (skipResting && providerResting(provider)) continue;
     for (const candidate of await candidatesFor(provider)) {
-      if (isCoolingDown(candidate)) resting.push(candidate);
-      else yield { ...candidate, healthy: true };
+      if (isResting(candidate)) resting.push(candidate);
+      else yield candidate;
     }
   }
   // Optional work never leans on a candidate that is resting: it simply does not run.
   if (skipResting) return;
-  for (const candidate of resting) yield { ...candidate, healthy: false };
+  yield* resting;
 }
 
 // ---------------------------------------------------------------------------
@@ -319,28 +381,26 @@ async function* waterfall(active, { skipResting = false } = {}) {
 // ---------------------------------------------------------------------------
 
 /**
- * Builds an axios instance for one provider with a freshly-read API key and timeout.
+ * Builds an axios instance for one provider with a freshly-read API key.
  * Called per-request (rather than once at module load) so that:
  *   - dotenv is guaranteed to have run before any env vars are read;
  *   - a missing key produces a clear error immediately rather than sending
- *     "Bearer undefined" silently;
- *   - env-var overrides (timeout, fallback model) take effect without restart.
+ *     "Bearer undefined" silently.
  *
  * The instance is lightweight (no connection pooling state) so per-request
  * creation has negligible overhead.
  */
-function createClient(provider) {
+function createClient(provider, timeoutMs) {
   const cfg = PROVIDERS[provider];
   const key = credential(provider);
   if (!cfg || !key) {
     throw new Error(`${cfg?.keyEnv ?? `${String(provider).toUpperCase()}_API_KEY`} is not set in the environment.`);
   }
 
-  // Socket-idle backstop only; the real limit is the AbortController in callModel().
-  const timeout = envMs('LLM_TIMEOUT_MS', DEFAULT_MODEL_TIMEOUT_MS);
-
   return axios.create({
-    timeout,
+    // Socket-idle backstop only; the real limit is the AbortController in callModel().
+    timeout: timeoutMs,
+    maxContentLength: MAX_RESPONSE_BYTES,
     headers: {
       Authorization: `Bearer ${key}`,
       ...cfg.headers,
@@ -367,14 +427,6 @@ cron.schedule('0 0 * * *', async () => {
 // Core inference
 // ---------------------------------------------------------------------------
 
-/** True when a 400 names the reasoning parameters we sent as the problem. */
-function blamesReasoning(err, body) {
-  if (err.response?.status !== 400) return false;
-  if (!Object.keys(body).some((k) => REASONING_KEYS.has(k))) return false;
-  // "reasoning", not "reason": the latter shows up in unrelated 400 bodies.
-  return JSON.stringify(err.response?.data ?? '').toLowerCase().includes('reasoning');
-}
-
 /**
  * Sends a single chat completion request to one model at one provider.
  *
@@ -394,9 +446,9 @@ async function callModel(provider, model, messages, opts = {}) {
   // unknown keys are intentionally ignored to avoid sending unsupported
   // parameters that could cause API errors on some models.
   const {
-    max_tokens = parseInt(process.env.LLM_MAX_TOKENS ?? '1024', 10),
-    temperature = parseFloat(process.env.LLM_TEMPERATURE ?? '0.8'),
-    timeoutMs = envMs('LLM_TIMEOUT_MS', DEFAULT_MODEL_TIMEOUT_MS),
+    max_tokens = DEFAULT_MAX_TOKENS,
+    temperature = DEFAULT_TEMPERATURE,
+    timeoutMs = modelTimeoutMs(),
   } = opts;
 
   // Most free models are reasoning models, and their hidden "thinking" counts
@@ -405,16 +457,17 @@ async function callModel(provider, model, messages, opts = {}) {
   // answer in seconds. Models that can't reduce it simply ignore the hint.
   // Set LLM_REASONING_EFFORT=off to stop sending it. Each provider spells the
   // control differently (see providers.js).
+  const id = servedId(provider, model);
   const body = {
     model,
     messages,
     max_tokens,
     temperature,
-    ...reasoningParams(provider, process.env.LLM_REASONING_EFFORT ?? 'low'),
+    ...(noReasoning.has(id) ? {} : reasoningParams(provider, process.env.LLM_REASONING_EFFORT ?? 'low')),
   };
 
   const cfg = PROVIDERS[provider];
-  const client = createClient(provider);
+  const client = createClient(provider, timeoutMs);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   const post = (b) => client.post(cfg.url, b, { signal: controller.signal });
@@ -429,14 +482,11 @@ async function callModel(provider, model, messages, opts = {}) {
       // ("Reasoning is mandatory for this endpoint"). The model is fine; retry
       // once without it rather than failing it over for a parameter we only hinted.
       console.warn(`[LLM] ${cfg.label} rejected the reasoning parameters for "${model}"; retrying without them.`);
-      response = await post(Object.fromEntries(Object.entries(body).filter(([k]) => !REASONING_KEYS.has(k))));
+      response = await post(withoutReasoning(body));
+      noReasoning.add(id);
     }
   } catch (err) {
-    if (controller.signal.aborted) {
-      const timedOut = new Error(`no reply within ${Math.round(timeoutMs / 1000)}s`);
-      timedOut.code = 'LLM_TIMEOUT';
-      throw timedOut;
-    }
+    if (controller.signal.aborted) throw codedError(TIMEOUT_CODE, `no reply within ${Math.round(timeoutMs / 1000)}s`);
     throw err;
   } finally {
     clearTimeout(timer);
@@ -486,8 +536,9 @@ async function chat(messages, opts = {}) {
   let attempts = 0;
 
   const totalMs = envMs('LLM_TOTAL_TIMEOUT_MS', DEFAULT_TOTAL_TIMEOUT_MS);
-  const perModelMs = opts.timeoutMs ?? envMs('LLM_TIMEOUT_MS', DEFAULT_MODEL_TIMEOUT_MS);
+  const perModelMs = opts.timeoutMs ?? modelTimeoutMs();
   const startedAt = Date.now();
+  const doomed = [];   // what earlier attempts in this call showed cannot work (see recordFailure)
 
   for await (const candidate of waterfall(active, { skipResting })) {
     const remaining = totalMs - (Date.now() - startedAt);
@@ -499,16 +550,17 @@ async function chat(messages, opts = {}) {
 
     // A provider condemned by an earlier attempt in this very call (key rejected,
     // daily quota spent) can't serve its other models either; don't pay for each.
-    if (candidate.healthy && providerResting(candidate.provider)) {
+    if (doomed.some((isDoomed) => isDoomed(candidate))) {
       errors.push(`  ${candidate.id}: skipped, ${PROVIDERS[candidate.provider].label} is resting`);
       continue;
     }
 
     const attemptStart = Date.now();
     attempts += 1;
+    const limitMs = Math.min(perModelMs, remaining);
     try {
       const text = await callModel(candidate.provider, candidate.model, messages,
-        { ...opts, timeoutMs: Math.min(perModelMs, remaining) });
+        { ...opts, timeoutMs: limitMs });
       recordSuccess(candidate);
 
       const secs = ((Date.now() - attemptStart) / 1000).toFixed(1);
@@ -523,7 +575,9 @@ async function chat(messages, opts = {}) {
       const reason = explain(err, candidate.provider);
       console.warn(`[LLM] Model "${candidate.id}" failed: ${reason}`);
       errors.push(`  ${candidate.id}: ${reason}`);
-      recordFailure(candidate, err);
+      if (err.code === TIMEOUT_CODE && limitMs < perModelMs * FAIR_SHARE) continue;
+      const condemned = recordFailure(candidate, err, attemptStart);
+      if (condemned) doomed.push(condemned);
     }
   }
 
@@ -559,31 +613,7 @@ function isAvailable(opts = {}) {
   loadHealth();
   return active.some((provider) => (PROVIDERS[provider].ranked
     ? !providerResting(provider)
-    : configuredModels(provider).some((model) => !isCoolingDown(candidateOf(provider, model)))));   // (which includes the provider resting)
+    : configuredModels(provider).some((model) => !isResting(candidateOf(provider, model)))));   // (which includes the provider resting)
 }
 
-// ---------------------------------------------------------------------------
-// Convenience wrapper
-// ---------------------------------------------------------------------------
-
-/**
- * Sends a single user message with an optional system prompt.
- * Returns the assistant's reply text directly.
- *
- * Renamed from `prompt` (which shadows a JS built-in) to `ask`.
- *
- * @param {string} userMessage
- * @param {string} [systemPrompt]
- * @param {object} [opts]
- * @returns {Promise<string>}
- */
-async function ask(userMessage, systemPrompt = null, opts = {}) {
-  const messages = [];
-  if (systemPrompt) messages.push({ role: 'system', content: systemPrompt });
-  messages.push({ role: 'user', content: userMessage });
-
-  const { text } = await chat(messages, opts);
-  return text;
-}
-
-module.exports = { chat, ask, isAvailable, refreshModels, LLM_ERROR_CODES };
+module.exports = { chat, isAvailable, LLM_ERROR_CODES };
