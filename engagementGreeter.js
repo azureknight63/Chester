@@ -53,9 +53,10 @@
 
 'use strict';
 
-const { PermissionFlagsBits: Permission, ChannelType, GuildMemberFlags, MessageFlags, DiscordAPIError } = require('discord.js');
+const { ChannelType, GuildMemberFlags, MessageFlags, DiscordAPIError } = require('discord.js');
 const engagement = require('./engagement');
 const { RECENT_JOIN_MS, CLOCK_SKEW_MS, joinedRecently, screeningChange, guildIdOf } = require('./engagementJoins');
+const { selfOf, canSpeakIn } = require('./engagementChannel');
 const judge = require('./engagementJudge');
 const { DAY_MS } = require('./engagementLimits');
 const { firstLine, createComplainer, HOUR_MS } = require('./engagementLog');
@@ -214,10 +215,7 @@ function createGreeter({
   function welcomeChannel(guildId, channelId) {
     const channel = client.channels?.cache?.get(channelId);
     if (!isWelcomeChannel(channel, guildId)) return null;
-    const me = channel.guild?.members?.me ?? client.user;
-    if (me?.isCommunicationDisabled?.()) return null;   // a timed-out bot cannot post, though the channel's permissions say he can
-    const canSpeak = channel.permissionsFor?.(me)?.has([Permission.ViewChannel, Permission.SendMessages]) === true;
-    return canSpeak ? channel : null;
+    return canSpeakIn(channel, selfOf(channel.guild, client)) ? channel : null;
   }
 
   /**

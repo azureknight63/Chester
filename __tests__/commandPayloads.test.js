@@ -16,6 +16,7 @@
 // Changed in the scrub of the controls (nothing recorded in EXPECTED changed with it): memoryView gained the names
 // entryHead, firstPage and MAX_ID_INPUT (the export list at the end of this file), and a press of a control that
 // does not name a known action is answered with UNKNOWN_CONTROL, not EXPIRED (commandControls.test.js).
+// Changed in a later scrub: with greetings on, the note that he stays silent says that greetings still happen.
 // A reply with controls is recorded with them as Discord receives them (JSON).
 
 const { ChannelType, MessageFlags, PermissionFlagsBits } = require('discord.js');
@@ -1970,7 +1971,7 @@ const EXPECTED = {
   'engage level: with greetings on and a behaviour this build lacks': {
     replies: [
       {
-        content: 'Done. Level is now **lively**, which also opens a conversation in a channel that has gone quiet.\n> The operator has switched off saving to disk, so everything here, and every member\'s `/quiet`, is forgotten whenever I restart.\n> No channels are on the list yet, so he will stay silent until you add one with `/engage channel add`.\n> Any member can opt out of all of this, in every server, with `/quiet`: he then never reacts to, replies to or welcomes them on his own, and their messages are not shown to a model for that purpose.\n> Not available in this version yet: conversation-starters, greetings.',
+        content: 'Done. Level is now **lively**, which also opens a conversation in a channel that has gone quiet.\n> The operator has switched off saving to disk, so everything here, and every member\'s `/quiet`, is forgotten whenever I restart.\n> No channels are on the list yet, so he will stay silent until you add one with `/engage channel add`. (Greetings are separate, and still happen.)\n> Any member can opt out of all of this, in every server, with `/quiet`: he then never reacts to, replies to or welcomes them on his own, and their messages are not shown to a model for that purpose.\n> Not available in this version yet: conversation-starters, greetings.',
         flags: 64,
         allowedMentions: { parse: [] },
       },

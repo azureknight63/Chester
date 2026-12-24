@@ -259,7 +259,7 @@ describe('what each piece of the runner exports', () => {
       'BLOCKED_MS', 'CHANNEL_REFUSED', 'DAY_MS', 'FETCH_LIMIT', 'HOUR_MS' /* added */, 'IDLE_FORGET_MS', 'LLM_OPTIONS', 'MAX_TARGET_AGE_MS', 'MESSAGE_SKIPPED',
       'MINUTE_MS' /* added */, 'PROACTIVE_PROVIDERS', 'SETTLE_LIMIT_MS', 'SETTLE_MS', 'STARTER_CONTEXT_MAX_AGE_MS', 'STARTER_RETRY_MS', 'STARTER_SHORTLIST', 'TICK_MS',
     ],
-    engagementChannel: ['isAddressed', 'isNewer', 'isPerson', 'isStarterChannel', 'lastActivityAt', 'newestId', 'newestMessage', 'offLimitsThread', 'selfOf', 'snowflakeTime'],
+    engagementChannel: ['canSpeakIn', 'isAddressed', 'isNewer', 'isPerson', 'isStarterChannel', 'lastActivityAt', 'newestId', 'newestMessage', 'offLimitsThread', 'selfOf', 'snowflakeTime'],
     engagementRunnerState: ['createRunnerState', 'newChannelEntry' /* added */],
     engagementWatch: ['createWatcher'],
     engagementAct: ['createActor'],
