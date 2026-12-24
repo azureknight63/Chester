@@ -17,6 +17,9 @@ Run all tests:
 npm test
 ```
 
+GitHub Actions runs the same suite on every pull request and every push to `main` (`.github/workflows/test.yml`,
+Node 24 on Linux). It needs no token or key.
+
 Run tests with coverage report:
 ```bash
 npm run test:coverage
