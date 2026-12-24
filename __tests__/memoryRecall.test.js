@@ -121,6 +121,31 @@ describe('what was said in one channel', () => {
   });
 });
 
+describe('a channel somebody is shut out of is not open', () => {
+  const deny = (bit) => ({ cache: new Map([['1', { deny: { has: (p) => p === bit } }]]) });
+  const roomFor = (over) => ({
+    id: G,
+    roles: { everyone },
+    channels: { cache: new Map([[OPEN, { type: ChannelType.GuildText, nsfw: false, isThread: () => false, permissionsFor: () => ({ has: () => true }), ...over }]]) },
+  });
+
+  test('one role or member denied sight of it', () => {
+    expect(isOpenToAll(roomFor({}), OPEN)).toBe(true);
+    expect(isOpenToAll(roomFor({ permissionOverwrites: deny(PermissionFlagsBits.ViewChannel) }), OPEN)).toBe(false);
+  });
+
+  test.each([ChannelType.GuildVoice, ChannelType.GuildStageVoice])('a voice channel (type %i) that not everyone can join', (type) => {
+    expect(isOpenToAll(roomFor({ type }), OPEN)).toBe(true);
+    expect(isOpenToAll(roomFor({ type, permissionOverwrites: deny(PermissionFlagsBits.Connect) }), OPEN)).toBe(false);
+    const locked = roomFor({ type, permissionsFor: () => ({ has: (p) => p === PermissionFlagsBits.ViewChannel }) });
+    expect(isOpenToAll(locked, OPEN)).toBe(false);
+  });
+
+  test('being unable to connect does not close a text channel', () => {
+    expect(isOpenToAll(roomFor({ permissionOverwrites: deny(PermissionFlagsBits.Connect) }), OPEN)).toBe(true);
+  });
+});
+
 describe('the channel on an entry', () => {
   test('is kept, survives a restart, and must be a channel id', () => {
     const fs = require('fs');

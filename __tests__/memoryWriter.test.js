@@ -27,7 +27,7 @@ let calls;
 
 const answers = (value) => llm.chat.mockResolvedValue({ text: typeof value === 'string' ? value : JSON.stringify(value), model: 'groq:test' });
 const said = (over = {}) => ({
-  guildId: G, channelId: ROOM, messageId: 'm1', userId: ALEX, name: 'Alex', text: 'I am learning the cello.', reply: 'A noble instrument.', ...over,
+  guildId: G, channelId: ROOM, messageId: 'm1', userId: ALEX, name: 'Alex', text: 'I am learning the cello.', ...over,
 });
 const held = (guildId = G) => mem.list(guildId).map((e) => `${e.kind}: ${e.text}`).sort();
 const wait = (ms) => jest.advanceTimersByTimeAsync(ms);
@@ -138,7 +138,7 @@ describe('what is written down', () => {
   });
 
   test('at most three facts and one note; an email address or a long number is left out', () => {
-    const exchanges = [{ userId: ALEX, name: 'Alex', text: 't', reply: 'r' }];
+    const exchanges = [{ userId: ALEX, name: 'Alex', text: 't' }];
     const fact = (text) => ({ who: 'P1', fact: text });
     const entries = entriesFrom(JSON.stringify({
       summary: 'Write to alex@example.com about it.',
@@ -160,7 +160,7 @@ describe('what is written down', () => {
   });
 
   test('an answer wrapped in a code fence is read', () => {
-    const entries = entriesFrom(`\`\`\`json\n${JSON.stringify(ANSWER)}\n\`\`\``, [{ userId: ALEX, name: 'Alex', text: 't', reply: 'r' }], ROOM);
+    const entries = entriesFrom(`\`\`\`json\n${JSON.stringify(ANSWER)}\n\`\`\``, [{ userId: ALEX, name: 'Alex', text: 't' }], ROOM);
     expect(entries).toHaveLength(3);
   });
 
@@ -188,7 +188,7 @@ describe('who and where nothing is written down', () => {
     ['the person has opted out', () => quiet.add(ALEX), said()],
     ['there is no server (a direct message)', () => {}, said({ guildId: null })],
     ['there was only a mention', () => {}, said({ text: '' })],
-    ['he said nothing', () => {}, said({ reply: '  ' })],
+    ['the message was only spaces', () => {}, said({ text: '   ' })],
   ])('when %s', async (_why, arrange, exchange) => {
     arrange();
     writer.note(exchange);
@@ -270,9 +270,41 @@ describe('deleting reaches what has not been written yet', () => {
 
 test('buildPrompt numbers speakers in the order they first spoke', () => {
   const [, user] = buildPrompt([
-    { userId: BEA, name: 'Bea', text: 'one', reply: 'r1' },
-    { userId: ALEX, name: 'Alex', text: 'two', reply: 'r2' },
-    { userId: BEA, name: 'Bea', text: 'three', reply: 'r3' },
+    { userId: BEA, name: 'Bea', text: 'one' },
+    { userId: ALEX, name: 'Alex', text: 'two' },
+    { userId: BEA, name: 'Bea', text: 'three' },
   ]);
-  expect(user.content).toBe('P1 is Bea.\nP2 is Alex.\n\nP1: one\nChester: r1\nP2: two\nChester: r2\nP1: three\nChester: r3');
+  expect(user.content).toBe('P1 is Bea.\nP2 is Alex.\n\nP1: one\nP2: two\nP1: three');
+});
+
+test('what Chester said back is never part of what is written down', async () => {
+  writer.note({ ...said(), reply: 'Bea told me last week that she is moving.' });
+  await writer.flushAll();
+  expect(JSON.stringify(llm.chat.mock.calls[0][0])).not.toContain('moving');
+});
+
+test('a dot in a name does not get everything naming the person refused', async () => {
+  answers({ summary: 'P1 talked about cheese.' });
+  writer.note(said({ name: 'john.smith' }));
+  await writer.flushAll();
+  expect(held()).toEqual(['summary: john smith talked about cheese.']);
+});
+
+test.each([['mail me at a@b.example', 'a@b'], ['ring 07700 900123', '900123']])('a nickname holding "%s" is neither sent to the model nor kept', async (name, secret) => {
+  answers({ summary: 'P1 said hello.' });
+  writer.note(said({ name }));
+  await writer.flushAll();
+  expect(JSON.stringify(llm.chat.mock.calls[0][0])).not.toContain(secret);
+  expect(held()).toEqual(['summary: a member said hello.']);
+});
+
+test('an unreadable answer and a refused entry are reported by count, without the words', async () => {
+  answers('I would rather not.');
+  writer.note(said());
+  await writer.flushAll();
+  expect(log.warn).toHaveBeenLastCalledWith(`[Memory] Server ${G}: the model's account of a conversation could not be read.`);
+  answers({ summary: 'See http://cheese.example for more.' });
+  writer.note(said());
+  await writer.flushAll();
+  expect(log.warn).toHaveBeenLastCalledWith(`[Memory] Server ${G}: the store refused 1 entry.`);
 });

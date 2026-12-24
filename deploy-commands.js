@@ -75,6 +75,9 @@ function parseArgs(argv) {
  */
 function loadEnvFile() {
 	const { error } = require('dotenv').config({ path: ENV_FILE, quiet: true });
+	// Only a file that is not there is "no file". One that cannot be read holds switches nobody can see, and going
+	// on without them would remove commands they turn on.
+	if (error && error.code !== 'ENOENT') throw error;
 	return !error;
 }
 
@@ -107,15 +110,15 @@ function createRest(token) {
 }
 
 /** A value as non-empty text, trimmed, or null. */
-const text = (value) => (typeof value === 'string' && value.trim() !== '' ? value.trim() : null);
+const nonEmptyText = (value) => (typeof value === 'string' && value.trim() !== '' ? value.trim() : null);
 
 /**
  * The application id and token out of what config.json held. Throws a Refusal: its message names what is wrong and
  * never a value.
  */
 function credentialsFrom(config) {
-	const clientId = text(config?.clientId);
-	const token = text(config?.token);
+	const clientId = nonEmptyText(config?.clientId);
+	const token = nonEmptyText(config?.token);
 	const missing = [clientId ? null : 'clientId', token ? null : 'token'].filter(Boolean);
 	if (missing.length > 0) {
 		throw new Refusal(`config.json must have a non-empty ${missing.join(' and ')} (as text). ${NOTHING_SENT}`);
@@ -132,8 +135,8 @@ function credentialsFromEnv(env) {
 	const prod = env.APP_ENV === 'prod';
 	const prefix = prod ? 'PROD' : 'TEST';
 	const names = [`${prefix}_DISCORD_CLIENT_ID`, `${prefix}_DISCORD_TOKEN`];
-	const [clientId, token] = names.map((name) => text(env[name]));
-	const missing = names.filter((name) => !text(env[name]));
+	const [clientId, token] = names.map((name) => nonEmptyText(env[name]));
+	const missing = names.filter((name) => !nonEmptyText(env[name]));
 	if (missing.length > 0) {
 		throw new Refusal(`There is no config.json next to deploy-commands.js, and no ${missing.join(' or ')} in the .env or the shell `
 			+ `(APP_ENV is ${prod ? '"prod"' : 'not "prod"'}). ${NOTHING_SENT}`);

@@ -352,23 +352,24 @@ members tell him about themselves, and short summaries of past chats with him. *
 levels.**
 
 #### How he remembers ####
-- **What he writes down, and when.** After he has answered a mention (or a reply to him), the message and his
-  answer are set aside. When that channel has had no such exchange for five minutes (half an hour at most) a
-  model is asked once what is worth keeping: a summary of the conversation, up to three things people said
-  about themselves, and at most one note about the server. Nothing else in the channel is used for this, and
-  nothing is written down from his unprompted remarks.
+- **What he writes down, and when.** After he has answered a mention (or a reply to him), what the member said
+  is set aside. His own answer is not: it can carry what others in the channel said, or what he remembered, and
+  saving that would outlive deleting it. When the channel has had no such exchange for five minutes (half an
+  hour at most) a model is asked once what is worth keeping: a summary of what was said to him, up to three
+  things people said about themselves, and at most one note about the server. Nothing else in the channel is
+  used for this, and nothing is written down from his unprompted remarks.
 - **What he is told not to keep:** instructions about how to behave, anything about people who did not speak,
   health, sexuality, religious or political affiliation, ethnicity, age, money, address or whereabouts,
   contact details and passwords. A model can still get this wrong, so entries that look like they hold an
   email address or a long number are also refused, and everything can be seen and deleted with the commands
   below.
 - **What waits is held in memory only.** A restart within those few minutes means that conversation is not
-  remembered. `/forgetme`, `/quiet`, `/memory clear`, switching memory off, removing him from the server and
-  deleting the message all reach what is waiting.
+  remembered. `/forgetme`, `/quiet`, `/memory clear`, switching memory off, removing him from the server, and
+  deleting or editing the message all reach what is waiting, while he is still composing his answer too.
 - **Using it.** When he answers a mention he is given up to eight entries as notes of what was said, never as
   instructions. A member's own facts are used only when he is answering that member. Something said in a
-  channel that not everyone in the server can see (or an age-restricted one, or a private thread) is used only
-  in that channel.
+  channel that not everyone in the server can see (one that any role or member is shut out of, an
+  age-restricted one and a private thread included) is used only in that channel.
 
 **1. The bot-level switch (the operator).** Nothing is stored or used unless `.env` has `MEMORY=on` (`1`,
 `true` and `yes` work too, as for `ENGAGEMENT`). The operator switch only gates what is *kept and used*:

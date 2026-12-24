@@ -58,7 +58,7 @@ function load() {
   // a mention is answered from the recent messages in the channel: that reading is chatContext's business, not tested here
   jest.doMock('../chatContext', () => ({
     ...jest.requireActual('../chatContext'),
-    buildChatPrompt: jest.fn(async () => ({ turns: [{ role: 'user', content: 'Alex: hello' }], callerName: 'Alex', callerText: 'hello', names: {} })),
+    buildChatPrompt: jest.fn(async () => ({ turns: [{ role: 'user', content: 'Alex: hello' }], callerName: 'Alex', callerText: 'hello', keptText: 'hello', names: {} })),
   }));
   require('../chester');
   handler = client.listeners('interactionCreate')[0];
@@ -431,7 +431,7 @@ describe('chester.js: the daily list it seeds at start-up (the development defau
     expect(writesOf(write)).toHaveLength(1);
     const [, text, options] = writesOf(write)[0];
     expect(options).toEqual({ encoding: 'utf8', flag: 'wx' });
-    expect(Object.values(JSON.parse(text))[0]).toEqual(['668868203195400234']);   // the same seed as ever (which server it names is not changed here)
+    expect(JSON.parse(text)).toEqual({ '668868202721312798': ['668868203195400234'] });   // the server's id whole, not rounded
     expect(JSON.parse(fs.readFileSync(seedFile(), 'utf8'))).toEqual(JSON.parse(text));
     expect(everythingLogged()).toContain('File daily_list.json does not exist');
   });
@@ -582,9 +582,10 @@ describe('chester.js: with MEMORY=on, what was said to him is written down later
   afterAll(() => { withMemory = false; });
   afterEach(() => { jest.useRealTimers(); });
 
-  const mention = (id) => ({
+  // Everybody is answered a few times a minute at most, and fake clocks start over: the later tests speak as others.
+  const mention = (id, who = ALEX) => ({
     id, guildId: GUILD, channelId: ROOM, guild: { id: GUILD },
-    author: { bot: false, id: ALEX }, content: 'hello',
+    author: { bot: false, id: who }, content: 'hello',
     mentions: { everyone: false, roles: new Collection(), has: () => true },
     channel: { messages: { fetch: jest.fn(async () => new Collection()) } },
     reply: jest.fn(async () => ({ edit: jest.fn(async () => ({})) })),
@@ -624,13 +625,60 @@ describe('chester.js: with MEMORY=on, what was said to him is written down later
     expect(chat).toHaveBeenCalledTimes(1);
   });
 
+  const ready = () => {
+    client.user = { ...client.user, id: '100000000000000099' };
+    require('../memoryStore').getMemory().setOn(GUILD, true);
+    const chat = require('../llm').chat;
+    chat.mockReset();
+    chat.mockResolvedValue({ text: 'Good day to you.', model: 'm' });
+    jest.useFakeTimers();
+    return chat;
+  };
+  const waitOut = () => jest.advanceTimersByTimeAsync(require('../memoryWriter').MAX_WAIT_MS);
+
+  test.each([
+    ['deleted', () => client.emit('messageDelete', { id: 'm3' })],
+    ['removed in a bulk delete', () => client.emit('messageDeleteBulk', new Collection([['m3', { id: 'm3' }]]))],
+    ['edited', () => client.emit('messageUpdate', { id: 'm3' }, { id: 'm3', editedTimestamp: 1 })],
+  ])('a message %s while he is still thinking is not written down', async (_what, act) => {
+    const chat = ready();
+    let answerNow;
+    chat.mockImplementationOnce(() => new Promise((resolve) => { answerNow = resolve; }));
+    const done = send(mention('m3', `2000000000000001${_what.length}`));
+    await jest.advanceTimersByTimeAsync(0);
+    act();
+    answerNow({ text: 'Good day to you.', model: 'm' });
+    await done;
+    await waitOut();
+    expect(chat).toHaveBeenCalledTimes(1);
+  });
+
+  test('a link preview arriving does not count as an edit', async () => {
+    const chat = ready();
+    await send(mention('m4', '200000000000000102'));
+    client.emit('messageUpdate', { id: 'm4' }, { id: 'm4', editedTimestamp: null });
+    await waitOut();
+    expect(chat).toHaveBeenCalledTimes(2);
+    expect(chat.mock.calls[1][0][1].content).not.toContain('Good day to you.');
+  });
+
+  test.each(['<think>nothing to say</think>', '[]', '{}', '   '])('a reply that comes to nothing (%j) is replaced by an apology', async (text) => {
+    const chat = ready();
+    chat.mockResolvedValue({ text, model: 'm' });
+    const message = mention('m5', '200000000000000103');
+    const edit = jest.fn(async () => ({}));
+    message.reply = jest.fn(async () => ({ edit }));
+    await send(message);
+    expect(edit).toHaveBeenCalledWith(expect.objectContaining({ content: expect.stringContaining('rather tired') }));
+  });
+
   test('when no model would answer, that exchange is not set aside', async () => {
     client.user = { ...client.user, id: '100000000000000099' };
     require('../memoryStore').getMemory().setOn(GUILD, true);
     const chat = require('../llm').chat;
     chat.mockRejectedValue(new Error('all resting'));
     jest.useFakeTimers();
-    await send(mention('m1'));
+    await send(mention('m1', '200000000000000104'));
     await jest.advanceTimersByTimeAsync(require('../memoryWriter').MAX_WAIT_MS);
     expect(chat).toHaveBeenCalledTimes(1);
   });

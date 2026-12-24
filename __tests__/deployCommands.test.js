@@ -898,7 +898,7 @@ describe('the real readers', () => {
     // Run from some other folder: the .env that counts is still the one beside the script, not one in the working folder.
     const cwd = jest.spyOn(process, 'cwd').mockReturnValue(require('os').tmpdir());
     try {
-      for (const [result, expected] of [[{ parsed: {} }, true], [{ error: new Error('ENOENT') }, false]]) {
+      for (const [result, expected] of [[{ parsed: {} }, true], [{ error: Object.assign(new Error('ENOENT'), { code: 'ENOENT' }) }, false]]) {
         const config = jest.fn(() => result);
         jest.isolateModules(() => {
           jest.doMock('dotenv', () => ({ config }));
@@ -909,6 +909,15 @@ describe('the real readers', () => {
     } finally {
       cwd.mockRestore();
     }
+    jest.dontMock('dotenv');
+  });
+
+  test('loadEnvFile does not treat a .env it cannot read as no .env', () => {
+    const unreadable = Object.assign(new Error('permission denied'), { code: 'EACCES' });
+    jest.isolateModules(() => {
+      jest.doMock('dotenv', () => ({ config: () => ({ error: unreadable }) }));
+      expect(() => require('../deploy-commands').defaults.loadEnvFile()).toThrow(unreadable);
+    });
     jest.dontMock('dotenv');
   });
 
