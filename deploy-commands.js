@@ -27,6 +27,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { REST, Routes } = require('discord.js');
 const commandSet = require('./commandSet');
+const { botCredentials } = require('./botCredentials');
 const { firstLine } = require('./engagementLog');
 
 const COMMANDS_DIR = path.join(__dirname, 'commands');
@@ -132,9 +133,8 @@ function credentialsFrom(config) {
  * @returns {{clientId: string, token: string, source: string}}
  */
 function credentialsFromEnv(env) {
-	const prod = env.APP_ENV === 'prod';
-	const prefix = prod ? 'PROD' : 'TEST';
-	const names = [`${prefix}_DISCORD_CLIENT_ID`, `${prefix}_DISCORD_TOKEN`];
+	const { prod, clientIdName, tokenName } = botCredentials(env);
+	const names = [clientIdName, tokenName];
 	const [clientId, token] = names.map((name) => nonEmptyText(env[name]));
 	const missing = names.filter((name) => !nonEmptyText(env[name]));
 	if (missing.length > 0) {

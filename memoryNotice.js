@@ -108,7 +108,7 @@ function noticeText({ serverName, reminder = false, stopped = false } = {}) {
     '- things you tell me about yourself;',
     '- notes about the server, such as events and running jokes.',
     '',
-    'I write these down by myself, a few minutes after we talk, and only from messages that mention me or reply to me, with my answers. The AI services that power me read that text. What was said in a channel that not everyone can see, I bring up only in that channel.',
+    'I write these down by myself, a few minutes after we talk, and only from messages that mention me or reply to me, with my answers. The AI services that power me read that text, and some of the free ones may log it or learn from it. What was said in a channel that not everyone can see, I bring up only in that channel.',
     '',
     'Admins can read the notes and summaries, and can delete everything I hold for the server. No command shows your own facts to anyone but you, though an admin can clear them all at once.',
     '',

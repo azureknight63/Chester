@@ -8,6 +8,7 @@ const {
 	splitMessageBySentence,
 } = require('./utils');
 const llm = require('./llm');
+const { botCredentials } = require('./botCredentials');
 const analytics = require('./analytics');
 const analyticsReport = require('./analyticsReport');
 const engagement = require('./engagement');
@@ -33,12 +34,10 @@ const { recallNote } = require('./memoryRecall');
  * Set APP_ENV in .env file to switch between test and production bots.
  */
 const APP_ENV = process.env.APP_ENV || 'dev';
-const discordToken = APP_ENV === 'prod'
-	? process.env.PROD_DISCORD_TOKEN
-	: process.env.TEST_DISCORD_TOKEN;
+const { token: discordToken, prod } = botCredentials();
 
 console.log(`[INFO] Environment: ${APP_ENV}`);
-console.log(`[INFO] Using bot: ${APP_ENV === 'prod' ? 'PRODUCTION' : 'TEST'}`);
+console.log(`[INFO] Using bot: ${prod ? 'PRODUCTION' : 'TEST'}`);
 console.log(`[INFO] Proactive engagement: ${engagement.isEnabled() ? 'ENABLED (servers still start at level off)' : 'disabled'}`);
 console.log(`[INFO] Memory: ${memoryStore.isEnabled() ? 'ENABLED (servers still start with it off)' : 'disabled'}`);
 
