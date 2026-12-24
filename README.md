@@ -490,7 +490,8 @@ temporary file, flushes it, then renames it into place, and a change that cannot
 that cannot be understood is never overwritten: that server counts as off until it is mended, and the log says
 so (once an hour). Expired entries are removed from the files every six hours, including those of servers
 nobody writes to, and a server's file is deleted when he is removed from that server (not when Discord
-merely reports an outage).
+merely reports an outage). A removal that happens while the bot is not running is not seen: that server's
+entries still expire after 90 days, but its file and its on/off setting stay.
 
 - **What is read back is not trusted.** An entry in a file that is not valid (a wrong id or kind, text that
   has links, line breaks or markup, a date in the future, a missing person list) is ignored, and is erased from
