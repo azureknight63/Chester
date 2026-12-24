@@ -608,10 +608,18 @@ describe('chester.js: with MEMORY=on, what was said to him is written down later
     await jest.advanceTimersByTimeAsync(require('../memoryWriter').QUIET_MS);
     expect(memory.list(GUILD)).toEqual([expect.objectContaining({ kind: 'summary', text: 'Alex said hello.', about: [ALEX], channel: ROOM })]);
 
-    await send(mention('m2'));
-    const [messages] = chat.mock.calls[chat.mock.calls.length - 1];
-    expect(messages[0].content).toContain('Alex said hello.');
-    expect(messages[0].content).toContain(require('../memoryRecall').HEADER);
+    const lastSystemPrompt = () => chat.mock.calls[chat.mock.calls.length - 1][0][0].content;
+    await send(mention('m2'));   // "hello": nothing he holds is about that
+    expect(lastSystemPrompt()).not.toContain('Alex said hello.');
+
+    const { buildChatPrompt } = require('../chatContext');
+    buildChatPrompt.mockResolvedValueOnce({
+      turns: [{ role: 'user', content: 'Alex: what do you remember about me?' }],
+      callerName: 'Alex', callerText: 'what do you remember about me?', keptText: 'what do you remember about me?', names: {},
+    });
+    await send(mention('m2b'));
+    expect(lastSystemPrompt()).toContain('Alex said hello.');
+    expect(lastSystemPrompt()).toContain(require('../memoryRecall').HEADER);
   });
 
   test('deleting the message first means nothing is written', async () => {

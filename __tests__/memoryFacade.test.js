@@ -558,7 +558,7 @@ describe('the files behind the door export exactly their own names', () => {
     ['memoryRules', [
       'ADMIN_KINDS', 'DAY_MS', 'DUE_NOTICES_LIMIT', 'ENTRY_ID_LENGTH', 'ID_BYTES', 'KIND', 'KINDS', 'LIMITS',
       'MAX_ID_ATTEMPTS', 'MAX_NOTICES', 'REASONS', 'REMIND_DAYS', 'REMIND_MS', 'TTL_DAYS', 'TTL_MS', 'UNAVAILABLE',
-      'allForgotten', 'cleanEntryText', 'isEnabled', 'isEntryId', 'isLive', 'isPlainObject', 'isReminderDue', 'isValidAbout', 'readEntry', 'readNotice',
+      'allForgotten', 'cleanEntryText', 'cleanTopics', 'isEnabled', 'isEntryId', 'isLive', 'isPlainObject', 'isReminderDue', 'isValidAbout', 'readEntry', 'readNotice',
     ]],
   ])('%s', (moduleName, names) => {
     expect(Object.keys(require(`../${moduleName}`)).sort()).toEqual([...names].sort());

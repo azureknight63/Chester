@@ -382,7 +382,9 @@ levels.**
 - **What waits is held in memory only.** A restart within those few minutes means that conversation is not
   remembered. `/forgetme`, `/quiet`, `/memory clear`, switching memory off, removing him from the server, and
   deleting or editing the message all reach what is waiting, while he is still composing his answer too.
-- **Using it.** When he answers a mention he is given up to eight entries as notes of what was said, never as
+- **Using it.** He is given only the entries that bear on what was just said to him: ones that share a word
+  with the message, either in the entry or in the few topic words saved with it (deleted with it), or all of
+  them when the message asks what he remembers. At most eight reach him, as notes of what was said, never as
   instructions. A member's own facts are used only when he is answering that member. Something said in a
   channel that not everyone in the server can see (one that any role or member is shut out of, an
   age-restricted one and a private thread included) is used only in that channel.

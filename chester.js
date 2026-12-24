@@ -115,10 +115,10 @@ const countLlmCall = (success, model) => analytics.recordLlmCall(success, model)
 const memoryWriter = memoryStore.isEnabled() ? createMemoryWriter({ llm, onLlmCall: countLlmCall }) : null;
 
 /** What he remembers that bears on this message. Memory never stops him answering: if it fails he answers without it. */
-function remembered(message, callerName) {
+function remembered(message, callerName, callerText) {
 	if (!memoryWriter) return '';
 	try {
-		return recallNote({ guild: message.guild, channelId: message.channelId, userId: message.author.id, callerName });
+		return recallNote({ guild: message.guild, channelId: message.channelId, userId: message.author.id, callerName, message: callerText });
 	} catch (error) {
 		console.error('[Memory] Recalling failed:', firstLine(error));
 		return '';
@@ -401,7 +401,7 @@ async function answerMention(message) {
 	// written with the names people see in this server, never raw `<@id>` mentions, which the model used to echo back.
 	const fetched = await message.channel.messages.fetch({ limit: 10 });
 	const recent = fetched.sort((a, b) => a.createdTimestamp - b.createdTimestamp);
-	const { turns, callerName, keptText, names } = await chatContext.buildChatPrompt(message, recent, discordClient.user,
+	const { turns, callerName, callerText, keptText, names } = await chatContext.buildChatPrompt(message, recent, discordClient.user,
 		memoryWriter ? { hide: (id) => engagement.getStore().isOptedOut(id) } : {});
 
 	let placeholder;
@@ -412,7 +412,7 @@ async function answerMention(message) {
 		return;
 	}
 
-	const notes = remembered(message, callerName);
+	const notes = remembered(message, callerName, callerText);
 	// Set aside before the model is asked, so that deleting the message, /forgetme or /memory clear while he is
 	// still thinking reaches it. Only the member's words are kept, never his answer.
 	memoryWriter?.note({
