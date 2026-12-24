@@ -64,6 +64,12 @@ function retryAfterFailedPost(failures, ceilingMs) {
  */
 const failedPostsInARow = (run, t, silenceMs) => (run && t - run.at <= silenceMs + STARTER_RETRY_MS ? run.count : 0);
 
+/** Whether a channel is known to have been silent for at least `silenceMs` at time `t`. */
+function silentEnough(channel, silenceMs, t) {
+  const last = lastActivityAt(channel);
+  return last !== null && t - last >= silenceMs;
+}
+
 /**
  * @param {RunnerContext} ctx   what this part uses of it: client, store, governor, quotes, random, now, log and state
  * @param {object}   handlers
@@ -104,8 +110,7 @@ function createStarters(ctx, { mayStartIn, actionFailed }) {
         if ((blockedUntil.get(watchedId) ?? 0) > t || (starterNextAt.get(watchedId) ?? 0) > t) continue;
         const channel = client.channels.cache.get(watchedId);
         if (!isStarterChannel(channel, guild.id)) continue;
-        const last = lastActivityAt(channel);
-        if (last === null || t - last < starterSilenceMs) continue;
+        if (!silentEnough(channel, starterSilenceMs, t)) continue;
         if (!mayStartIn(channel, guild.id, t)) continue;
         const lookedAt = starterLookedAt.get(watchedId) ?? 0;
         if (best === null || lookedAt < best.lookedAt) best = { guildId: String(guild.id), watchedId, channel, silenceMs: starterSilenceMs, lookedAt };
@@ -120,8 +125,8 @@ function createStarters(ctx, { mayStartIn, actionFailed }) {
    *   'started'      it went out, and is counted against the caps
    *   'post-failed'  Discord refused it or it failed: nothing is counted, and starterNextAt and
    *                  starterFailures say when the retry ladder tries this channel again
-   *   'said-nothing' it was not attempted: the channel woke up, he may not post there any more, or the
-   *                  question was not fit to post
+   *   'said-nothing' it was not attempted: the channel woke up, he may not post there any more, someone the
+   *                  model was shown has since opted out, or the question was not fit to post
    * (A post that Discord delivered but whose call threw all the same, a timeout say, is not counted.)
    *
    * @returns {Promise<'started'|'post-failed'|'said-nothing'>}
@@ -131,8 +136,9 @@ function createStarters(ctx, { mayStartIn, actionFailed }) {
    */
   async function postStarter({ guildId, watchedId, channel, silenceMs, saying, rawQuestion, book, botId }) {
     const later = now();
-    const last = lastActivityAt(channel);
-    if (last === null || later - last < silenceMs || !mayStartIn(channel, guildId, later)) return 'said-nothing';
+    if (!silentEnough(channel, silenceMs, later) || !mayStartIn(channel, guildId, later)) return 'said-nothing';
+    // Someone whose words or name the model was shown may have run /quiet while it thought: what it wrote may come from them.
+    if ([...book.names.keys()].some((id) => store.isOptedOut(id))) return 'said-nothing';
     const question = judge.cleanQuestion(rawQuestion, { names: book.names, botId });
     if (!question) return 'said-nothing';
     // The only way out of this catch is the return, which skips the count below the try: a failed post is never counted.

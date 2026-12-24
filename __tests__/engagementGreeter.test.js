@@ -1335,3 +1335,63 @@ describe('a member who passes the screening after a restart (the late path)', ()
     });
   });
 });
+
+describe('a waiting newcomer who leaves and comes back into the screening', () => {
+  test('is not welcomed while still in it, and is welcomed on passing it', async () => {
+    const w = makeWorld();
+    w.join(memberId(1));
+    w.guild.members.cache.set(memberId(1), { id: memberId(1), pending: true, guild: w.guild });   // left and rejoined
+    expect(await w.later()).toBe('nobody-left');
+    expect(w.channel.send).not.toHaveBeenCalled();
+    w.join(memberId(1));
+    expect(await w.later()).toBe('greeted');
+  });
+});
+
+describe('the record of welcomes while engagement is switched off', () => {
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+  const { sweepWelcomedWhileOff, KEEP_WELCOMED_MS } = require('../engagementGreeter');
+
+  let folder;
+  let stop;
+  beforeEach(() => {
+    jest.useFakeTimers({ now: NOON });
+    folder = fs.mkdtempSync(path.join(os.tmpdir(), 'chester-welcomed-off-'));
+    stop = () => {};
+  });
+  afterEach(() => {
+    stop();
+    jest.useRealTimers();
+    fs.rmSync(folder, { recursive: true, force: true });
+  });
+
+  const quietLog = () => ({ log: jest.fn(), warn: jest.fn(), error: jest.fn() });
+
+  test('loses what has expired at once, and what expires later within the hour, until it is stopped', () => {
+    const file = path.join(folder, 'engagement.welcomed.json');
+    const kept = () => Object.keys(JSON.parse(fs.readFileSync(file, 'utf8')).welcomed);
+    const key = (n) => `${GUILD_ID}:${memberId(n)}`;
+    fs.writeFileSync(file, JSON.stringify({ version: 1, since: NOON - 10 * 24 * HOUR, welcomed: {
+      [key(1)]: NOON - KEEP_WELCOMED_MS - MINUTE,
+      [key(2)]: NOON - KEEP_WELCOMED_MS + 30 * MINUTE,
+      [key(3)]: NOON,
+    } }));
+    stop = sweepWelcomedWhileOff({ file, log: quietLog() });
+    expect(kept()).toEqual([key(2), key(3)]);
+    jest.advanceTimersByTime(HOUR);
+    expect(kept()).toEqual([key(3)]);
+    stop();
+    jest.advanceTimersByTime(KEEP_WELCOMED_MS + HOUR);
+    expect(kept()).toEqual([key(3)]);
+  });
+
+  test('is not begun where there is none, or where settings are not kept on disk', () => {
+    const file = path.join(folder, 'engagement.welcomed.json');
+    stop = sweepWelcomedWhileOff({ file, log: quietLog() });
+    jest.advanceTimersByTime(HOUR);
+    sweepWelcomedWhileOff({ file: null, log: quietLog() })();
+    expect(fs.readdirSync(folder)).toEqual([]);
+  });
+});

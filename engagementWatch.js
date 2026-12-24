@@ -18,7 +18,8 @@ const { newChannelEntry } = require('./engagementRunnerState');
 const { SETTLE_MS, SETTLE_LIMIT_MS, MAX_TARGET_AGE_MS, IDLE_FORGET_MS } = require('./engagementLimits');
 
 /**
- * @param {RunnerContext} ctx   what this part uses of it: client, store, governor, enabled, now, log and state (the channels, the refusals, the starter pauses)
+ * @param {RunnerContext} ctx   what this part uses of it: client, store, governor, enabled, now, log and state (the channels, the refusals,
+ *                                     the starter pauses, and the runs of failed starters, which a deleted channel takes with it)
  * @param {object}   access             engagementAccess.js: what he may do in a channel now
  * @param {Function} access.abilities
  * @returns {{onMessage: Function, onChannelDeleted: Function, forgetStale: Function, nextDue: Function}}
@@ -47,6 +48,8 @@ function createWatcher(ctx, { abilities }) {
         entry = newChannelEntry(info, message.guildId, t);
         channels.set(info.id, entry);
       }
+      // A burst is chatting with no pause of SETTLE_MS in it: only the current one counts against SETTLE_LIMIT_MS.
+      if (!entry.dirty || t - entry.newestAt >= SETTLE_MS) entry.burstAt = t;
       if (!entry.dirty) {
         entry.dirty = true;
         entry.firstAt = t;
@@ -87,23 +90,27 @@ function createWatcher(ctx, { abilities }) {
       const listed = store.getGuild(entry.guildId).channels.includes(entry.governedId);
       if (!listed || (!entry.dirty && t - entry.newestAt > IDLE_FORGET_MS)) channels.delete(id);
     }
-    for (const [id, until] of blockedUntil) {
-      if (until <= t) blockedUntil.delete(id);
-    }
-    for (const [id, until] of starterNextAt) {
-      if (until <= t) starterNextAt.delete(id);
+    dropExpired(blockedUntil, t);
+    dropExpired(starterNextAt, t);
+  }
+
+  /** Takes out of a map of `id -> until when` what is up at time `t`. */
+  function dropExpired(map, t) {
+    for (const [id, until] of map) {
+      if (until <= t) map.delete(id);
     }
   }
 
   /**
    * The channel that has waited longest and is ready to be looked at, or null: its watched id, the
-   * discord.js channel, its entry, and what he may do there now (`can`).
-   * @returns {{watchedId: string, channel: object, entry: WatchedChannel, can: {react: boolean, chime: boolean}}|null}
+   * discord.js channel and its entry. It also tidies as it goes: a channel that is no longer cached is
+   * forgotten, and one whose messages are all too old to answer is marked as looked at.
+   * @returns {{watchedId: string, channel: object, entry: WatchedChannel}|null}
    */
   function nextDue(t) {
     const waiting = [...channels.entries()].filter(([, e]) => e.dirty).sort(([, a], [, b]) => a.firstAt - b.firstAt);
     for (const [watchedId, entry] of waiting) {
-      const chatting = t - entry.newestAt < SETTLE_MS && t - entry.firstAt < SETTLE_LIMIT_MS;
+      const chatting = t - entry.newestAt < SETTLE_MS && t - entry.burstAt < SETTLE_LIMIT_MS;
       if (chatting || (blockedUntil.get(watchedId) ?? 0) > t) continue;
       if (t - entry.newestAt > MAX_TARGET_AGE_MS) {
         entry.dirty = false;   // everything there is too old to answer
@@ -117,7 +124,7 @@ function createWatcher(ctx, { abilities }) {
       const level = store.getGuild(entry.guildId).level;
       if (!governor.evaluationDue({ channelId: entry.governedId, level }, t)) continue;
       const can = abilities(channel, entry, t);
-      if (can.react || can.chime) return { watchedId, channel, entry, can };
+      if (can.react || can.chime) return { watchedId, channel, entry };
     }
     return null;
   }

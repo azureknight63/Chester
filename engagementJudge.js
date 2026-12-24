@@ -22,6 +22,7 @@
 'use strict';
 
 const { REGEX_THINK_TAGS } = require('./utils');
+const { isPlainObject } = require('./engagement');
 const { MAX_REPLY_CHARS, MAX_QUESTION_CHARS, MAX_WELCOME_CHARS, tidy, cleanReply, cleanQuestion, cleanWelcome } = require('./replySafety');
 
 const MAX_REACTIONS = 3;          // per look at a channel
@@ -116,10 +117,18 @@ function buildPrompt({ channelName, topic, context = [], fresh, canReact, canRep
 /** "Name: what they said", on one line. */
 const messageLine = ({ name, text }) => `${tidyName(name)}: ${tidy(text, MAX_LINE_CHARS)}`;
 
+/** A topic is as Discord stores it, so a mention, channel link, emoji or command in it is a raw id, which never reaches the model. */
+const withoutIds = (topic) => String(topic ?? '')
+  .replace(/<@!?\d+>/g, '@someone')
+  .replace(/<@&\d+>/g, '@a role')
+  .replace(/<#\d+>/g, '#a channel')
+  .replace(/<a?:(\w+):\d+>/g, ':$1:')
+  .replace(/<\/([^<>:]+):\d+>/g, '/$1');
+
 /** The "Channel:" and "Topic:" lines of a prompt. Both were written by other people, so both are flattened and cut. */
 function channelHeader(channelName, topic) {
   const parts = [`Channel: #${tidy(channelName, MAX_CHANNEL_NAME_CHARS) || 'unnamed'}`];
-  const topicText = tidy(topic, MAX_TOPIC_CHARS);
+  const topicText = tidy(withoutIds(topic), MAX_TOPIC_CHARS);
   if (topicText) parts.push(`Topic: ${topicText}`);
   return parts;
 }
@@ -209,8 +218,6 @@ function buildStarterPrompt({ channelName, topic, context = [], quotes }) {
 // ---------------------------------------------------------------------------
 // The answer
 // ---------------------------------------------------------------------------
-
-const isPlainObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 
 /** The JSON object in a model's answer, which may be wrapped in a code fence, thinking tags or a sentence; or null. */
 function extractJson(text) {

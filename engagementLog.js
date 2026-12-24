@@ -8,7 +8,8 @@
 
 'use strict';
 
-const HOUR_MS = 60 * 60_000;
+const { HOUR_MS } = require('./engagementLimits');
+
 const MAX_LINE_CHARS = 200;
 const DEFAULT_MAX_KEPT = 500;
 

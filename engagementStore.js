@@ -45,9 +45,7 @@ function createStore({ file = defaultFile(), log = console, retryMs } = {}) {
   const getGuild = (guildId) => {
     const { guilds } = load();
     const id = String(guildId);
-    if (!Object.hasOwn(guilds, id)) return defaultGuild();
-    const { level, channels, greet, hours } = guilds[id];
-    return { level, channels: [...channels], greet: { ...greet }, hours: { ...hours } };
+    return Object.hasOwn(guilds, id) ? structuredClone(guilds[id]) : defaultGuild();
   };
 
   /** Applies a change to one server's record and drops the record once it is back to the defaults. */
@@ -63,7 +61,7 @@ function createStore({ file = defaultFile(), log = console, retryMs } = {}) {
   };
 
   /** Puts a member on the opt-out list of `working` (the data a commit is changing), or takes them off. @returns {boolean} `optedOut` */
-  const setIn = (working, id, optedOut) => {
+  const setOptOutIn = (working, id, optedOut) => {
     const i = working.optOut.indexOf(id);
     if (optedOut && i === -1) working.optOut.push(id);
     if (!optedOut && i !== -1) working.optOut.splice(i, 1);
@@ -156,17 +154,17 @@ function createStore({ file = defaultFile(), log = console, retryMs } = {}) {
      */
     toggleOptOut(userId) {
       const id = assertSnowflake(userId, 'user');
-      return commit((working) => setIn(working, id, !working.optOut.includes(id)));
+      return commit((working) => setOptOutIn(working, id, !working.optOut.includes(id)));
     },
 
     /** Sets a member's opt-out to `optedOut`, whatever it was. @returns {boolean} true if they are now opted out. */
     setOptOut(userId, optedOut) {
       const id = assertSnowflake(userId, 'user');
       if (typeof optedOut !== 'boolean') throw inputError(TypeError, 'An opt-out must be set on or off (true or false).');
-      return commit((working) => setIn(working, id, optedOut));
+      return commit((working) => setOptOutIn(working, id, optedOut));
     },
 
-    /** How many members have opted out (0 while the settings cannot be read: check health() first). */
+    /** How many members have opted out (0 while the settings cannot be read: check health() first). Only the tests call it. */
     optOutCount: () => load().optOut.length,
 
     /**

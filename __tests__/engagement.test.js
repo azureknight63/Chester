@@ -52,6 +52,11 @@ describe('the global gate', () => {
     expect(isEnabled({ ENGAGEMENT: v })).toBe(true);
   });
 
+  test('the rule for an on/off setting can be asked of any value', () => {
+    for (const on of ['on', ' YES ', '1', 'True']) expect(engagement.isSwitchedOn(on)).toBe(true);
+    for (const off of [undefined, null, '', 'off', 'enabled']) expect(engagement.isSwitchedOn(off)).toBe(false);
+  });
+
   test('is read from the environment at call time', () => {
     process.env.ENGAGEMENT = 'on';
     expect(isEnabled()).toBe(true);
@@ -477,6 +482,42 @@ describe('the store: a file that was edited by hand or damaged', () => {
     expect(asides()).toHaveLength(1);
   });
 
+  test('recovered opt-outs that cannot be saved are still there after a restart: the damaged file stays until they are', () => {
+    const damaged = `{ "optOut": [ "${U1}" `;
+    fs.writeFileSync(file, damaged);
+    jest.spyOn(fs, 'openSync').mockImplementation(() => { throw osError('ENOSPC', 'no space left'); });
+    const s = store();
+    expect(s.isOptedOut(U1)).toBe(true);
+    expect(s.setOptOut(U1, true)).toBe(true);                  // asking again changes nothing, so writes nothing
+    expect(fs.readFileSync(file, 'utf8')).toBe(damaged);
+    jest.restoreAllMocks();
+    expect(store().isOptedOut(U1)).toBe(true);                 // the restart finds them
+    expect(saved().optOut).toEqual([U1]);                      // and, with room now, saves them
+  });
+
+  test('a channel id written as a number is left out: it has lost digits, and would name another channel', () => {
+    fs.writeFileSync(file, `{"guilds":{"${G1}":{"level":"quiet","channels":["${C1}",123456789012345678]}},"optOut":[]}`);
+    expect(store().getGuild(G1).channels).toEqual([C1]);
+  });
+
+  test('a file that has lost its list of opt-outs is reported, and a copy of it is kept', () => {
+    const original = JSON.stringify({ guilds: { [G1]: { level: 'quiet' } }, optout: [U1] });   // a key renamed by hand
+    fs.writeFileSync(file, original);
+    const s = store();
+    expect(s.getGuild(G1).level).toBe('quiet');
+    expect(log.error).toHaveBeenCalledWith(expect.stringContaining('"optOut" is missing'));
+    expect(asides()).toHaveLength(1);
+    expect(fs.readFileSync(path.join(dir, asides()[0]), 'utf8')).toBe(original);
+    expect(s.health().recoveredFrom).not.toBeNull();
+  });
+
+  test('a file holding nothing at all has lost nothing: no copy and no complaint', () => {
+    fs.writeFileSync(file, '{}');
+    expect(store().getGuild(G1).level).toBe('off');
+    expect(asides()).toEqual([]);
+    expect(log.error).not.toHaveBeenCalled();
+  });
+
   test('recovered opt-outs that cannot be saved yet stay in force in memory, and it says so', () => {
     fs.writeFileSync(file, `{ "optOut": [ "${U1}" `);
     jest.spyOn(fs, 'openSync').mockImplementation(() => { throw osError('ENOSPC', 'no space left'); });
@@ -586,7 +627,7 @@ describe('the store: a file that cannot be read (settings must never be overwrit
   });
 
   test('a damaged file that cannot be moved aside is not overwritten either', () => {
-    fs.writeFileSync(file, '{ "optOut": [ "555555555555555555" ');
+    fs.writeFileSync(file, '{ "optOut": [ "55555');               // no whole opt-out to carry over, so it is moved
     const damaged = fs.readFileSync(file, 'utf8');
     jest.spyOn(fs, 'renameSync').mockImplementation(() => { throw osError('EBUSY', 'resource busy'); });
     const s = store({ retryMs: 0 });
@@ -603,7 +644,7 @@ describe('the store: a file that cannot be read (settings must never be overwrit
 
   test('the same failure is reported once even when the OS message names paths that change every time', () => {
     // A real rename error names both paths, and the "aside" name carries the time: so the text differs on every try.
-    fs.writeFileSync(file, '{ "optOut": [ "555555555555555555" ');
+    fs.writeFileSync(file, '{ "optOut": [ "55555');
     jest.spyOn(fs, 'renameSync').mockImplementation((from, to) => {
       throw osError('EBUSY', `resource busy or locked, rename '${from}' -> '${to}'`);
     });
@@ -614,13 +655,14 @@ describe('the store: a file that cannot be read (settings must never be overwrit
     expect(log.error).toHaveBeenCalledTimes(1);
   });
 
-  test('...and once it can be moved aside, the store carries on and says so', () => {
-    fs.writeFileSync(file, '{ "optOut": [ "555555555555555555" ');
-    jest.spyOn(fs, 'renameSync').mockImplementation(() => { throw osError('EBUSY', 'resource busy'); });
+  test('...and once it can be copied aside, the store carries on and says so', () => {
+    fs.writeFileSync(file, '{ "optOut": [ "555555555555555555" ');   // an opt-out to carry over, so it is copied
+    jest.spyOn(fs, 'copyFileSync').mockImplementation(() => { throw osError('ENOSPC', 'no space left'); });
     const s = store({ retryMs: 0 });
-    expect(s.health().problem).toMatch(/could not be moved aside/);
+    expect(s.health().problem).toMatch(/could not be copied aside/);
     expect(s.health().recoveredFrom).toBeNull();
-    jest.restoreAllMocks();                                        // the file is no longer locked
+    expect(s.isOptedOut(U2)).toBe(true);                           // cannot tell, so fail closed
+    jest.restoreAllMocks();                                        // there is room again
     expect(s.setLevel(G1, 'quiet').level).toBe('quiet');
     const { problem, recoveredFrom } = s.health();
     expect(problem).toBeNull();

@@ -22,7 +22,8 @@ const { MINUTE_MS, DAY_MS } = require('./engagementLimits');
 //   - the memory notice: a member who was already in the server when memory was switched on can be mistaken for a newcomer
 //     (see the README) and sent the notice;
 //   - the greeter: a member who joined in that time and was not welcomed then (greetings were off, say) is welcomed on their
-//     next change of role or nickname after a restart.
+//     next change of role or nickname after a restart, provided the record of welcomes on disk is sound and began before
+//     they joined (coversJoin, engagementWelcomed.js).
 // "A few days at most". This is a judgement, not something Discord says.
 const RECENT_JOIN_DAYS = 3;
 const RECENT_JOIN_MS = RECENT_JOIN_DAYS * DAY_MS;
