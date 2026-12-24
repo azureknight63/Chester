@@ -3,9 +3,9 @@
  *
  * Chester writing memories by himself. Each time he answers a mention the exchange (what was said to him
  * and what he answered, and nothing else from the channel) is set aside. When the channel has had no
- * exchange for QUIET_MS (or MAX_WAIT_MS after the first), a language model is asked once what is worth
- * keeping, and the answer is stored: a short summary of the conversation, a few things members said about
- * themselves, and at most one note about the server.
+ * exchange for QUIET_MS (or MAX_WAIT_MS after the first), a language model is asked what is worth keeping
+ * (and once more if its answer cannot be read), and the answer is stored: a short summary of the
+ * conversation, a few things members said about themselves, and at most one note about the server.
  *
  *   - Only for a server with memory on, and never from anyone who has opted out. Both are checked when the
  *     exchange is set aside and again when it is stored.
@@ -137,23 +137,37 @@ function createMemoryWriter({
   const waiting = new Map();   // "server:channel" -> conversation not yet written down
   const writing = new Set();   // conversations the model is being asked about
 
+  /** One request to the model: its answer, or null when none could be had. */
+  async function ask(guildId, messages) {
+    let result;
+    try {
+      result = await llm.chat(messages, { ...LLM_OPTIONS });
+    } catch (err) {
+      onLlmCall(false);
+      log.warn(`[Memory] Server ${guildId}: a conversation could not be written down (${firstLine(err)}).`);
+      return null;
+    }
+    onLlmCall(true, result.model);
+    return result;
+  }
+
   async function write(conversation) {
     const { guildId, channelId } = conversation;
     const exchanges = conversation.exchanges.filter((x) => !isOptedOut(x.userId));
     if (exchanges.length === 0 || !memory.isOn(guildId)) return;
     writing.add(conversation);
     try {
-      let result;
-      try {
-        result = await llm.chat(buildPrompt(exchanges), { ...LLM_OPTIONS });
-      } catch (err) {
-        onLlmCall(false);
-        log.warn(`[Memory] Server ${guildId}: a conversation could not be written down (${firstLine(err)}).`);
-        return;
+      const messages = buildPrompt(exchanges);
+      const unread = `[Memory] Server ${guildId}: the model's account of a conversation could not be read`;
+      let result = await ask(guildId, messages);
+      // A model now and then garbles its JSON, so it is asked once more. Not if something was deleted
+      // meanwhile: what was deleted is not sent again.
+      if (result && !conversation.discarded && !extractJson(result.text)) {
+        log.warn(`${unread}; asking once more.`);
+        result = await ask(guildId, messages);
       }
-      onLlmCall(true, result.model);
-      if (conversation.discarded) return;   // something in it was deleted while the model was thinking
-      if (!extractJson(result.text)) log.warn(`[Memory] Server ${guildId}: the model's account of a conversation could not be read.`);
+      if (!result || conversation.discarded) return;   // discarded: something in it was deleted while the model was thinking
+      if (!extractJson(result.text)) log.warn(`${unread}.`);
       let kept = 0;
       let refused = 0;
       for (const entry of entriesFrom(result.text, exchanges, channelId)) {

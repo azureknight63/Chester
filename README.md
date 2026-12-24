@@ -370,9 +370,10 @@ levels.**
 - **What he writes down, and when.** After he has answered a mention (or a reply to him), what the member said
   is set aside. His own answer is not: it can carry what others in the channel said, or what he remembered, and
   saving that would outlive deleting it. When the channel has had no such exchange for five minutes (half an
-  hour at most) a model is asked once what is worth keeping: a summary of what was said to him, up to three
-  things people said about themselves, and at most one note about the server. Nothing else in the channel is
-  used for this, and nothing is written down from his unprompted remarks.
+  hour at most) a model is asked what is worth keeping (and once more if its answer cannot be read): a summary
+  of what was said to him, up to three things people said about themselves, and at most one note about the
+  server. Nothing else in the channel is used for this, and nothing is written down from his unprompted
+  remarks.
 - **What he is told not to keep:** instructions about how to behave, anything about people who did not speak,
   health, sexuality, religious or political affiliation, ethnicity, age, money, address or whereabouts,
   contact details and passwords. A model can still get this wrong, so entries that look like they hold an

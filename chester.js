@@ -75,8 +75,9 @@ const tooSoonText = (readyAt) => 'One moment, if you please: you must wait a few
 	+ `You may try again ${time(readyAt, TimestampStyles.RelativeTime)}.`;
 
 // What someone who mentions Chester too often is told, once, until he will answer them again (see mentionLimit.js).
+// It gives a clock time, not a countdown: the message stays in the channel, where "in 47 seconds" later reads "ago".
 const tooManyMentionsText = (readyAt) => 'You have quite outrun me, my friend. Give me a moment to get my breath '
-	+ `and ask again ${time(readyAt, TimestampStyles.RelativeTime)}.`;
+	+ `and ask again after ${time(readyAt, TimestampStyles.MediumTime)}.`;
 
 // What Chester writes when he is mentioned comes from a model: it may name @everyone, a role or a person, and none of
 // that may ping anybody. Only the person he is answering is notified, by the reply itself, as always.

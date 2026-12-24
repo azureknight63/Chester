@@ -123,17 +123,18 @@ describe('what is written down', () => {
     expect(llm.chat.mock.calls[0][1]).toEqual({ max_tokens: 1500, temperature: 0.2 });
   });
 
+  // The last column is how often the model is asked: only an answer that cannot be read is asked for again.
   test.each([
-    ['not JSON at all', 'I would rather not.'],
-    ['an empty object', '{}'],
-    ['the wrong shapes', { summary: 7, facts: 'many', notes: { a: 1 } }],
-    ['a fact about nobody who spoke', { facts: [{ who: 'P9', fact: 'Likes tea.' }, { who: ALEX, fact: 'Likes tea.' }, { fact: 'Likes tea.' }, null] }],
-    ['empty texts', { summary: '  ', facts: [{ who: 'P1', fact: '' }], notes: [''] }],
-  ])('%s keeps nothing', async (_what, answer) => {
+    ['not JSON at all', 'I would rather not.', 2],
+    ['an empty object', '{}', 1],
+    ['the wrong shapes', { summary: 7, facts: 'many', notes: { a: 1 } }, 1],
+    ['a fact about nobody who spoke', { facts: [{ who: 'P9', fact: 'Likes tea.' }, { who: ALEX, fact: 'Likes tea.' }, { fact: 'Likes tea.' }, null] }, 1],
+    ['empty texts', { summary: '  ', facts: [{ who: 'P1', fact: '' }], notes: [''] }, 1],
+  ])('%s keeps nothing', async (_what, answer, asked) => {
     answers(answer);
     writer.note(said());
     await writer.flushAll();
-    expect(llm.chat).toHaveBeenCalledTimes(1);
+    expect(llm.chat).toHaveBeenCalledTimes(asked);
     expect(held()).toEqual([]);
   });
 
@@ -179,6 +180,76 @@ describe('what is written down', () => {
     writer.note(said());
     await expect(writer.flushAll()).resolves.toBeDefined();
     expect(log.error.mock.calls[0][0]).toContain('disk gone');
+  });
+});
+
+describe('an answer that cannot be read', () => {
+  // As the model on the live server has written it: a bracket where a brace belongs.
+  const BROKEN = '{"summary":null,"facts":[{"who":"P1","fact":"Is learning the cello."]],"notes":[]}';
+  const reply = (text) => ({ text, model: 'groq:test' });
+  const unread = `[Memory] Server ${G}: the model's account of a conversation could not be read`;
+  const deferred = () => {
+    let resolve;
+    const promise = new Promise((done) => { resolve = done; });
+    return { promise, resolve };
+  };
+
+  test('is asked for once more, in the same words, and the second answer is kept', async () => {
+    llm.chat.mockResolvedValueOnce(reply(BROKEN));
+    writer.note(said());
+    await writer.flushAll();
+    expect(llm.chat).toHaveBeenCalledTimes(2);
+    expect(llm.chat.mock.calls[1]).toEqual(llm.chat.mock.calls[0]);
+    expect(held()).toHaveLength(3);
+    expect(calls).toEqual([[true, 'groq:test'], [true, 'groq:test']]);
+    expect(log.warn.mock.calls).toEqual([[`${unread}; asking once more.`]]);
+  });
+
+  test('a second time is the last: nothing is kept', async () => {
+    answers(BROKEN);
+    writer.note(said());
+    await writer.flushAll();
+    expect(llm.chat).toHaveBeenCalledTimes(2);
+    expect(held()).toEqual([]);
+    expect(log.warn.mock.calls).toEqual([[`${unread}; asking once more.`], [`${unread}.`]]);
+  });
+
+  test('a second request that fails is logged and counted, without what was said', async () => {
+    llm.chat.mockResolvedValueOnce(reply(BROKEN)).mockRejectedValueOnce(new Error('every model is resting'));
+    writer.note(said());
+    await writer.flushAll();
+    expect(held()).toEqual([]);
+    expect(calls).toEqual([[true, 'groq:test'], [false]]);
+    expect(log.warn).toHaveBeenLastCalledWith(`[Memory] Server ${G}: a conversation could not be written down (every model is resting).`);
+  });
+
+  test.each([
+    ['/forgetme', () => mem.forgetMember(ALEX)],
+    ['/memory clear', () => mem.clear(G)],
+    ['the message is deleted', () => writer.forgetMessage('m1')],
+  ])('after %s it is not asked for again', async (_what, act) => {
+    const first = deferred();
+    llm.chat.mockReturnValueOnce(first.promise);
+    writer.note(said());
+    const done = writer.flushAll();
+    act();
+    first.resolve(reply(BROKEN));
+    await done;
+    expect(llm.chat).toHaveBeenCalledTimes(1);
+    expect(held()).toEqual([]);
+  });
+
+  test('a deletion while the second answer is awaited throws it away too', async () => {
+    const second = deferred();
+    llm.chat.mockResolvedValueOnce(reply(BROKEN)).mockReturnValueOnce(second.promise);
+    writer.note(said());
+    const done = writer.flushAll();
+    await wait(0);
+    expect(llm.chat).toHaveBeenCalledTimes(2);
+    writer.forgetMessage('m1');
+    second.resolve(reply(JSON.stringify(ANSWER)));
+    await done;
+    expect(held()).toEqual([]);
   });
 });
 

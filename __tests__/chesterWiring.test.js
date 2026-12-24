@@ -560,7 +560,8 @@ describe('chester.js: what a mention sends to the model, how often one person is
     const sixth = mention('question 6');
     await send(sixth);
     expect(sixth.reply).toHaveBeenCalledTimes(1);
-    expect(sixth.reply.mock.calls[0][0].content).toMatch(/<t:\d+:R>/);
+    // A clock time, not "in 47 seconds": the message stays, and a countdown in it later reads "26 seconds ago".
+    expect(sixth.reply.mock.calls[0][0].content).toMatch(/ask again after <t:\d+:T>\.$/);
     expect(sixth.reply.mock.calls[0][0].allowedMentions).toEqual({ parse: [], repliedUser: true });
     const seventh = mention('question 7');
     await send(seventh);
@@ -655,6 +656,8 @@ describe('chester.js: with MEMORY=on, what was said to him is written down later
 
   test('a link preview arriving does not count as an edit', async () => {
     const chat = ready();
+    // his reply, then an answer the memory writer can read (it asks again for one it cannot)
+    chat.mockResolvedValueOnce({ text: 'Good day to you.', model: 'm' }).mockResolvedValue({ text: '{}', model: 'm' });
     await send(mention('m4', '200000000000000102'));
     client.emit('messageUpdate', { id: 'm4' }, { id: 'm4', editedTimestamp: null });
     await waitOut();
