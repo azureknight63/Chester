@@ -21,11 +21,13 @@ const { createBackoff } = require('./engagementBackoff');
  * @property {string}      governedId   the channel the allowlist and the caps are about: the watched channel itself, or a
  *                                      thread's parent. The caps and the schedule must always use this id and never the
  *                                      watched one, or a thread would get caps of its own.
- * @property {number}      firstAt      when the unseen activity began
+ * @property {number}      firstAt      when the unseen activity began (the channel that has waited longest is looked at first)
+ * @property {number}      burstAt      when the current run of chatting, without a pause, began
  * @property {number}      newestAt     when its latest message came
  * @property {boolean}     dirty        there is activity he has not looked at. onMessage sets it; a look clears it as it
  *                                      begins (so a message that arrives during the look sets it again); a look that fails
  *                                      before the model has answered sets it again, so the same messages are tried once more
+ *                                      (except a read that Discord refused)
  * @property {string|null} seenThrough  the newest message id he has already considered, so that no message is acted on
  *                                      twice. It advances once the model has answered (before its answer is acted on, so a
  *                                      failure part-way never repeats a reaction). It does not advance when the read or the
@@ -59,7 +61,7 @@ const { createBackoff } = require('./engagementBackoff');
  * @returns {WatchedChannel}
  */
 function newChannelEntry(info, guildId, t) {
-  return { guildId: String(guildId), governedId: policy.governedChannelId(info), firstAt: t, newestAt: t, dirty: false, seenThrough: null };
+  return { guildId: String(guildId), governedId: policy.governedChannelId(info), firstAt: t, burstAt: t, newestAt: t, dirty: false, seenThrough: null };
 }
 
 /**
@@ -122,7 +124,7 @@ function createRunnerState({ log }) {
     //   written: engagementStarter.js (postStarter), engagementWatch.js (onChannelDeleted)   read: engagementStarter.js (postStarter)
     starterFailures: new Map(),
     complain: createComplainer({ log }),   // a warning, but the same one (by key) only once an hour. Used by: engagementRunner.js, engagementOutcomes.js
-    backoff: createBackoff(),   // the pause after failed model calls. Written by: engagementOutcomes.js. Read by: engagementRunner.js, engagementWelcome.js
+    backoff: createBackoff(),   // the pause after failed model calls. Written and read by: engagementOutcomes.js. Also read by: engagementRunner.js (status)
   };
 }
 

@@ -10,19 +10,43 @@
  * therefore resolved to the names people actually see in the server (nickname,
  * else display name, else username), Chester's own mention is dropped, and
  * mentions of anyone else become `@Name`. A raw numeric id never reaches the model.
+ *
+ * The history is laid out as conversation turns (see buildChatPrompt), so that the model can tell
+ * what it said itself from what others said, and which message it is answering.
  */
 
 'use strict';
 
-const { cleanContent } = require('discord.js');
+const { cleanContent, PermissionFlagsBits } = require('discord.js');
 
 // A guild member fetch is one REST call; cap them so a busy channel can't turn
 // one mention into dozens. Members are cached once fetched, so later chats are free.
 const MAX_MEMBER_FETCHES = 15;
 
+// What Chester shows while he composes an answer. Another mention answered at the same time would read it
+// back as something he had said, so it is left out of the history.
+const THINKING_TEXT = '*Chester is thinking…*';
+
+// A model expects the history to begin with somebody else speaking; this stands in when the oldest
+// message is Chester's own (a daily quotation, say).
+const EARLIER_TEXT = '(earlier in this channel)';
+
+// What marks the message to answer, in LAYOUT_NOTE and in the last turn alike.
+const REPLY_MARKER = 'Now reply to this';
+
+// Appended to the character prompt, which on its own says nothing about how the conversation is laid out.
+const LAYOUT_NOTE = 'How this conversation is laid out: it comes from one Discord channel, oldest first. '
+  + 'Each line written by a member starts with their name and a colon. Your own earlier messages are your earlier turns, with no name. '
+  + `Answer only the message marked "${REPLY_MARKER}", using the rest as background, and do not begin your answer with your own name.`;
+
 const USER_MENTION = /<@!?(\d+)>/g;
 // Discord snowflakes are 17-20 digits.
 const SNOWFLAKE_IN_REPLY = /<@!?(\d{17,20})>|@(\d{17,20})\b/g;
+// Every kind of line break, other white space and control character (as replySafety.js, which imports this file, has it).
+const LINE_BREAKS_AND_CONTROLS = /[\s\u0085\p{Cc}]+/gu;
+
+/** One line, so that nothing in a message or a name can pass for a line from somebody else. */
+const oneLine = (text) => String(text).replace(LINE_BREAKS_AND_CONTROLS, ' ').trim();
 
 /**
  * Per-prompt lookup of id -> display name, with a budget for member fetches. Background work
@@ -52,9 +76,31 @@ async function displayNameOf(guild, user, knownMember, book, { canFetch = true }
     }
   }
 
-  const name = member?.displayName ?? user.displayName ?? user.globalName ?? user.username ?? 'someone';
+  const name = oneLine(member?.displayName ?? user.displayName ?? user.globalName ?? user.username ?? '') || 'someone';
   book.names.set(user.id, name);
   return name;
+}
+
+/** Whether a channel written as `<#id>` may be named: one of this server's, that the message's author can see. */
+function mayNameChannel(msg, id) {
+  const channel = msg.guild?.channels?.cache?.get(id);
+  const who = msg.member ?? msg.author;
+  return Boolean(who && channel?.permissionsFor?.(who)?.has(PermissionFlagsBits.ViewChannel));
+}
+
+/** Looks up everyone the prompt will name at once, so that a mention does not wait for one fetch after another. */
+async function prefetchNames(messages, botId, book) {
+  const wanted = new Map();
+  const want = (id, guild, user, member) => {
+    if (user && id !== botId && !wanted.has(id)) wanted.set(id, [guild, user, member]);
+  };
+  for (const m of messages) {
+    if (!m.webhookId) want(m.author?.id, m.guild, m.author, m.member);   // a webhook's author is not a member
+    for (const [, id] of (m.content ?? '').matchAll(USER_MENTION)) {
+      want(id, m.guild, m.mentions?.users?.get(id), m.mentions?.members?.get(id));
+    }
+  }
+  await Promise.all([...wanted.values()].map(([guild, user, member]) => displayNameOf(guild, user, member, book)));
 }
 
 /**
@@ -81,6 +127,12 @@ async function readableText(msg, botId, book, { hide = () => false } = {}) {
     text = text.replaceAll(new RegExp(`<@!?${id}>`, 'g'), () => `@${shown}`);
   }
 
+  // Every mention that was written has been replaced, so one that is left was spelled by a name and the text around
+  // it. It goes now: cleanContent would put in the name of whoever it points at.
+  text = text.replace(USER_MENTION, '@someone');
+  // A channel is named only if this author could see it: cleanContent knows every channel of every server.
+  text = text.replace(/<#(\d+)>/g, (raw, id) => (mayNameChannel(msg, id) ? raw : '#a channel'));
+
   // Roles, channels, emoji and slash-command mentions.
   if (msg.channel) {
     try { text = cleanContent(text, msg.channel); } catch { /* keep what we have */ }
@@ -92,35 +144,60 @@ async function readableText(msg, botId, book, { hide = () => false } = {}) {
 }
 
 /**
- * Builds the user-message lines for the model.
+ * Builds the conversation turns for the model: the channel's recent messages, oldest first, with
+ * Chester's own as his turns and everyone else's as named lines, then the message to answer.
  *
- * @param {object} message   The message that mentioned Chester.
+ * @param {object} message   The message that mentioned Chester. It is left out of the history.
  * @param {Iterable<object>} recent  Recent channel messages, oldest first (a Collection or an array).
  * @param {object} botUser   Chester's own user (client.user).
- * @returns {Promise<{promptLines: string[], callerName: string, names: Map<string,string>}>}
- *   promptLines[0] is the caller's message labelled with their name; the rest are
- *   "Context: Name: text" lines. `names` maps every id seen to its display name.
+ * @param {object} [options]
+ * @param {(userId: string) => boolean} [options.hide]  who must not be named in `keptText`
+ * @returns {Promise<{turns: {role: 'user'|'assistant', content: string}[], callerName: string, callerText: string, keptText: string, names: Map<string,string>}>}
+ *   Turns alternate and end with the user. `callerText` is the caller's message as a person would
+ *   read it (empty when it was only a mention), and `keptText` the same as it may be written down:
+ *   without the names of those `hide` names. `names` maps every id seen to its display name.
  */
-async function buildChatPrompt(message, recent, botUser) {
+async function buildChatPrompt(message, recent, botUser, { hide } = {}) {
   const book = newNameBook();
   const botId = botUser?.id;
   if (botId) {
-    book.names.set(botId, message.guild?.members?.me?.displayName ?? botUser.displayName ?? botUser.username ?? 'Chester');
+    book.names.set(botId, oneLine(message.guild?.members?.me?.displayName ?? botUser.displayName ?? botUser.username ?? '') || 'Chester');
   }
 
+  const history = [...(recent?.values?.() ?? recent ?? [])];
+  await prefetchNames([message, ...history], botId, book);
   const callerName = await displayNameOf(message.guild, message.author, message.member, book);
-  const callerText = (await readableText(message, botId, book)) || '(no message, only a mention of you)';
-  const promptLines = [`${callerName}: ${callerText}`];
+  const callerText = await readableText(message, botId, book);
+  const keptText = hide ? await readableText(message, botId, book, { hide }) : callerText;
 
-  for (const m of [...(recent?.values?.() ?? recent ?? [])]) {
+  const turns = [];
+  const say = (role, text) => {
+    const last = turns[turns.length - 1];
+    if (last?.role === role) last.content += `\n${text}`;
+    else turns.push({ role, content: text });
+  };
+
+  for (const m of history) {
+    if (m.id !== undefined && m.id === message.id) continue;   // the message being answered: it goes last
+    const own = Boolean(botId) && m.author?.id === botId;
+    if (own && m.content === THINKING_TEXT) continue;
     const text = await readableText(m, botId, book);
     if (!text) continue;   // attachments, embeds or stickers with no text
-    // Webhook authors aren't guild members, so don't try to fetch them.
-    const name = await displayNameOf(m.guild, m.author, m.member, book, { canFetch: !m.webhookId });
-    promptLines.push(`Context: ${name}: ${text}`);
+    if (own) {
+      say('assistant', text);
+      continue;
+    }
+    // A webhook can speak under many names with one id (a bridge to another chat, say): each message keeps its own.
+    const name = m.webhookId && m.webhookId === m.author?.id
+      ? oneLine(m.author.username ?? '') || 'someone'
+      : await displayNameOf(m.guild, m.author, m.member, book, { canFetch: !m.webhookId });
+    say('user', `${name}: ${oneLine(text)}`);
   }
 
-  return { promptLines, callerName, names: book.names };
+  if (turns[0]?.role === 'assistant') turns.unshift({ role: 'user', content: EARLIER_TEXT });
+  say('user', `${REPLY_MARKER}:\n${callerName}: ${oneLine(callerText) || '(no message, only a mention of you)'}`);
+
+  return { turns, callerName, callerText, keptText, names: book.names };
 }
 
 /**
@@ -139,4 +216,7 @@ function humanizeIds(text, { names, botId, callerName } = {}) {
   });
 }
 
-module.exports = { buildChatPrompt, humanizeIds, readableText, displayNameOf, newNameBook, MAX_MEMBER_FETCHES };
+module.exports = {
+  buildChatPrompt, humanizeIds, readableText, displayNameOf, newNameBook, MAX_MEMBER_FETCHES,
+  THINKING_TEXT, EARLIER_TEXT, LAYOUT_NOTE,
+};

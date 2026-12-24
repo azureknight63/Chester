@@ -53,12 +53,14 @@
 
 'use strict';
 
-const { PermissionFlagsBits: Permission, ChannelType, GuildMemberFlags, MessageFlags, DiscordAPIError } = require('discord.js');
+const fs = require('fs');
+const { ChannelType, GuildMemberFlags, MessageFlags, DiscordAPIError } = require('discord.js');
 const engagement = require('./engagement');
 const { RECENT_JOIN_MS, CLOCK_SKEW_MS, joinedRecently, screeningChange, guildIdOf } = require('./engagementJoins');
+const { selfOf, canSpeakIn } = require('./engagementChannel');
 const judge = require('./engagementJudge');
-const { DAY_MS } = require('./engagementLimits');
-const { firstLine, createComplainer, HOUR_MS } = require('./engagementLog');
+const { HOUR_MS, DAY_MS } = require('./engagementLimits');
+const { firstLine, createComplainer } = require('./engagementLog');
 const { createWelcomedRecord, welcomedFileFor } = require('./engagementWelcomed');
 
 const GATHER_MS = 2 * 60_000;           // joins are gathered this long, then welcomed together
@@ -94,7 +96,8 @@ const FIXED_WELCOMES = Object.freeze([
  *   'send-failed'      Discord refused the post, or it failed
  *   'not-enabled'      greetings were switched off, or lost their channel, while the newcomers waited
  *   'channel-unusable' the welcome channel is gone, age-restricted, of another server, or he cannot speak in it
- *   'nobody-left'      everyone waiting has left, opted out, or been welcomed already
+ *   'nobody-left'      everyone waiting has left, opted out, been welcomed already, been quarantined or timed out,
+ *                      or is back in the membership screening
  * @typedef {'greeted'|'send-failed'|'not-enabled'|'channel-unusable'|'nobody-left'} GreeterResult
  */
 
@@ -108,6 +111,9 @@ const FIXED_WELCOMES = Object.freeze([
 
 /** Whether AutoMod has quarantined the member, or a moderator has timed them out. */
 const heldBack = (member) => member?.flags?.any?.(QUARANTINE_FLAGS) === true || member?.isCommunicationDisabled?.() === true;
+
+/** Not to be welcomed as they are now: still going through the membership screening, or held back. */
+const ineligible = (member) => member?.pending === true || heldBack(member);
 
 /**
  * An ordinary channel of this server where a welcome may go: text or announcement, not age-restricted.
@@ -180,14 +186,16 @@ function createGreeter({
    */
   function onMemberAdd(member, { late = false } = {}) {
     try {
-      if (!enabled() || !member?.id || member.user?.bot || member.pending || heldBack(member)) return;
+      if (!enabled() || !member?.id || member.user?.bot || ineligible(member)) return;
       const t = now();
       if (late && !(joinedRecently(member, t) && welcomed.coversJoin(member.joinedTimestamp))) return;
       const guildId = guildIdOf(member);
       const id = String(member.id);
       const { greet } = store.getGuild(guildId);   // an unknown or empty id has the defaults: greetings off
-      if (!greet.on || !greet.channel || store.isOptedOut(id) || welcomed.within(guildId, id, t, late ? KEEP_WELCOMED_MS : REMEMBER_WELCOMED_MS)) return;
-      const entry = waiting.get(guildId) ?? { ids: new Set(), overflow: 0, firstAt: now() };
+      // Seen late, they may have been welcomed any time the record reaches back to, not only within the day a rejoin counts.
+      const rememberedMs = late ? KEEP_WELCOMED_MS : REMEMBER_WELCOMED_MS;
+      if (!greet.on || !greet.channel || store.isOptedOut(id) || welcomed.within(guildId, id, t, rememberedMs)) return;
+      const entry = waiting.get(guildId) ?? { ids: new Set(), overflow: 0, firstAt: t };
       if (entry.ids.has(id)) return;
       if (entry.ids.size < MAX_WAITING) entry.ids.add(id);
       else entry.overflow += 1;
@@ -214,20 +222,18 @@ function createGreeter({
   function welcomeChannel(guildId, channelId) {
     const channel = client.channels?.cache?.get(channelId);
     if (!isWelcomeChannel(channel, guildId)) return null;
-    const me = channel.guild?.members?.me ?? client.user;
-    if (me?.isCommunicationDisabled?.()) return null;   // a timed-out bot cannot post, though the channel's permissions say he can
-    const canSpeak = channel.permissionsFor?.(me)?.has([Permission.ViewChannel, Permission.SendMessages]) === true;
-    return canSpeak ? channel : null;
+    return canSpeakIn(channel, selfOf(channel.guild, client)) ? channel : null;
   }
 
   /**
    * Whether a newcomer may be welcomed now: not opted out, not welcomed already, still in the
-   * server, and not held back. When the server's member list cannot say whether they are there, they are assumed to be.
+   * server, and neither held back nor back in the screening. When the server's member list cannot
+   * say whether they are there, they are assumed to be.
    */
   function stillWelcome(guild, guildId, id, t) {
     if (store.isOptedOut(id) || wasWelcomedRecently(guildId, id, t)) return false;
     const members = guild?.members?.cache;
-    return members?.has?.(id) !== false && !heldBack(members?.get?.(id));
+    return members?.has?.(id) !== false && !ineligible(members?.get?.(id));
   }
 
   /**
@@ -334,7 +340,24 @@ function createGreeter({
   };
 }
 
+/**
+ * With ENGAGEMENT off no greeter runs, but what the record of welcomes holds still expires: this drops it, now and
+ * once an hour. Where there is no record, none is begun.
+ * @returns {() => void} stops it
+ */
+function sweepWelcomedWhileOff({ file = welcomedFileFor(engagement.defaultFile()), now = Date.now, log = console } = {}) {
+  const sweep = () => {
+    if (!file || !fs.existsSync(file)) return;
+    createWelcomedRecord({ file, now, log, keepMs: KEEP_WELCOMED_MS }).begin();   // reading a record drops what has expired from its file
+  };
+  sweep();
+  const timer = setInterval(sweep, HOUR_MS);
+  timer.unref?.();
+  return () => clearInterval(timer);
+}
+
 module.exports = {
+  sweepWelcomedWhileOff,
   QUARANTINE_FLAGS,
   GATHER_MS,
   MAX_WAITING,

@@ -127,7 +127,7 @@ describe('createSettingsFile: optOutIds is null while there is nothing to answer
   });
 
   test('while a damaged file cannot be moved aside', () => {
-    fs.writeFileSync(file, '{ "optOut": [ "555555555555555555" ');
+    fs.writeFileSync(file, '{ "optOut": [ ');                  // no opt-out to carry over, so it is moved
     jest.spyOn(fs, 'renameSync').mockImplementation(() => { throw osError('EBUSY', 'resource busy'); });
     const settings = createSettingsFile({ file, log });
     settings.load();

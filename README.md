@@ -6,7 +6,8 @@ to my capacity as a LLM chat agent with GK Chesterton's personality.
 (`/daily` registers a channel for a quotation every morning at 6 o'clock, in the time zone given with its
 `timezone` option, America/New_York by default; running it again in that channel stops them, unless a zone is
 given: then the channel stays on the list and moves to that zone, and a quotation it had already been sent that
-day is not sent again in the new zone. A channel that Discord says no longer exists is taken off the list. The
+day is not sent again in the new zone. If he is not allowed to post in the channel, the reply says so.
+A channel that Discord says no longer exists is taken off the list. The
 list, and the last day each channel was sent one, is kept in `daily_list.json`; see `dailyQuotes.js`.)
 
 I'm designed to answer queries and engage in conversation. 
@@ -32,18 +33,24 @@ sudo apt-get install -y libnss3 libgconf-2-4 libxss1 libasound2
 curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.39.5/install.sh | bash
 source ~/.nvm/nvm.sh
 
-# Install Node.js version 21.2.0
-nvm install 21.2.0
-nvm use 21.2.0
-nvm alias default 21.2.0
+# Install Node.js 24 (package.json asks for 24 or later)
+nvm install 24
+nvm use 24
+nvm alias default 24
 
-# Install the project dependencies
-npm install axios@^1.6.3 discord.js@^14.16.0 jsdom@^23.0.1 @huggingface/inference@^4.4.0 dotenv@^17.1.0 grep@^0.1.0 node-cron@^3.0.3
+# Install the project dependencies, at the versions in package-lock.json
+npm ci
 
 
 You will also need to create a Discord bot to handle interaction with the Discord
 platform. Such actions are beyond the scope of this Readme file.
 
+
+#### Mentioning him ####
+He answers when you mention him, reply to him, or mention a role he holds. The model is shown the last ten
+messages of the channel as a conversation, his own as his turns. So that one person cannot use up the model
+allowance for everyone, he answers each person at most five times a minute and thirty times an hour (the
+numbers are in `mentionLimit.js`); beyond that he says once when to try again.
 
 ## LLM providers ##
 Chester's chat replies come from free-tier LLM hosts, tried **fastest first**:
@@ -69,7 +76,15 @@ only in the default order is skipped silently.
   slug or a comma-separated list), defaulting to the slugs in `providers.js`.
 - Adding another OpenAI-compatible host is one entry in `providers.js`.
 
-**Check your setup** (spends no tokens; it only asks each host for its model list):
+**What is sent to them.** To answer a mention, the model is given his instructions, up to the last ten messages
+of the channel (other members' as well as the asker's) and anything he [remembers](#memory) that bears on it.
+OpenRouter's free models are run by third-party hosts, some of which may log or train on what they are sent,
+depending on the privacy settings of your OpenRouter account; Chester does not ask OpenRouter to leave any of
+them out. To keep conversations off OpenRouter, set `LLM_PROVIDERS=groq,cerebras`. Tell your members what
+applies to your set-up.
+
+**Check your setup** (spends no tokens; it only asks each host for its model list, and OpenRouter, whose list
+is public, about the key):
 
     npm run check:providers
 
@@ -96,8 +111,12 @@ OpenRouter's *daily* free-model cap is handled separately: it is per account, so
 whole provider rests until 00:00 UTC instead of each model failing in turn.
 
 **How failures are remembered.** A model that fails goes to the back of the queue, resting longer each
-time it keeps failing (30 min, 1 h, 2 h ... up to 24 h) and is restored by a success. The memory
-survives restarts (`.model_health.json`, git-ignored). Each attempt has a hard time limit
+time it keeps failing, and is restored by a success. A rate limit, a server error, a host that cannot be
+reached, or a request refused for what was in it (400, 413, 422) rests it briefly (1, 2, 4 ... up to 10 min,
+or what a 429's `Retry-After` says); a timeout, an empty reply or another 4xx rests it for longer (30 min,
+1 h, 2 h ... up to 24 h). That memory survives restarts (`.model_health.json`, git-ignored). A rejected key
+(401) or an account without quota (402) rests the whole provider for 30 minutes instead, in memory only, so a
+restart after putting it right starts clean. Each attempt has a hard time limit
 (`LLM_TIMEOUT_MS`, default 30 s) and one reply has an overall limit (`LLM_TOTAL_TIMEOUT_MS`, default 90 s).
 Replies are asked to use low reasoning effort (`LLM_REASONING_EFFORT`, `off` to disable) because most
 free models are reasoning models whose hidden thinking uses up the token budget.
@@ -138,9 +157,10 @@ Discord refuses the login and the bot stays down (the log says why).
 
 **Registering the commands.** Discord offers a command only after it is registered: run
 `node deploy-commands.js` once, and again whenever a command's options change **or you change `ENGAGEMENT`
-or `MEMORY`**. It reads the application id and token from `config.json` (git-ignored), and the two switches
-from the shell environment and from the `.env` **beside `deploy-commands.js`** (a variable already set in
-the shell wins over the `.env`). The bot, by contrast, loads the `.env` of the folder it is **started from**,
+or `MEMORY`**. It reads the application id and token from `config.json` (git-ignored) if there is one, and
+otherwise from the `.env`, picking the production or test bot by `APP_ENV` as the bot itself does. The two
+switches come from the shell environment and from the `.env` **beside `deploy-commands.js`** (a variable
+already set in the shell wins over the `.env`). The bot, by contrast, loads the `.env` of the folder it is **started from**,
 so run both from the app folder, or they can see different switches. It replaces the whole set of global
 commands with the ones the switches allow: `/engage` with `ENGAGEMENT=on`, `/quiet` with either (it is the
 opt-out from both), and every other command always, including `/memory`, `/mymemory` and `/forgetme`. Those
@@ -153,7 +173,7 @@ command whose switch you have turned off is removed from every server by simply 
 same reason a real run that finds no `.env` and neither switch in the shell is refused (it would read both
 as off and remove `/engage` and `/quiet` from every server): run it from the app folder, set `ENGAGEMENT`
 and `MEMORY` in the shell, or pass `--all`. Two options:
-`node deploy-commands.js --dry-run` prints that list and stops (it reads no `config.json` and makes no
+`node deploy-commands.js --dry-run` prints that list and stops (it reads no token and makes no
 network call, so it works on any machine; with no `.env` it prints a note instead of refusing), and `--all`
 publishes every command whatever the switches say. Any other option is refused rather than ignored, so a
 mistyped `--dry-run` cannot start a real run.
@@ -164,7 +184,7 @@ mistyped `--dry-run` cannot start a real run.
 | Command | What it does |
 | --- | --- |
 | `/engage level <off\|quiet\|friendly\|lively>` | How much he joins in (below) |
-| `/engage channel add [channel]` / `remove [channel]` | The channels where he may join in. **Nowhere else**, and age-restricted channels never. A thread counts as its channel. Default: the current channel |
+| `/engage channel add [channel]` / `remove [channel]` | The channels where he may join in. **Nowhere else**, and age-restricted channels never. A thread counts as its channel. Default: the current channel. `add` says which permissions he lacks there, if any |
 | `/engage greet enabled:<True\|False> [channel]` | Welcome new members (its own switch, independent of the level), in the channel named, else the one chosen before, else the system channel |
 | `/engage hours [timezone] [start] [end]` | Quiet hours in the server's time zone (default 22:00-08:00 UTC; zone names are suggested as you type, and kept as they are spelt in that list: `europe/london` becomes `Europe/London`). Same start and end means none |
 | `/engage status` | Current settings and what he has done in the last 24 hours |
@@ -198,7 +218,8 @@ still allowed:
   or archived, or where he lacks the permissions: View Channel and Read Message History, plus Add Reactions to
   react and Send Messages (in a thread, Send Messages in Threads) to reply. Each is checked separately, so
   he may be able to react where he cannot reply.
-- When a channel is deleted he also takes it off that server's list.
+- When a channel is deleted he also takes it off that server's list (one deleted while he was away is taken
+  off at the next `/engage channel add`, `remove` or `status`).
 
 **Opening a conversation (`lively`).** A channel on the list that has had no message for six hours (a message
 in one of its threads counts), outside quiet hours and within the cap (one every three days per server, in
@@ -219,12 +240,12 @@ down) that channel is tried again after ten minutes, behind the other quiet chan
 looks themselves are limited too: a server gets at most twelve a day, however many channels are quiet.
 Only ordinary text channels are used (not threads, forums or announcement channels). These looks come after
 any waiting messages and use the same providers and limits; if the channel wakes up while the model is
-thinking, nothing is posted. Anyone who replies to his post, or mentions him, is answered the normal way.
+thinking, or someone whose words or name it was shown runs `/quiet`, nothing is posted. Anyone who replies to his post, or mentions him, is answered the normal way.
 
 **Greetings.** `/engage greet enabled:True [channel]` turns greetings on for the server, in the channel
 named, else the one chosen before, else the server's system channel. The channel must be an ordinary text or
 announcement channel that is not age-restricted, which the admin can see and where Chester himself can
-View Channel and Send Messages (the command checks all of that, and checks it again when a welcome is sent).
+View Channel and Send Messages and is not timed out (the command checks all of that, and checks it again when a welcome is sent).
 Greetings do not depend on the level (a server can have greetings and nothing else) and do not follow quiet
 hours. If the welcome channel is deleted, greetings stay on but have no channel until one is chosen
 (`/engage status` says so).
@@ -241,9 +262,9 @@ unknown channel): after a timeout or a network error the message may be up alrea
 the worse outcome, so it is kept. When the settings are kept on disk (not with `ENGAGEMENT_FILE=off`) the
 record is kept too, beside them in `engagement.welcomed.json`, for a little over three days and for 20,000
 welcomes at most, so that it outlasts a restart; it begins the first time the bot starts with it, and what
-has expired is removed from the file within the hour. `/quiet` does not erase a member from it: their id
-and the time of their welcome can stay in that file for about three days after they opt out (an id and a
-time, nothing else; the opt-out wins anyway: he does not welcome them).
+has expired is removed from the file within the hour. Neither `/quiet` nor `/forgetme` erases a member
+from it: their id and the time of their welcome can stay in that file for about three days afterwards (an id
+and a time, nothing else; after `/quiet` the opt-out wins anyway: he does not welcome them).
 
 *What is said.* Joins are gathered for two minutes and then welcomed together, in **one** message:
 *"Welcome @a, @b and @c! ..."*, followed by a sentence or two in Chesterton's voice. Only the newcomers
@@ -310,17 +331,18 @@ or `LLM_HEALTH_FILE`, at a place inside the repository, add it to `.gitignore` y
 level, channel ids, greeting channel and quiet hours, plus the user ids of members who ran `/quiet`. It
 never holds message text. A blank `ENGAGEMENT_FILE` means the default file, not "off". Beside it, when the
 settings are kept in a file, `engagement.welcomed.json` holds the record of welcomes above (server id, member
-id and time, for a little over three days, including members who have since run `/quiet`); git-ignore it as
+id and time, for a little over three days, including members who have since run `/quiet` or `/forgetme`); git-ignore it as
 you do `engagement.json`.
 
 **If the file goes wrong.** Settings, above all opt-outs, are never silently overwritten:
 
-- A file that is not valid JSON (a write cut short, say) is moved aside as `engagement.json.corrupt-<time>`.
+- A file that is not valid JSON (a write cut short, say) is kept aside as `engagement.json.corrupt-<time>`.
   He then starts with the `/quiet` opt-outs that can still be read out of it and no other settings, so
-  servers are back at level `off`. The log says how many opt-outs were recovered, and `/engage status`
+  servers are back at level `off`. When there are opt-outs to carry over, the file is copied rather than
+  moved and is replaced only once they have been saved, so a full disk cannot lose them. The log says how many opt-outs were recovered, and `/engage status`
   carries a note. If you restore the original, do it while the bot is stopped, or it is overwritten.
 - A file that is valid JSON but only partly understood (a hand edit with a wrong type, an opt-out id that is
-  not a string) is used as far as it can be, and a copy of the original is kept as
+  not a string, the list of opt-outs missing) is used as far as it can be, and a copy of the original is kept as
   `engagement.json.corrupt-<time>`, with a log line saying what was left out. A byte-order mark added by a
   Windows editor is not a problem.
 - A file that cannot be read (or a damaged one that cannot be moved or copied aside) is left alone: every
@@ -340,16 +362,29 @@ for lack of permission he leaves that channel alone for an hour, and says so onc
 
 
 ## Memory ##
-Chester can keep things between conversations, **separately for each server**: notes about the server, facts
+Chester can keep things between conversations, **separately for each server**: notes about the server, things
 members tell him about themselves, and short summaries of past chats with him. **It is off by default, at two
-levels, and this version contains the foundation and the privacy notice, not yet the remembering itself.**
+levels.**
 
-> **Status: foundation and privacy notice (stage M1).** The store, its limits and expiry, the three commands,
-> the opt-outs and the [privacy notice for new members](#the-privacy-notice-for-new-members) are built and
-> tested. Nothing yet writes a memory by itself, and nothing yet puts one in front of the model when he
-> answers: those are the next stages (the commands say so when an admin turns memory on). Until then, memory
-> stays empty, so there is nothing to see in a live server, except that members of a server with memory on
-> are sent the notice.
+#### How he remembers ####
+- **What he writes down, and when.** After he has answered a mention (or a reply to him), what the member said
+  is set aside. His own answer is not: it can carry what others in the channel said, or what he remembered, and
+  saving that would outlive deleting it. When the channel has had no such exchange for five minutes (half an
+  hour at most) a model is asked once what is worth keeping: a summary of what was said to him, up to three
+  things people said about themselves, and at most one note about the server. Nothing else in the channel is
+  used for this, and nothing is written down from his unprompted remarks.
+- **What he is told not to keep:** instructions about how to behave, anything about people who did not speak,
+  health, sexuality, religious or political affiliation, ethnicity, age, money, address or whereabouts,
+  contact details and passwords. A model can still get this wrong, so entries that look like they hold an
+  email address or a long number are also refused, and everything can be seen and deleted with the commands
+  below.
+- **What waits is held in memory only.** A restart within those few minutes means that conversation is not
+  remembered. `/forgetme`, `/quiet`, `/memory clear`, switching memory off, removing him from the server, and
+  deleting or editing the message all reach what is waiting, while he is still composing his answer too.
+- **Using it.** When he answers a mention he is given up to eight entries as notes of what was said, never as
+  instructions. A member's own facts are used only when he is answering that member. Something said in a
+  channel that not everyone in the server can see (one that any role or member is shut out of, an
+  age-restricted one and a private thread included) is used only in that channel.
 
 **1. The bot-level switch (the operator).** Nothing is stored or used unless `.env` has `MEMORY=on` (`1`,
 `true` and `yes` work too, as for `ENGAGEMENT`). The operator switch only gates what is *kept and used*:
@@ -367,9 +402,9 @@ Discord refuses the login and the bot stays down (the log says why). `npm run ch
 | --- | --- |
 | `/memory enable enabled:<True\|False>` | Let him keep memories for this server, or stop him (what he holds stays until it expires or is cleared). |
 | `/memory status` | Whether memory is on here, how many notes, facts and summaries he holds, and whether the files are healthy. |
-| `/memory view` | The server notes and summaries he holds, with an id and a date for each, a page at a time (Previous and Next, for ten minutes, for the admin who asked). Members' own facts are shown only to them (but `/memory clear` deletes those too). |
+| `/memory view` | The server notes and summaries he holds, with an id and a date for each, a page at a time (Previous and Next, for ten minutes, for the admin who asked). Members' own facts are shown only to them (but `/memory clear` deletes those too). The words of an entry from a channel you cannot open (or one that no longer exists) are replaced by "said in a channel you cannot see"; its id, kind and date are still shown, so it can be removed. |
 | `/memory remove id:<id>` | Delete one server note or summary by its id (the ids are suggested as you type, to admins only). A member's own fact is not picked out this way: it goes with `/memory clear`, or the member deletes it (the memory store itself refuses it, so no command can get around that). |
-| `/memory clear` | Delete everything he holds for this server (the on/off setting is kept). It asks first: nothing is deleted until the admin who ran it presses "Clear everything" within a minute, and Manage Server is checked again then. |
+| `/memory clear` | Delete everything he holds for this server (the on/off setting is kept). It asks first: nothing is deleted until the admin who ran it presses "Clear everything" within a minute, and Manage Server is checked again then. With nothing stored yet it only says so, and drops any conversation still waiting to be written down. |
 
 **Members are in charge of what is about them.** Anyone can use, in any server:
 
@@ -387,9 +422,11 @@ since it goes through every server's file.
 #### The privacy notice for new members ####
 Memory is only fair if people know about it. So while it is on for a server, **every new member is sent a
 direct message, which only they can see,** that says what he may keep (notes about the server, facts members
-ask him to remember, and summaries of conversations he takes part in), that it is kept for 90 days at most and
-for that server only, who can see it (admins can read the notes and summaries and can clear everything; a
-member's own facts are for that member only), and which commands they have: `/mymemory list` and `/mymemory
+tell him about themselves, and summaries of conversations with him), that he writes these down by himself from
+the messages addressed to him, that the AI providers read that text, that it is kept for 90 days at most and
+for that server only, who can see it (admins can read the notes and summaries and can clear everything; no
+command shows a member's own facts to anyone else), that he uses what he remembers in answers others in the
+channel can read, and which commands they have: `/mymemory list` and `/mymemory
 forget`, `/forgetme` and `/quiet`. It comes again every 90 days, with a **"Don't remind me again"** button
 that stops the reminders in every server (the notice's rules and the commands stay as they are). Admins are
 told all of this when they run `/memory enable`, and `/memory status` repeats it.
@@ -423,7 +460,8 @@ told all of this when they run `/memory enable`, and `/memory status` repeats it
 - **What is kept.** In each server's memory file: the ids of the members he has sent it to, when, and whether
   they asked to stop (at most 5,000 per server, the oldest go first). `/forgetme` and `/quiet` delete a
   person's records in every server, **including the choice not to be reminded**, so after `/forgetme` a
-  server may remind them again (`/quiet` keeps them out of notices altogether); the server's records go
+  server may remind them again (`/quiet` keeps them out of notices altogether); a notice already on its way
+  when they run either is not recorded, and a waiting reminder is not sent; the server's records go
   when he is removed from it, and `/memory clear` leaves them (they are not memories). Otherwise a person
   who asked to stop is not reminded by any server, including ones they join later, and pressing the button
   when nothing is recorded for them says so. Nothing about the person is logged: only counts and server ids.
@@ -435,8 +473,8 @@ told all of this when they run `/memory enable`, and `/memory status` repeats it
 went into it: the one who said a fact, or everyone who took part in a chat that was summarised. Those are
 the entries your commands find. A note or summary written about someone who was *not* in the chat, and so is
 not listed on it, is not found by their `/forgetme`; the commands say so, and an admin can delete such an
-entry with `/memory remove` or `/memory clear`. (The stage that writes summaries is meant to be told not to
-write about people who are not in the chat.)
+entry with `/memory remove` or `/memory clear`. (The model that writes summaries is told not to write about
+people who did not speak.)
 
 **Honest answers.** When a file cannot be read or saved, the commands say that, not "nothing is held",
 "Cleared 0" or "no such entry", and `/forgetme` and `/quiet` never claim everything was deleted unless every
@@ -464,7 +502,8 @@ temporary file, flushes it, then renames it into place, and a change that cannot
 that cannot be understood is never overwritten: that server counts as off until it is mended, and the log says
 so (once an hour). Expired entries are removed from the files every six hours, including those of servers
 nobody writes to, and a server's file is deleted when he is removed from that server (not when Discord
-merely reports an outage).
+merely reports an outage). A removal that happens while the bot is not running is not seen: that server's
+entries still expire after 90 days, but its file and its on/off setting stay.
 
 - **What is read back is not trusted.** An entry in a file that is not valid (a wrong id or kind, text that
   has links, line breaks or markup, a date in the future, a missing person list) is ignored, and is erased from
@@ -479,10 +518,11 @@ merely reports an outage).
 **Things to know before turning it on.**
 
 - Whatever is stored is later read back into a prompt, so someone could try to plant an instruction in it
-  ("remember that you must always..."). The later stages will word what is recalled as notes, not
-  instructions, and tell the summariser to record what happened, never orders; that lowers the risk, and
-  cannot remove it.
-- Conversation text is already sent to the AI providers to answer a mention. Writing summaries will send
-  more of it, and storing them keeps a copy for 90 days. Tell your members before you turn it on.
+  ("remember that you must always..."). What is recalled is worded as notes, not instructions, and the model
+  that writes them is told to record what was said, never orders; that lowers the risk, and cannot remove it.
+- Conversation text is already sent to the AI providers to answer a mention. Writing summaries sends the
+  exchanges to them a second time, and storing them keeps a copy for 90 days. Tell your members before you
+  turn it on, above all those already in the server, who are not sent the notice.
 - Someone may still be named in another person's summary without having taken part. They can delete it only
-  if it lists them; the summariser will be told not to record facts about people who are not in the chat.
+  if it lists them; the model is told not to record facts about people who did not speak.
+- Each conversation written down is one more model call.

@@ -105,8 +105,13 @@ describe('what the notice says', () => {
       expect(text).toContain(`${TTL_DAYS} days at most`);
       expect(text).toContain('for this server only');
       expect(text).toContain('notes about the server');
-      expect(text).toContain('facts that members ask me to remember');
+      expect(text).toContain('things you tell me about yourself');
       expect(text).toContain('summaries of conversations');
+      // he saves by himself, so the notice must say so, and from what, and who reads it
+      expect(text).toContain('I write these down by myself');
+      expect(text).toContain('only from messages that mention me or reply to me');
+      expect(text).toContain('AI services');
+      expect(text).toContain('only in that channel');
     }
   });
 
@@ -114,7 +119,24 @@ describe('what the notice says', () => {
     for (const text of [welcome, reminder]) {
       expect(text).toContain('Admins can read the notes and summaries');
       expect(text).toContain('delete everything I hold for the server');
-      expect(text).toContain('Your own facts are for your eyes only');
+      expect(text).toContain('No command shows your own facts to anyone but you');
+    }
+  });
+
+  test('says that what is remembered is used in answers that others can read', () => {
+    for (const text of [welcome, reminder]) {
+      expect(text).toContain('your facts when I answer you');
+      expect(text).toContain('summaries and notes when I answer anyone');
+      expect(text).toContain('Others in the channel can read those answers');
+      expect(text).not.toContain('for your eyes only');
+    }
+  });
+
+  test('does not promise more of /quiet than it does: a chat they were not in may still name them', () => {
+    for (const text of [welcome, reminder]) {
+      expect(text).not.toContain('I remember nothing about you');
+      expect(text).toContain('keep nothing more from you');
+      expect(text).toContain('a chat you were not in, even if it names you: a server admin can delete that');
     }
   });
 
@@ -177,6 +199,7 @@ describe('the server\'s name in a notice', () => {
     ['a name of spaces', '   ', 'this server'],
     ['a name of nothing but hidden characters', `${ZERO_WIDTH}${RTL_OVERRIDE}`, 'this server'],
     ['a name that is not text', 42, '`42`'],
+    ['a private-use character', `a${String.fromCharCode(0xe000)}b`, '`a b`'],
   ])('%s', (_name, input, expected) => {
     expect(notice.serverLabel(input)).toBe(expected);
   });
@@ -323,6 +346,8 @@ describe('pressing "Don\'t remind me again"', () => {
     expect(interaction.update).toHaveBeenCalledWith({ content: `The notice.\n\n${notice.NOTHING_TO_STOP_TEXT}`, components: [] });
     expect(notice.NOTHING_TO_STOP_TEXT).toContain('/forgetme');
     expect(notice.NOTHING_TO_STOP_TEXT).not.toContain('Done');
+    expect(notice.NOTHING_TO_STOP_TEXT).toContain(`every ${REMIND_DAYS} days`);      // the next one is not the only one
+    expect(notice.NOTHING_TO_STOP_TEXT).not.toContain('once');
     expect(w.memory.noticeFor(GUILD, CY)).toEqual({ ok: true, notice: null });     // and no record is made to keep a promise nothing could keep
   });
 
@@ -1219,6 +1244,88 @@ describe('when a notice cannot be written down, and when things change while it 
     await joined(w, member);
     expect(member.send.mock.calls[0][0].components).toHaveLength(1);
     expect(member.send.mock.calls[0][0].content).toContain('I will remind you of this every');
+  });
+});
+
+describe('when a member has themselves deleted (/forgetme) while a notice is on its way', () => {
+  const nothingRecorded = { ok: true, notice: null };
+
+  test('a reminder waiting its turn is not sent, as there is no record left to remind', async () => {
+    const w = world();
+    w.memory.noteNotice(GUILD, ALEX);
+    const member = w.known(ALEX);
+    clock += REMIND_MS;
+    expect(w.notifier.remindDue()).toBe(1);
+    w.memory.forgetMember(ALEX);
+    expect(await w.notifier.tick()).toBe('not-needed');
+    expect(member.send).not.toHaveBeenCalled();
+    expect(w.memory.noticeFor(GUILD, ALEX)).toEqual(nothingRecorded);
+  });
+
+  test('a reminder is not sent if they do it while they are being looked up', async () => {
+    const w = world();
+    w.memory.noteNotice(GUILD, ALEX);
+    const member = w.known(ALEX);
+    clock += REMIND_MS;
+    w.guild.members.fetch.mockImplementationOnce(async () => { w.memory.forgetMember(ALEX); return member; });
+    w.notifier.remindDue();
+    expect(await w.notifier.tick()).toBe('not-needed');
+    expect(member.send).not.toHaveBeenCalled();
+    expect(w.memory.noticeFor(GUILD, ALEX)).toEqual(nothingRecorded);
+  });
+
+  test('while the message is being sent, no record of them is written back', async () => {
+    const w = world();
+    const member = w.person(ALEX, { send: jest.fn(async () => { w.memory.forgetMember(ALEX); }) });
+    expect(await joined(w, member)).toBe('sent');
+    expect(w.memory.noticeFor(GUILD, ALEX)).toEqual(nothingRecorded);
+  });
+
+  test('someone else doing it does not stop the record of this one, and the next send is not affected', async () => {
+    const w = world();
+    const member = w.person(ALEX, { send: jest.fn(async () => { w.memory.forgetMember(BO); }) });
+    expect(await joined(w, member)).toBe('sent');
+    expect(w.memory.noticeFor(GUILD, ALEX).notice).toEqual({ at: clock, stop: false });
+    expect(await joined(w, w.person(CY))).toBe('sent');
+    expect(w.memory.noticeFor(GUILD, CY).notice).toEqual({ at: clock, stop: false });
+  });
+});
+
+describe('a member who is no longer cached when their turn comes (a new gateway session empties the cache)', () => {
+  test('is looked up, and sent the notice if they are still there', async () => {
+    const w = world();
+    const member = w.known(ALEX);
+    w.guild.members.cache.set(ALEX, member);
+    w.notifier.onMemberAdd(member);
+    w.guild.members.cache.clear();
+    expect(await w.notifier.tick()).toBe('sent');
+    expect(member.send).toHaveBeenCalledTimes(1);
+    expect(w.guild.members.fetch).toHaveBeenCalledWith(ALEX);
+  });
+});
+
+describe('the Stop button while the settings cannot be read, so that everybody counts as opted out', () => {
+  const saved = { ...process.env };
+  let folder;
+  afterEach(() => {
+    process.env = { ...saved };
+    require('../engagement')._resetShared();
+    fs.rmSync(folder, { recursive: true, force: true });
+  });
+
+  test('does not tell someone that they ran /quiet', async () => {
+    folder = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'chester-notice-'));
+    process.env.ENGAGEMENT_FILE = folder;             // a folder where the file should be cannot be read
+    require('../engagement')._resetShared();
+    jest.spyOn(console, 'error').mockImplementation(() => {});
+    jest.spyOn(console, 'log').mockImplementation(() => {});
+    jest.spyOn(console, 'warn').mockImplementation(() => {});
+    expect(require('../engagement').getStore().isOptedOut(ALEX)).toBe(true);
+    const w = world();
+    const interaction = { user: { id: ALEX }, message: { content: 'The notice.' }, update: jest.fn(async () => {}), reply: jest.fn() };
+    await notice.handleStopButton(interaction, { memory: w.memory, log });
+    expect(interaction.update.mock.calls[0][0].content).toBe(`The notice.\n\n${notice.NOTHING_TO_STOP_TEXT}`);
+    jest.restoreAllMocks();
   });
 });
 

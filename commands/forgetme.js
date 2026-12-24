@@ -19,8 +19,8 @@ const NOT_DONE = 'Sorry, I could not do that just now, so please try again later
  */
 function describe({ removed, failed, listFailed }) {
 	const parts = [];
-	const complete = failed === 0 && !listFailed;
-	if (removed > 0) parts.push(`Deleted ${view.countOf(removed, 'entry')} that came from you or from chats you were in, in every server.`);
+	const complete = memoryStore.allForgotten({ failed, listFailed });
+	if (removed > 0) parts.push(`Deleted ${view.countOf(removed, 'entry')} that came from you or from chats you were in${complete ? ', in every server' : ''}.`);
 	else if (complete) parts.push(`He held nothing that ${view.CAME_FROM_YOU}.`);
 	if (failed > 0) parts.push(`${failed === 1 ? 'One server\'s memory' : `${failed} servers' memories`} could not be changed just now, so please run this again later.`);
 	if (listFailed) parts.push('I could not look through all the servers\' memories just now, so please run this again later.');

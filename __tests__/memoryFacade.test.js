@@ -12,11 +12,11 @@ const engagement = require('../engagement');
 const memoryStore = require('../memoryStore');
 
 const EXPORTS = {
+  KIND: 'object',
   KINDS: 'object',
   ADMIN_KINDS: 'object',
   LIMITS: 'object',
   REASONS: 'object',
-  BEHAVIOURS: 'object',
   TTL_DAYS: 'number',
   TTL_MS: 'number',
   REMIND_DAYS: 'number',
@@ -25,10 +25,13 @@ const EXPORTS = {
   ENTRY_ID_LENGTH: 'number',
   isReminderDue: 'function',
   isEnabled: 'function',
+  isEntryId: 'function',
+  allForgotten: 'function',
   defaultDir: 'function',
   createMemory: 'function',
   startSweeping: 'function',
   getMemory: 'function',
+  defaultIsOptedOut: 'function',
   _resetShared: 'function',
 };
 
@@ -36,10 +39,13 @@ const EXPORTS = {
 const ARITY = {
   isReminderDue: 2,
   isEnabled: 0,
+  isEntryId: 1,
+  allForgotten: 1,
   defaultDir: 0,
   createMemory: 0,
   startSweeping: 0,
   getMemory: 0,
+  defaultIsOptedOut: 1,
   _resetShared: 0,
 };
 
@@ -62,6 +68,8 @@ const MEMORY_METHODS = {
   stopReminders: 1,
   sweep: 0,
   drop: 1,
+  discardWaiting: 1,
+  onErase: 1,
   counts: 1,
   health: 0,
 };
@@ -151,10 +159,6 @@ describe('the constants', () => {
       UNAVAILABLE: 'unavailable',
       NOT_ALLOWED: 'not-allowed',
     });
-    expect(memoryStore.BEHAVIOURS).toEqual({
-      recall: { available: false, name: 'using memories when he answers' },
-      remember: { available: false, name: 'writing memories by himself' },
-    });
     expect(memoryStore.TTL_DAYS).toBe(90);
     expect(memoryStore.TTL_MS).toBe(90 * DAY);
     expect(memoryStore.REMIND_DAYS).toBe(90);
@@ -165,8 +169,8 @@ describe('the constants', () => {
 
   test('cannot be changed by a caller', () => {
     const frozen = [
-      memoryStore.KINDS, memoryStore.ADMIN_KINDS, memoryStore.LIMITS, memoryStore.LIMITS.chars,
-      memoryStore.REASONS, memoryStore.BEHAVIOURS, memoryStore.BEHAVIOURS.recall, memoryStore.BEHAVIOURS.remember,
+      memoryStore.KIND, memoryStore.KINDS, memoryStore.ADMIN_KINDS, memoryStore.LIMITS, memoryStore.LIMITS.chars,
+      memoryStore.REASONS,
     ];
     for (const value of frozen) expect(Object.isFrozen(value)).toBe(true);
   });
@@ -177,6 +181,11 @@ describe('each function is wired to the right behaviour', () => {
     expect(memoryStore.isEnabled({ MEMORY: 'on' })).toBe(true);
     expect(memoryStore.isEnabled({ MEMORY: 'off' })).toBe(false);
     expect(memoryStore.isEnabled({})).toBe(false);
+    expect(memoryStore.isEntryId('0a1b2c3d')).toBe(true);
+    for (const not of ['0A1B2C3D', '0a1b2c3', '0a1b2c3d4', 'g1b2c3d4', 12345678, undefined]) expect(memoryStore.isEntryId(not)).toBe(false);
+    expect(memoryStore.allForgotten({ removed: 0, failed: 0, listFailed: false })).toBe(true);
+    expect(memoryStore.allForgotten({ removed: 3, failed: 1, listFailed: false })).toBe(false);
+    expect(memoryStore.allForgotten({ removed: 3, failed: 0, listFailed: true })).toBe(false);
     const appFolder = path.resolve(__dirname, '..');
     expect(memoryStore.defaultDir({})).toBe(path.join(appFolder, 'memory'));
     expect(memoryStore.defaultDir({ MEMORY_DIR: 'off' })).toBeNull();
@@ -354,6 +363,15 @@ describe('createMemory', () => {
     expect(b.health()).toEqual({ enabled: true, persistent: true, unreadable: [] });
   });
 
+  test('discardWaiting tells whoever holds a copy for that server, and writes nothing', () => {
+    const mem = make();
+    const heard = [];
+    mem.onErase((what) => heard.push(what));
+    mem.discardWaiting(BigInt(G));
+    expect(heard).toEqual([{ guildId: G }]);
+    expect(fs.readdirSync(dir)).toEqual([]);
+  });
+
   test('a file that cannot be read is reported through health, and nothing is written over it', () => {
     const file = path.join(dir, `${G}.json`);
     fs.writeFileSync(file, '{ not json');
@@ -436,18 +454,18 @@ describe('getMemory: one memory for the whole process', () => {
 
 const HOME = {
   memoryRules: [
-    'KINDS', 'ADMIN_KINDS', 'LIMITS', 'REASONS', 'BEHAVIOURS',
+    'KIND', 'KINDS', 'ADMIN_KINDS', 'LIMITS', 'REASONS',
     'TTL_DAYS', 'TTL_MS', 'REMIND_DAYS', 'REMIND_MS', 'MAX_NOTICES', 'ENTRY_ID_LENGTH',
-    'isReminderDue', 'isEnabled',
+    'isReminderDue', 'isEnabled', 'isEntryId', 'allForgotten',
   ],
   memoryFiles: ['defaultDir'],
 };
-const OWN = ['createMemory', 'startSweeping', 'getMemory', '_resetShared'];   // the door puts a memory together, and holds the one the process shares
+const OWN = ['createMemory', 'startSweeping', 'getMemory', 'defaultIsOptedOut', '_resetShared'];   // the door puts a memory together, and holds the one the process shares
 const BEHIND_THE_DOOR = ['memoryRules', 'memoryFiles', 'memoryEntries', 'memoryNoticeRecords'];
 
 const ENTRY_METHODS = ['isOn', 'setOn', 'add', 'list', 'recall', 'remove', 'removeOwn', 'clear', 'forgetMember'];
 const NOTICE_METHODS = ['noticeFor', 'noteNotice', 'removeNotice', 'dueNotices', 'hasStoppedReminders', 'stopReminders'];
-const MAINTENANCE_METHODS = ['sweep', 'drop', 'counts', 'health'];
+const MAINTENANCE_METHODS = ['sweep', 'drop', 'discardWaiting', 'onErase', 'counts', 'health'];
 const FILE_METHODS = ['load', 'commit', 'knownServerIds', 'drop', 'unreadable', 'persistent'];   // the last is a flag, not a method
 
 describe('the door and the files behind it', () => {
@@ -534,13 +552,13 @@ describe('the door and the files behind it', () => {
 
 describe('the files behind the door export exactly their own names', () => {
   test.each([
-    ['memoryFiles', ['createServerFiles', 'defaultDir']],
+    ['memoryFiles', ['commitEverywhere', 'createServerFiles', 'defaultDir']],
     ['memoryEntries', ['createEntries']],
     ['memoryNoticeRecords', ['createNoticeRecords', 'forgetNotice']],
     ['memoryRules', [
-      'ADMIN_KINDS', 'BEHAVIOURS', 'DAY_MS', 'DUE_NOTICES_LIMIT', 'ENTRY_ID_LENGTH', 'ID_BYTES', 'KIND', 'KINDS', 'LIMITS',
+      'ADMIN_KINDS', 'DAY_MS', 'DUE_NOTICES_LIMIT', 'ENTRY_ID_LENGTH', 'ID_BYTES', 'KIND', 'KINDS', 'LIMITS',
       'MAX_ID_ATTEMPTS', 'MAX_NOTICES', 'REASONS', 'REMIND_DAYS', 'REMIND_MS', 'TTL_DAYS', 'TTL_MS', 'UNAVAILABLE',
-      'cleanEntryText', 'isEnabled', 'isLive', 'isPlainObject', 'isReminderDue', 'isValidAbout', 'readEntry', 'readNotice',
+      'allForgotten', 'cleanEntryText', 'isEnabled', 'isEntryId', 'isLive', 'isPlainObject', 'isReminderDue', 'isValidAbout', 'readEntry', 'readNotice',
     ]],
   ])('%s', (moduleName, names) => {
     expect(Object.keys(require(`../${moduleName}`)).sort()).toEqual([...names].sort());

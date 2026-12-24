@@ -198,6 +198,26 @@ describe('commandReply: a reply with controls', () => {
     expect(logged()).not.toContain(TOKEN);
   });
 
+  test('a once-only control pressed before Discord has answered the reply keeps what the press said: no timer writes over it', async () => {
+    jest.useFakeTimers();
+    const rows = [{ type: 1, components: [{ type: 2, style: 2, label: 'Clear', custom_id: `x:v1:go:${ALEX}` }] }];
+    const pressed = {
+      customId: `x:v1:go:${ALEX}`, user: { id: ALEX }, message: { id: 'm-early', createdTimestamp: Date.now() },
+      update: jest.fn(async () => {}), reply: jest.fn(async () => {}),
+    };
+    const interaction = {
+      reply: jest.fn(async () => {
+        await handlePress(pressed, 'x', { actions: { go: { ttlMs: 1000, once: true, run: () => 'Cleared 2 entries.' } } });
+        return { resource: { message: { id: 'm-early' } } };
+      }),
+      editReply: jest.fn(async () => {}),
+    };
+    await replyWithControls(interaction, withControls('Sure?', rows, 1000, { once: true }));
+    await jest.advanceTimersByTimeAsync(5000);
+    expect(pressed.update).toHaveBeenCalledWith(expect.objectContaining({ content: 'Cleared 2 entries.' }));
+    expect(interaction.editReply).not.toHaveBeenCalled();
+  });
+
   test('a reply that cannot be sent comes out, as replyPrivately does, and sets no timer', async () => {
     jest.useFakeTimers();
     const interaction = { reply: jest.fn(async () => { throw refused(); }), editReply: jest.fn() };

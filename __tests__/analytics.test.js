@@ -10,34 +10,33 @@
 const fsp = require('node:fs').promises;
 const crypto = require('node:crypto');
 
-// Mock fs.promises before requiring the module under test.
+// Mock fs.promises before requiring the module under test. Writing goes through the shared atomic writer, spied on below.
 jest.mock('node:fs', () => {
     const actual = jest.requireActual('node:fs');
-    return {
-        ...actual,
-        promises: {
-            readFile: jest.fn(),
-            writeFile: jest.fn().mockResolvedValue(undefined),
-            rename: jest.fn().mockResolvedValue(undefined),
-        },
-    };
+    return { ...actual, promises: { readFile: jest.fn() } };
 });
 
+const engagement = require('../engagement');
 const analytics = require('../analytics');
+
+const written = jest.spyOn(engagement, 'writeFileAtomically');
+const lastWritten = () => JSON.parse(written.mock.calls.at(-1)[1]);
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
-function hashGuildId(id) {
-    return crypto.createHash('sha256').update(String(id)).digest('hex').slice(0, 12);
+const KEY = 'a1'.repeat(32);   // the secret a data file holds
+
+function hashGuildId(id, key = KEY) {
+    return crypto.createHmac('sha256', key).update(String(id)).digest('hex').slice(0, 12);
 }
 
 beforeEach(async () => {
     // Reset internal state AND clear mock call history between tests.
     analytics._resetForTesting();
     fsp.readFile.mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
-    fsp.writeFile.mockResolvedValue(undefined);
+    written.mockImplementation(() => { });
     jest.useFakeTimers();
 });
 
@@ -77,14 +76,20 @@ describe('recordCommand', () => {
 
     test('schedules a debounced disk write', async () => {
         await analytics.recordCommand('ping');
-        expect(fsp.writeFile).not.toHaveBeenCalled(); // not yet — debounced
-        expect(fsp.rename).not.toHaveBeenCalled();
-        jest.runAllTimers();
-        // Allow the async write callback to settle.
-        await Promise.resolve();
-        await Promise.resolve();
-        expect(fsp.writeFile).toHaveBeenCalledTimes(1);
-        expect(fsp.rename).toHaveBeenCalledTimes(1);
+        await analytics.recordCommand('ping');
+        expect(written).not.toHaveBeenCalled(); // not yet — debounced
+        await jest.advanceTimersByTimeAsync(2_000);
+        expect(written).toHaveBeenCalledTimes(1);
+        expect(written.mock.calls[0][0]).toMatch(/analytics_data\.json$/);
+        expect(lastWritten().commandCounts).toEqual({ ping: 2 });
+    });
+
+    test('traffic that never pauses for 2 s is still written', async () => {
+        for (let i = 0; i < 3; i++) {
+            await analytics.recordCommand('ping');
+            await jest.advanceTimersByTimeAsync(1_500);
+        }
+        expect(written).toHaveBeenCalled();
     });
 });
 
@@ -100,10 +105,32 @@ describe('recordChat', () => {
     });
 
     test('increments per-guild hash bucket', async () => {
+        fsp.readFile.mockResolvedValue(JSON.stringify({ hashKey: KEY }));
         await analytics.recordChat('guild123');
         const stats = await analytics.getStats();
         const hash = hashGuildId('guild123');
         expect(stats.chatByGuild[hash]).toBe(1);
+    });
+
+    test('the hash cannot be worked out from the ID alone: it is keyed with a secret made and saved with the data', async () => {
+        await analytics.recordChat('668868202721312798');
+        const [hash] = Object.keys((await analytics.getStats()).chatByGuild);
+        expect(hash).not.toBe(crypto.createHash('sha256').update('668868202721312798').digest('hex').slice(0, 12));
+        await jest.advanceTimersByTimeAsync(2_000);
+        const { hashKey } = lastWritten();
+        expect(hashKey).toMatch(/^[0-9a-f]{64}$/);
+        expect(hash).toBe(hashGuildId('668868202721312798', hashKey));
+    });
+
+    test('the secret is in no snapshot, and outlasts the weekly reset, so a server keeps its hash', async () => {
+        fsp.readFile.mockResolvedValue(JSON.stringify({ hashKey: KEY }));
+        await analytics.recordChat('guild123');
+        const snapshot = await analytics.getSnapshotAndReset(1);
+        expect(JSON.stringify(snapshot)).not.toContain(KEY);
+        expect(JSON.stringify(await analytics.getStats())).not.toContain(KEY);
+        expect(lastWritten().hashKey).toBe(KEY);
+        await analytics.recordChat('guild123');
+        expect((await analytics.getStats()).chatByGuild).toEqual({ [hashGuildId('guild123')]: 1 });
     });
 
     test('does NOT store the raw guild Snowflake', async () => {
@@ -226,8 +253,7 @@ describe('getSnapshotAndReset', () => {
 
     test('persists immediately (not debounced) after a reset', async () => {
         await analytics.getSnapshotAndReset(2);
-        expect(fsp.writeFile).toHaveBeenCalled();
-        expect(fsp.rename).toHaveBeenCalled();
+        expect(written).toHaveBeenCalledTimes(1);
     });
 
     test('snapshot previousServerCount reflects prior week value', async () => {
@@ -281,5 +307,26 @@ describe('Persistence: loading from disk', () => {
         fsp.readFile.mockResolvedValue('{ bad json }}}');
         const stats = await analytics.getStats();
         expect(stats.chatTotal).toBe(0);
+    });
+});
+
+describe('Persistence: a file that cannot be used is said so', () => {
+    let errors;
+    beforeEach(() => { errors = jest.spyOn(console, 'error').mockImplementation(() => { }); });
+    afterEach(() => errors.mockRestore());
+
+    test('a file that is not there yet is a first run: nothing is logged', async () => {
+        await analytics.getStats();
+        expect(errors).not.toHaveBeenCalled();
+    });
+
+    test.each([
+        ['it may not be read', () => fsp.readFile.mockRejectedValue(Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' })), /EACCES/],
+        ['it is damaged', () => fsp.readFile.mockResolvedValue('{ bad json }}}'), /JSON/],
+    ])('because %s', async (_, arrange, said) => {
+        arrange();
+        await analytics.getStats();
+        expect(errors).toHaveBeenCalledTimes(1);
+        expect(errors.mock.calls[0].join(' ')).toMatch(said);
     });
 });

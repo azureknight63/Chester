@@ -3,12 +3,13 @@
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { MessageFlags, PermissionFlagsBits } = require('discord.js');
+const { ChannelType, MessageFlags, PermissionFlagsBits } = require('discord.js');
 const engagement = require('../engagement');
 const memoryStore = require('../memoryStore');
 const privacyNotice = require('../memoryNotice');
 const { RECENT_JOIN_DAYS } = require('../engagementJoins');
 const view = require('../memoryView');
+const { createMemoryWriter } = require('../memoryWriter');
 const memoryCommand = require('../commands/memory');
 const myMemory = require('../commands/mymemory');
 const forgetMe = require('../commands/forgetme');
@@ -57,10 +58,12 @@ function useFolder() {
 const breakFile = (id) => fs.mkdirSync(path.join(folder, `${id}.json`));
 
 /** Runs a command with a fake interaction and returns the one reply it sent. */
-async function run(command, { sub, options = {}, user = ALEX, guildId = G, perms = true, inGuild = true, replyFails = false } = {}) {
+async function run(command, { sub, options = {}, user = ALEX, guildId = G, perms = true, inGuild = true, replyFails = false, guild, member: who } = {}) {
   const replies = [];
   const interaction = {
     guildId,
+    guild,
+    member: who,
     inCachedGuild: () => inGuild,
     memberPermissions: { has: (flag) => perms && flag === PermissionFlagsBits.ManageGuild },
     user: { id: user },
@@ -80,7 +83,7 @@ let pressed = 0;
  * Presses a control (the one labelled `label`, or the first) on `reply`, as `user`, and gives back what the
  * message became (or, if it was left alone, the private reply sent instead). `value` is a menu's choice.
  */
-async function press(command, reply, { label, value, user = ALEX, perms = true, sentAt = Date.now() } = {}) {
+async function press(command, reply, { label, value, user = ALEX, perms = true, sentAt = Date.now(), over = {} } = {}) {
   const controls = reply.components.flatMap((row) => row.toJSON().components);
   const control = label ? controls.find((c) => c.label === label) : controls[0];
   const answers = [];
@@ -95,6 +98,7 @@ async function press(command, reply, { label, value, user = ALEX, perms = true, 
     values: value === undefined ? undefined : [value],
     update: jest.fn(async (u) => { answers.push(u); }),
     reply: jest.fn(async (r) => { answers.push(r); }),
+    ...over,
   };
   await command.handleComponent(interaction);
   return answers[0];
@@ -201,25 +205,6 @@ describe('/memory', () => {
     const reply = await admin('enable', { enabled: false });
     expect(reply.content).toMatch(/new members are no longer sent the privacy message/);
     expect(reply.content).not.toContain(privacyNotice.ADMIN_NOTE);
-  });
-
-  test('says what this version does not do yet, from what the store says it does not do', async () => {
-    const reply = await admin('enable', { enabled: true });
-    const behaviours = Object.values(memoryStore.BEHAVIOURS);
-    expect(behaviours.length).toBeGreaterThan(0);
-    for (const { available, name } of behaviours) expect(reply.content.includes(name)).toBe(!available);
-    expect(behaviours.some((b) => !b.available)).toBe(true);
-  });
-
-  test('says nothing about missing features once every one is there', async () => {
-    const real = Object.getOwnPropertyDescriptor(memoryStore, 'BEHAVIOURS');
-    const all = Object.fromEntries(Object.entries(real.value).map(([k, v]) => [k, { ...v, available: true }]));
-    Object.defineProperty(memoryStore, 'BEHAVIOURS', { value: all, configurable: true });
-    try {
-      expect((await admin('enable', { enabled: true })).content).not.toMatch(/Not available in this version/);
-    } finally {
-      Object.defineProperty(memoryStore, 'BEHAVIOURS', real);
-    }
   });
 
   test('turning it off says that what is held stays until it expires or is cleared', async () => {
@@ -494,6 +479,113 @@ describe('/memory', () => {
   });
 });
 
+describe('/memory: entries from channels the admin cannot open', () => {
+  const OPEN = '700000000000000001';
+  const CLOSED = '700000000000000002';
+  const DELETED = '700000000000000003';
+  const VOICE_LOCKED = '700000000000000004';
+  const VOICE_OPEN = '700000000000000005';
+  const PRIVATE_THREAD = '700000000000000006';
+  const JOINED_THREAD = '700000000000000007';
+  const UNSEEN = '(said in a channel you cannot see)';
+  const adminMember = { id: ALEX };
+
+  /** A channel in which the admin (and only they are asked about) has exactly `flags`. */
+  const channel = (type, flags, over = {}) => ({
+    type,
+    permissionsFor: (who) => (who === adminMember ? { has: (flag) => flags.includes(flag) } : null),
+    ...over,
+  });
+  const { ViewChannel, Connect } = PermissionFlagsBits;
+  const guild = () => ({
+    channels: {
+      cache: new Map([
+        [OPEN, channel(ChannelType.GuildText, [ViewChannel])],
+        [CLOSED, channel(ChannelType.GuildText, [])],
+        [VOICE_LOCKED, channel(ChannelType.GuildVoice, [ViewChannel])],
+        [VOICE_OPEN, channel(ChannelType.GuildVoice, [ViewChannel, Connect])],
+        [PRIVATE_THREAD, channel(ChannelType.PrivateThread, [ViewChannel], { members: { cache: new Map() } })],
+        [JOINED_THREAD, channel(ChannelType.PrivateThread, [ViewChannel], { members: { cache: new Map([[ALEX, {}]]) } })],
+      ]),
+    },
+  });
+  const CASES = [
+    ['a channel they can see', OPEN, true],
+    ['a channel they cannot see', CLOSED, false],
+    ['a channel that is not there any more', DELETED, false],
+    ['a voice channel they cannot join', VOICE_LOCKED, false],
+    ['a voice channel they can join', VOICE_OPEN, true],
+    ['a private thread they are not in', PRIVATE_THREAD, false],
+    ['a private thread they are in', JOINED_THREAD, true],
+    ['no channel at all', undefined, true],
+  ];
+  const textOf = (i) => `Words of case ${i}.`;
+  const seed = () => {
+    mem.setOn(G, true);
+    return CASES.map(([, id], i) => mem.add(G, { ...note(textOf(i)), ...(id === undefined ? {} : { channel: id }) }).entry);
+  };
+  const asAdmin = () => ({ guild: guild(), member: adminMember });
+
+  test.each(CASES.map(([name, , shown], i) => [name, i, shown]))('view, of %s', async (_name, i, shown) => {
+    const entry = seed()[i];
+    const line = (await admin('view', {}, asAdmin())).content.split('\n').find((l) => l.includes(entry.id));
+    expect(line).toBe(`\`${entry.id}\` (note, <t:${Math.floor(entry.at / 1000)}:d>) ${shown ? textOf(i) : UNSEEN}`);
+  });
+
+  test('the suggestions of remove show the id, kind and date, and typing the hidden words does not find it', async () => {
+    const entries = seed();
+    const suggest = async (value) => {
+      let offered;
+      await memoryCommand.autocomplete({
+        guildId: G,
+        ...asAdmin(),
+        inCachedGuild: () => true,
+        memberPermissions: { has: () => true },
+        user: { id: ALEX },
+        options: { getSubcommand: () => 'remove', getFocused: () => ({ name: 'id', value }) },
+        respond: async (choices) => { offered = choices; },
+      });
+      return offered;
+    };
+    const hidden = entries[1];
+    expect((await suggest('')).find((c) => c.value === hidden.id).name).toBe(view.entryLabel({ ...hidden, text: UNSEEN }));
+    expect(await suggest('words of case 1.')).toEqual([]);
+    expect((await suggest('words of case 0.')).map((c) => c.value)).toEqual([entries[0].id]);
+  });
+
+  test('the other pages leave the words out too', async () => {
+    mem.setOn(G, true);
+    for (let i = 0; i < 40; i++) mem.add(G, { ...longSummary(i), channel: i % 2 ? CLOSED : OPEN });
+    const first = await admin('view', {}, asAdmin());
+    const next = await press(memoryCommand, first, { label: 'Next', over: asAdmin() });
+    expect(next.content).toContain(UNSEEN);
+    for (const text of [first.content, next.content]) {
+      for (const [, n] of text.matchAll(/Chat (\d+)\./g)) expect(Number(n) % 2).toBe(0);      // only those from the open channel
+    }
+  });
+
+  test('a hidden one can still be removed by its id', async () => {
+    const hidden = seed()[1];
+    expect((await admin('remove', { id: hidden.id }, asAdmin())).content).toBe('Deleted.');
+    expect(mem.list(G).map((e) => e.id)).not.toContain(hidden.id);
+  });
+});
+
+describe('/memory clear with nothing stored yet', () => {
+  test('drops a conversation still waiting to be written down, so that nothing is kept after the admin was told nothing is held', async () => {
+    mem.setOn(G, true);
+    const llm = { chat: jest.fn(async () => ({ text: JSON.stringify({ summary: 'A chat about tea.' }) })) };
+    const writer = createMemoryWriter({ llm, memory: mem, log: { log: jest.fn(), warn: jest.fn(), error: jest.fn() } });
+    writer.note({ guildId: G, channelId: '700000000000000001', messageId: '1', userId: ALEX, name: 'Alex', text: 'I like tea.', reply: 'Splendid.' });
+    expect(writer.waiting()).toBe(1);
+    expect((await admin('clear')).content).toMatch(/nothing to clear/);
+    await writer.flushAll();
+    expect(llm.chat).not.toHaveBeenCalled();
+    expect(mem.list(G)).toEqual([]);
+    writer.stop();
+  });
+});
+
 describe('/mymemory', () => {
   test('is for everyone, and only works in a server', async () => {
     const json = myMemory.data.toJSON();
@@ -676,6 +768,10 @@ describe('/forgetme', () => {
     mem.forgetMember = () => ({ removed: 0, failed: 2, listFailed: false });
     const text = (await run(forgetMe, {})).content;
     expect(text).toMatch(/2 servers' memories could not be changed/);
+    mem.forgetMember = () => ({ removed: 3, failed: 1, listFailed: false });
+    expect((await run(forgetMe, {})).content).not.toMatch(/in every server/);      // it cannot say that of the one it could not change
+    mem.forgetMember = () => ({ removed: 3, failed: 0, listFailed: true });
+    expect((await run(forgetMe, {})).content).not.toMatch(/in every server/);
     expect(text).not.toMatch(/held nothing/);
     expect(text).not.toMatch(/Deleted/);
   });
@@ -798,6 +894,24 @@ describe('/quiet and memory', () => {
     const reply = await run(quiet, {});
     expect(reply.content).toMatch(/Understood/);
     expect(reply.content).not.toMatch(/not keeping settings on disk/);
+  });
+
+  test('opting back in first finishes a deletion that did not get through, so that nothing old comes back into use', async () => {
+    await admin('enable', { enabled: true });
+    mem.add(G, fact('Alex likes tea.'));
+    const real = mem.forgetMember;
+    mem.forgetMember = () => { mem.forgetMember = real; return { removed: 0, failed: 1, listFailed: false }; };
+    await run(quiet, {});
+    expect(mem.list(G)).toHaveLength(1);                       // the first attempt did not delete it
+    await press(quiet, await run(quiet, {}), { label: 'Yes, undo /quiet' });
+    expect(engagement.getStore().isOptedOut(ALEX)).toBe(false);
+    expect(mem.list(G)).toEqual([]);
+  });
+
+  test('the command says, before it is run, that it deletes for good', () => {
+    const { description } = quiet.data.toJSON();
+    expect(description).toMatch(/permanently deletes/);
+    expect(description.length).toBeLessThanOrEqual(100);          // Discord's limit
   });
 
   test('deletes nothing when opting back in', async () => {

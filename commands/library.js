@@ -1,25 +1,25 @@
 const {
-  SlashCommandBuilder, AttachmentBuilder, ActionRowBuilder, StringSelectMenuBuilder, StringSelectMenuOptionBuilder, MessageFlags,
+  SlashCommandBuilder, AttachmentBuilder, ActionRowBuilder, StringSelectMenuBuilder, StringSelectMenuOptionBuilder,
 } = require('discord.js');
 const fs = require('fs');
 const path = require('path');
 const { firstLine } = require('../engagementLog');
+// Discord's limits (at most 25 autocomplete choices or select-menu options, each name, label and value at most 100 characters)
+// and the shape of an answer only the person who pressed sees are the other commands' too.
+const { MAX_CHOICES, MAX_CHOICE_CHARS, privateReply: privately } = require('../commandReply');
 
 const LIBRARY_DIR = path.join(__dirname, '..', 'library');
 
 // Formats a book may be offered in, in the order we fall back to them.
 const FORMATS = {
-  pdf: { label: 'PDF', ext: '.pdf' },
-  epub: { label: 'EPUB', ext: '.epub' },
-  txt: { label: 'plain text', ext: '.txt' },
+  pdf: { label: 'PDF', choice: 'PDF - typeset book', ext: '.pdf' },
+  epub: { label: 'EPUB', choice: 'EPUB - for e-readers', ext: '.epub' },
+  txt: { label: 'plain text', choice: 'Plain text', ext: '.txt' },
 };
 const DEFAULT_FORMAT = 'pdf';
 // Discord's default upload ceiling for bots in unboosted servers.
 const DEFAULT_UPLOAD_LIMIT = 10 * 1024 * 1024;
 
-// Discord's limits: at most 25 autocomplete choices or select-menu options, each name, label and value at most 100 characters.
-const MAX_CHOICES = 25;
-const MAX_CHOICE_CHARS = 100;
 const MAX_TITLE_INPUT = 100;    // the longest title is 60 characters, so a title picked from the suggestions always fits
 const MAX_LISTED = 12;          // titles written out in the "several volumes" reply (the menu offers up to MAX_CHOICES)
 
@@ -91,7 +91,10 @@ function findMatches(books, term) {
   return books.filter((b) => words.every((w) => b.key.includes(w)));
 }
 
-/** The requested format if the book has it, otherwise the nearest alternative (never nothing). */
+/**
+ * The requested format if the book has it and it is small enough to send, otherwise the nearest alternative that is.
+ * If none is: `file` is null, and `tooBig` names the bindings that were over `sizeLimit`.
+ */
 function pickFile(book, wanted, sizeLimit = DEFAULT_UPLOAD_LIMIT) {
   const order = [wanted, ...Object.keys(FORMATS).filter((f) => f !== wanted)];
   const tooBig = [];
@@ -165,9 +168,6 @@ function severalReply(matches, wanted, userId) {
   };
 }
 
-/** An answer only the person who pressed sees. */
-const privately = (content) => ({ content, flags: MessageFlags.Ephemeral, allowedMentions: { parse: [] } });
-
 /** The reply that hands over a book, or says why it cannot. */
 function deliveryReply(book, wanted, sizeLimit) {
   const choice = pickFile(book, wanted, sizeLimit);
@@ -199,27 +199,22 @@ const getBooks = () => (cached || (cached = loadLibrary()));
 //     are `<command>:v1:<action>:<user id>[:<more>]`. chester.js reads only the command name from either (commandReply.componentCommand).
 // Moving it onto commandReply's controls is a follow-up, and would change its ids, so the menus already out would be refused once.
 //
-// The menus that are open or were used, by message id: `taken` stops a double click sending the book twice,
-// `expiries` holds the timer that takes an unused menu away. Both are forgotten once a menu could no longer be used.
+// The menus that have been used, by message id: `taken` stops a double click sending the book twice, and tells the
+// timer of an unused menu to leave this one alone. Forgotten once a menu could no longer be used.
 const taken = new Set();
-const expiries = new Map();
 
 function claim(key) {
   taken.add(key);
-  clearTimeout(expiries.get(key));
-  expiries.delete(key);
   setTimeout(() => taken.delete(key), PICK_TTL_MS).unref?.();
 }
 
-/** When the menu's time is up and nobody has used it (claim clears the timer), take it away (the original reply's token is still good). */
+/** When the menu's time is up and nobody has used it, take it away (the original reply's token is still good). */
 function scheduleExpiry(interaction, key) {
-  const timer = setTimeout(() => {
-    expiries.delete(key);   // (a menu that was used had its timer cleared by claim)
+  setTimeout(() => {
+    if (taken.has(key)) return;   // used: what was sent stays. (A claim that was given up is not in the set.)
     interaction.editReply({ content: TEXT.stale, components: [] })
       .catch((err) => console.error('[Library] An old menu could not be put away:', firstLine(err)));
-  }, PICK_TTL_MS);
-  timer.unref?.();
-  expiries.set(key, timer);
+  }, PICK_TTL_MS).unref?.();
 }
 
 /**
@@ -259,11 +254,7 @@ module.exports = {
     .addStringOption((option) =>
       option.setName('format')
         .setDescription('The binding you prefer: PDF (the default), EPUB for e-readers, or plain text.')
-        .addChoices(
-          { name: 'PDF - typeset book', value: 'pdf' },
-          { name: 'EPUB - for e-readers', value: 'epub' },
-          { name: 'Plain text', value: 'txt' },
-        )),
+        .addChoices(...Object.entries(FORMATS).map(([value, { choice }]) => ({ name: choice, value })))),
 
   async execute(interaction) {
     const books = getBooks();
@@ -299,7 +290,6 @@ module.exports = {
   },
 
   handleComponent,
-  COMPONENT_PREFIX,
 
   // exported for tests
   _internal: {

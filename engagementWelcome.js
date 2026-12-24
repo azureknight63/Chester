@@ -9,38 +9,28 @@
 'use strict';
 
 const { createGreeter } = require('./engagementGreeter');
-const { PROACTIVE_PROVIDERS, LLM_OPTIONS } = require('./engagementLimits');
 
 /**
  * Makes the greeter (engagementGreeter.js) and returns it, ready to be run by the runner: what this
  * adds is how the greeter asks the model.
  *
- * @param {RunnerContext} ctx   what this part uses of it: client, store, llm, random, enabled, now, log, traffic and state (the pause)
+ * @param {RunnerContext} ctx   what this part uses of it: client, store, random, enabled, now and log
  * @param {object}   handlers
- * @param {Function} handlers.modelFailed    engagementOutcomes.js: count a failed model call and begin the pause
- * @param {Function} handlers.modelAnswered  engagementOutcomes.js: count an answer and reset the doubling of the pause
+ * @param {Function} handlers.modelBlocked   engagementOutcomes.js: why the model must not be called now, if so
+ * @param {Function} handlers.askModel       engagementOutcomes.js: ask the model and count what came of it
  * @returns {{onMemberAdd: Function, onMemberUpdate: Function, tick: Function, status: Function, welcomedStatus: Function}} the greeter
  */
-function createWelcome(ctx, { modelFailed, modelAnswered }) {
-  const { client, store, llm, random, enabled, now, log, traffic } = ctx;
-  const { backoff } = ctx.state;
+function createWelcome(ctx, { modelBlocked, askModel }) {
+  const { client, store, random, enabled, now, log } = ctx;
 
   /**
    * What the greeter asks the model through: the words for a welcome, as the model's text. Null
-   * (so a fixed welcome is used) whenever unprompted work must not call the model: a mention is
-   * being handled, a pause after a failure is running, or no Groq or Cerebras model is ready.
+   * (so a fixed welcome is used) whenever unprompted work must not call the model (see
+   * modelBlocked), or the call failed.
    */
   async function askForWelcome(messages) {
-    if (traffic.active() > 0 || backoff.pausedAt(now()) || !llm.isAvailable({ providers: PROACTIVE_PROVIDERS })) return null;
-    let result;
-    try {
-      result = await llm.chat(messages, { ...LLM_OPTIONS });
-    } catch (err) {
-      modelFailed(err);
-      return null;
-    }
-    modelAnswered(result);   // outside the try: a failure to count an answer is not a failure of the model
-    return result.text;
+    if (modelBlocked(now())) return null;
+    return (await askModel(messages))?.text ?? null;
   }
 
   return createGreeter({ client, store, ask: askForWelcome, enabled, now, log, random });

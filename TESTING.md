@@ -17,6 +17,9 @@ Run all tests:
 npm test
 ```
 
+GitHub Actions runs the same suite on every pull request and every push to `main` (`.github/workflows/test.yml`,
+Node 24 on Linux). It needs no token or key.
+
 Run tests with coverage report:
 ```bash
 npm run test:coverage
@@ -32,12 +35,12 @@ Current target: **70% coverage** across:
 
 ### Test Files
 
-- `__tests__/utils.test.js` - Tests for utility functions (cleanMessageContent, splitMessageBySentence, validateAIInput, removeService)
+- `__tests__/utils.test.js` - Tests for utility functions (cleanMessageContent, splitMessageBySentence)
 
 ## Tested Functions
 
 ### cleanMessageContent(messageContent)
-- Removes `<think>` tags
+- Removes `<think>` blocks, one that was never closed included
 - Removes angle brackets
 - Removes Context patterns
 - Removes curly braces
@@ -46,24 +49,12 @@ Current target: **70% coverage** across:
 - Handles empty/whitespace input
 
 ### splitMessageBySentence(text, maxLength = 2000)
-- Splits long messages at sentence boundaries
+- Splits long messages at sentence boundaries, and cuts a sentence that is too long by itself
 - Respects custom max length
 - Handles newline delimiters
 - Input validation for type checking
 - Preserves sentence structure
 - Gracefully handles edge cases
-
-### validateAIInput(instructions, prompt)
-- Validates instructions is non-empty string
-- Validates prompt is non-empty array
-- Validates all prompt messages are non-empty strings
-- Throws descriptive errors
-
-### removeService(availableServices, serviceName)
-- Removes service from array
-- Handles non-existent services
-- Returns new array (doesn't mutate original)
-- Handles empty arrays
 
 ## Architecture
 

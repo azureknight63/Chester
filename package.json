@@ -3,6 +3,9 @@
   "version": "1.0.0",
   "description": "A Discord bot powered by G.K. Chesterton AI",
   "main": "chester.js",
+  "engines": {
+    "node": ">=24"
+  },
   "scripts": {
     "start": "node chester.js",
     "test": "jest",
@@ -12,7 +15,6 @@
     "check:engagement": "node tools/check-engagement.js"
   },
   "dependencies": {
-    "@huggingface/inference": "^4.4.0",
     "axios": "^1.6.3",
     "discord.js": "^14.17.0",
     "dotenv": "^17.1.0",

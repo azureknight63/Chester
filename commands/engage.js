@@ -12,11 +12,12 @@ const {
 } = require('discord.js');
 const engagement = require('../engagement');
 const policy = require('../engagementPolicy');
-const { zoneChoices, canonicalZone } = require('../timeZones');
-const { replyPrivately, answerPrivately, dispatch, mayManageServer, offerChoices } = require('../commandReply');
+const { MAX_ZONE_NAME_LENGTH, canonicalZone, zoneAutocomplete } = require('../timeZones');
+const { replyPrivately, answerPrivately, dispatch, mayManageServer } = require('../commandReply');
+const { canSpeakIn } = require('../engagementChannel');
+const { firstLine } = require('../engagementLog');
 
 const TEXT_CHANNELS = [ChannelType.GuildText, ChannelType.GuildAnnouncement];
-const MAX_TIMEZONE_LENGTH = 64;   // the longest IANA names are about 30 characters
 const MAX_CHANNELS_LISTED = 25;   // keeps a full list (50) plus every note inside a Discord message (see commandReply.js)
 
 const BEHAVIOUR_NAMES = {
@@ -25,6 +26,14 @@ const BEHAVIOUR_NAMES = {
 	start: 'conversation-starters',
 	greet: 'greetings',
 };
+
+/** What a listed channel needs to allow him: without one of these, something he would do there silently does not happen. */
+const CHANNEL_NEEDS = [
+	['View Channel', PermissionFlagsBits.ViewChannel],
+	['Read Message History', PermissionFlagsBits.ReadMessageHistory],
+	['Send Messages', PermissionFlagsBits.SendMessages],
+	['Add Reactions', PermissionFlagsBits.AddReactions],
+];
 
 const NO_CHANNEL = 'I could not tell which channel you mean. Pick one with the channel option.';
 /** Said whenever something is switched on: members are in charge of whether any of it is about them. */
@@ -70,7 +79,7 @@ const data = new SlashCommandBuilder()
 		.addStringOption((o) => o
 			.setName('timezone')
 			.setDescription('For example Europe/London or America/New_York (suggested as you type)')
-			.setMaxLength(MAX_TIMEZONE_LENGTH)
+			.setMaxLength(MAX_ZONE_NAME_LENGTH)
 			.setAutocomplete(true))
 		.addIntegerOption((o) => o.setName('start').setDescription('Hour the quiet period begins (0-23)').setMinValue(0).setMaxValue(23))
 		.addIntegerOption((o) => o.setName('end').setDescription('Hour it ends (0-23). Same as start means no quiet hours').setMinValue(0).setMaxValue(23)))
@@ -101,11 +110,40 @@ function channelProblem(channel, member) {
 	return null;
 }
 
+/** Chester as a member of the server (his user when that is not cached). */
+const myself = (interaction) => interaction.guild?.members?.me ?? interaction.client?.user;
+
 /** Why he could not post in the channel himself, or null. (What the admin may see is `channelProblem`'s business.) */
 function botCannotSpeak(channel, interaction) {
-	const me = interaction.guild?.members?.me ?? interaction.client?.user;
-	const canSpeak = channel.permissionsFor?.(me)?.has([PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages]);
-	return canSpeak === true ? null : 'I would not be able to post there: I need View Channel and Send Messages in that channel.';
+	const me = myself(interaction);
+	if (canSpeakIn(channel, me)) return null;
+	return me?.isCommunicationDisabled?.() === true
+		? 'I would not be able to post there: a moderator has timed me out in this server.'
+		: 'I would not be able to post there: I need View Channel and Send Messages in that channel.';
+}
+
+/** A heads-up, or nothing, about what he is not allowed to do in a channel that was just listed. */
+function missingThere(channel, interaction) {
+	const permissions = channel.permissionsFor?.(myself(interaction));
+	if (!permissions) return '';
+	const missing = CHANNEL_NEEDS.filter(([, flag]) => !permissions.has(flag)).map(([name]) => name);
+	if (missing.length === 0) return '';
+	return `\nBut I am missing ${missing.join(', ')} there, so I cannot do all I should in it until that is granted.`;
+}
+
+/**
+ * Takes channels that no longer exist off the server's list: one deleted while the bot was away cannot be picked to be
+ * removed. (One deleted while he watches is taken off then: see engagementWatch.js.) An empty cache says nothing about
+ * what exists, so nothing is removed on its word.
+ */
+function forgetDeletedChannels({ interaction, store, guildId }) {
+	const cache = interaction.guild?.channels?.cache;
+	if (!cache?.size) return;
+	try {
+		for (const id of store.getGuild(guildId).channels.filter((listed) => !cache.has(listed))) store.removeChannel(guildId, id);
+	} catch (err) {
+		console.warn('[Engagement] Could not take a deleted channel off the list:', firstLine(err));
+	}
 }
 
 /**
@@ -128,11 +166,13 @@ function notes(store, settings, { levelJustSwitchedOff = false } = {}) {
 	if (recoveredFrom) {
 		out.push('My saved settings were damaged at some point and had to be reset. Check that this server is set up the way you left it; members who opted out with `/quiet` may need to do so again.');
 	}
+	// Greetings ignore the level and the list, so "silent" must not be taken to cover them.
+	const greetingsAside = settings.greet.on ? ' (Greetings are separate, and still happen.)' : '';
 	if (settings.level !== engagement.LEVEL_OFF && settings.channels.length === 0) {
-		out.push('No channels are on the list yet, so he will stay silent until you add one with `/engage channel add`.');
+		out.push(`No channels are on the list yet, so he will stay silent until you add one with \`/engage channel add\`.${greetingsAside}`);
 	}
 	if (settings.level === engagement.LEVEL_OFF && settings.channels.length > 0 && !levelJustSwitchedOff) {
-		out.push('The level is off, so he stays silent in these channels until you raise it with `/engage level`.');
+		out.push(`The level is off, so he stays silent in these channels until you raise it with \`/engage level\`.${greetingsAside}`);
 	}
 	if (settings.level !== engagement.LEVEL_OFF || settings.greet.on) out.push(OPT_OUT_NOTE);
 	const missing = policy.BEHAVIOURS.filter((b) => policy.levelAllows(settings.level, b) && !engagement.AVAILABLE[b]);
@@ -192,15 +232,18 @@ function addChannel(ctx) {
 	const channel = pickChannel(ctx.interaction);
 	const problem = channelProblem(channel, ctx.interaction.member);
 	if (problem) return problem;
+	forgetDeletedChannels(ctx);   // before adding: they would otherwise count toward the limit
 	const { changed, full } = ctx.store.addChannel(ctx.guildId, channel.id);
 	if (full) return `The list is full (${engagement.MAX_CHANNELS} channels). Remove one first.`;
-	return withNotes(ctx, `${changed ? 'Added' : 'Already on the list:'} ${channelMention(channel.id)}.`);
+	const added = `${changed ? 'Added' : 'Already on the list:'} ${channelMention(channel.id)}.`;
+	return withNotes(ctx, added + missingThere(channel, ctx.interaction));
 }
 
 /** A channel that is no longer eligible (age-restricted, say) can still be taken off. */
 function removeChannel(ctx) {
 	const channel = pickChannel(ctx.interaction);
 	if (!channel) return NO_CHANNEL;
+	forgetDeletedChannels(ctx);
 	const { changed } = ctx.store.removeChannel(ctx.guildId, channel.id);
 	return withNotes(ctx, `${changed ? 'Removed' : 'It was not on the list:'} ${channelMention(channel.id)}.`);
 }
@@ -209,13 +252,12 @@ function setGreeting(ctx) {
 	const { interaction, store, guildId } = ctx;
 	const enabled = interaction.options.getBoolean('enabled', true);
 
+	const named = interaction.options.getChannel('channel');
 	if (!enabled) {
-		const named = interaction.options.getChannel('channel');
-		const settings = store.setGreet(guildId, named ? { on: false, channel: named.id } : { on: false });
+		const settings = store.setGreet(guildId, { on: false, channel: named?.id });   // no id leaves the channel as it is
 		return withNotes(ctx, 'Done. He will not greet new members.', settings);
 	}
 
-	const named = interaction.options.getChannel('channel');
 	const channel = resolveGreetChannel(interaction, store.getGuild(guildId).greet.channel);
 	if (!channel) return 'Pick a channel to greet people in: this server has no system channel to use by default.';
 	const problem = channelProblem(channel, interaction.member) ?? botCannotSpeak(channel, interaction);
@@ -247,6 +289,7 @@ function setHours(ctx) {
 
 function showStatus(ctx) {
 	const { store, guildId } = ctx;
+	forgetDeletedChannels(ctx);
 	const settings = store.getGuild(guildId);
 	const usage = policy.getGovernor().usage(guildId);
 	const lines = [
@@ -304,8 +347,5 @@ module.exports = {
 	 * Time zone names as `hours`'s timezone is typed. They are the names every zone has (nothing of this
 	 * server's is shown), so nobody's permission needs checking; what is typed is still checked when it is saved.
 	 */
-	async autocomplete(interaction) {
-		const focused = interaction.options.getFocused(true);
-		return offerChoices(interaction, focused?.name === 'timezone' ? zoneChoices(focused.value) : []);
-	},
+	autocomplete: zoneAutocomplete,
 };

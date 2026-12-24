@@ -420,6 +420,13 @@ describe('/engage greet', () => {
       expect(store.getGuild(G).greet.on).toBe(false);
     });
 
+    test('is refused while a moderator has him timed out, though the channel\'s permissions say he can, and says why', async () => {
+      const reply = await botIn(textChannel(C2), { id: 'bot', isCommunicationDisabled: () => true }).run();
+      expect(reply.content).toMatch(/timed me out/);
+      expect(reply.content).not.toMatch(/Done\./);
+      expect(store.getGuild(G).greet.on).toBe(false);
+    });
+
     test('with no channel named, the one tried is named in the refusal', async () => {
       store.setGreet(G, { channel: C2 });
       const run = invoke({ sub: 'greet', options: { enabled: true }, channels: { [C2]: textChannel(C2, { permissionsFor: everyoneButHim(false) }) } });
@@ -801,5 +808,84 @@ describe('/quiet', () => {
     expect(replies).toHaveLength(1);
     expect(replies[0].content).toMatch(/Understood/);               // the toggle did happen, and the one reply said so
     expect(store.isOptedOut(USER)).toBe(true);
+  });
+});
+
+describe('/engage channel add: what he is not allowed to do in the channel', () => {
+  const botMayOnly = (...granted) => textChannel(C2, {
+    permissionsFor: (who) => ({ has: (flag) => who?.id !== 'bot' || granted.includes(flag) }),
+  });
+  const add = (channel) => {
+    const call = invoke({ group: 'channel', sub: 'add', options: { channel } });
+    call.interaction.guild.members = { me: { id: 'bot' } };
+    return call.run();
+  };
+
+  test('is said, naming each permission that is missing, and the channel is listed all the same', async () => {
+    const reply = await add(botMayOnly(PermissionFlagsBits.ViewChannel));
+    expect(reply.content).toContain('I am missing Read Message History, Send Messages, Add Reactions there');
+    expect(store.getGuild(G).channels).toEqual([C2]);
+  });
+
+  test('is not said when he has all of it', async () => {
+    const reply = await add(botMayOnly(
+      PermissionFlagsBits.ViewChannel, PermissionFlagsBits.ReadMessageHistory, PermissionFlagsBits.SendMessages, PermissionFlagsBits.AddReactions,
+    ));
+    expect(reply.content).toContain('Added');
+    expect(reply.content).not.toMatch(/I am missing/);
+  });
+});
+
+describe('/engage: a listed channel that was deleted while he was away', () => {
+  const GONE = '222222222222222222';
+  const there = { [C1]: textChannel(C1) };
+
+  test.each([
+    ['status', { sub: 'status' }],
+    ['channel add', { group: 'channel', sub: 'add' }],
+    ['channel remove', { group: 'channel', sub: 'remove', channel: textChannel(C2) }],
+  ])('is taken off the list by %s', async (_, call) => {
+    store.addChannel(G, GONE);
+    store.addChannel(G, C1);
+    const reply = await invoke({ ...call, channels: there }).run();
+    expect(store.getGuild(G).channels).toEqual([C1]);
+    expect(reply.content).not.toContain(GONE);
+  });
+
+  test('does not count toward the limit', async () => {
+    for (let i = 0; i < engagement.MAX_CHANNELS; i++) store.addChannel(G, String(10 ** 15 + i));
+    const reply = await invoke({ group: 'channel', sub: 'add', channels: there }).run();
+    expect(reply.content).toContain('Added');
+    expect(store.getGuild(G).channels).toEqual([C1]);
+  });
+
+  test('is left alone when the channel cache is empty, which says nothing about what exists', async () => {
+    store.addChannel(G, GONE);
+    await invoke({ sub: 'status' }).run();
+    expect(store.getGuild(G).channels).toEqual([GONE]);
+  });
+
+  test('that cannot be taken off (the save fails) does not stop status being shown', async () => {
+    store.addChannel(G, GONE);
+    jest.spyOn(store, 'removeChannel').mockImplementation(() => { throw new Error('disk full'); });
+    const reply = await invoke({ sub: 'status', channels: there }).run();
+    expect(reply.content).toContain(`Channels: <#${GONE}>`);
+    expect(console.warn).toHaveBeenCalledWith(expect.stringMatching(/deleted channel/), 'disk full');
+  });
+});
+
+describe('/engage: "he stays silent" does not cover greetings', () => {
+  test.each([
+    ['no channel is listed yet', () => store.setLevel(G, 'quiet'), /No channels are on the list/],
+    ['the level is off', () => store.addChannel(G, C1), /The level is off/],
+  ])('when %s, the note says greetings still happen, if they are on', async (_, arrange, note) => {
+    arrange();
+    const without = (await invoke({ sub: 'status' }).run()).content;
+    expect(without).toMatch(note);
+    expect(without).not.toMatch(/Greetings are separate/);
+    store.setGreet(G, { on: true, channel: C3 });
+    const withGreetings = (await invoke({ sub: 'status' }).run()).content;
+    expect(withGreetings).toMatch(note);
+    expect(withGreetings).toMatch(/Greetings are separate, and still happen\./);
   });
 });

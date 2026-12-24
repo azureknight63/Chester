@@ -184,6 +184,35 @@ describe('looksLikeLink', () => {
     expect(looksLikeLink(text)).toBe(true);
   });
 
+  test.each([
+    ['another scheme', 'discord://-/invite/abc'],
+    ['a game client scheme', 'Steam://run/440'],
+    ['a masked link to another scheme', '[claim your prize](discord:invite)'],
+    ['a masked link with a backslash in it', '[prize]\\(somewhere)'],
+    ['an ideographic full stop for the dot', `evil${at(0x3002)}com`],
+    ['a half-width ideographic full stop for the dot', `evil${at(0xFF61)}com`],
+    ['a variation selector after the dot', `evil.${at(0xFE0F)}shop`],
+    ['a supplementary variation selector before the dot', `evil${at(0xE0100)}.shop`],
+    ['a combining grapheme joiner in the scheme', `ht${at(0x34F)}tps://x`],
+    ['a filler letter in the address', `evil${at(0x3164)}.shop`],
+  ])('sees %s', (_name, text) => {
+    expect(looksLikeLink(text)).toBe(true);
+    expect(cleanReply(text)).toBeNull();
+  });
+
+  test('a Japanese sentence that runs on after its full stop is not an address', () => {
+    const sentences = `\u3053\u3093\u306b\u3061\u306f${at(0x3002)}\u5143\u6c17\u3067\u3059\u304b`;
+    expect(looksLikeLink(sentences)).toBe(false);
+  });
+
+  test('characters that are not to be shown are dropped from what is posted and from what the model reads, and emoji stay whole', () => {
+    const hidden = [0x34F, 0x3164, 0xFE00, 0xE0100].map(at).join('');
+    expect(cleanReply(`Quite${hidden} so.`)).toBe('Quite so.');
+    expect(tidy(`Quite${hidden}${at(0xFE0F)} so.`, 50)).toBe('Quite so.');
+    expect(cleanReply(`Cheers ${at(0x2764)}${at(0xFE0F)} all.`)).toBe(`Cheers ${at(0x2764)}${at(0xFE0F)} all.`);
+    expect(cleanReply(at(0x3164))).toBeNull();   // a "letter" that shows as nothing is nothing to read
+  });
+
   test('sees an address with any invisible formatting character inside it, the joiner too', () => {
     const missed = CF.filter((code) => !looksLikeLink(`discord${at(code)}.gg/abc`) || !looksLikeLink(`ht${at(code)}tps://x`));
     expect(hex(missed)).toEqual([]);

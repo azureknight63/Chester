@@ -2,8 +2,8 @@
  * memoryStore.js
  *
  * What Chester remembers between conversations, kept apart for each server and forgotten on
- * request. This is the foundation only: it stores, expires, lists and deletes. Nothing here puts
- * a memory into a prompt or writes one by itself (later stages do, through `add` and `recall`).
+ * request. This is the store: it keeps, expires, lists and deletes. memoryWriter.js decides what to
+ * write (through `add`), and memoryRecall.js what to put in front of the model (through `recall`).
  *
  * The rules, which every method keeps:
  *
@@ -42,6 +42,11 @@
  * The numbers, kinds and what a valid entry is: memoryRules.js. Where the files are and how they are read and
  * saved: memoryFiles.js. The methods that work on entries: memoryEntries.js, and on the privacy-notice records:
  * memoryNoticeRecords.js (not memoryNotice.js, which sends the notice).
+ *
+ * `createMemory` also wraps `setOn`, `clear` and `forgetMember` of memoryEntries.js, so that whoever holds a
+ * copy of what they delete (conversations waiting to be written down, a notice on its way) is told through
+ * `onErase` and drops it; `drop` and `discardWaiting` tell them too. A method added there that deletes in bulk
+ * needs the same here, or those copies live on.
  */
 
 'use strict';
@@ -50,15 +55,18 @@ const crypto = require('node:crypto');
 const engagement = require('./engagement');
 const { firstLine } = require('./engagementLog');
 const {
-  KIND, KINDS, ADMIN_KINDS, LIMITS, REASONS, BEHAVIOURS,
+  KIND, KINDS, ADMIN_KINDS, LIMITS, REASONS,
   TTL_DAYS, TTL_MS, REMIND_DAYS, REMIND_MS, MAX_NOTICES, ID_BYTES, ENTRY_ID_LENGTH,
-  isReminderDue, isEnabled,
+  isReminderDue, isEnabled, isEntryId, allForgotten,
 } = require('./memoryRules');
-const { defaultDir, createServerFiles } = require('./memoryFiles');
+const { defaultDir, createServerFiles, commitEverywhere } = require('./memoryFiles');
 const { createEntries } = require('./memoryEntries');
 const { createNoticeRecords, forgetNotice } = require('./memoryNoticeRecords');
 
 const SWEEP_EVERY_MS = 6 * 60 * 60_000;      // how often expired entries are removed from the files of servers nobody writes to
+
+/** Whether a person has opted out with `/quiet`, as the app's settings say: what everything that uses the shared memory asks by default. */
+const defaultIsOptedOut = (userId) => engagement.getStore().isOptedOut(userId);
 
 /**
  * @param {object}   [options]
@@ -83,8 +91,21 @@ function createMemory({
   const { load, commit, knownServerIds } = files;
   const used = { load, commit, knownServerIds };   // all the two parts below use of the files: they are not handed `drop` or `unreadable`
 
+  const erasureListeners = new Set();
+  /** Told before something is deleted, whether or not the deleting then succeeds: whoever holds a copy drops it. */
+  const erased = (what) => {
+    for (const listener of erasureListeners) {
+      try {
+        listener(what);
+      } catch (err) {
+        log.error(`[Memory] Passing on a deletion failed: ${firstLine(err)}`);
+      }
+    }
+  };
+  const entries = createEntries({ files: used, gate, now, isOptedOut, makeId, forgetNotice });
+
   const api = {
-    ...createEntries({ files: used, gate, now, isOptedOut, makeId, forgetNotice }),
+    ...entries,
     ...createNoticeRecords({ files: used, gate, now, maxNotices }),
 
     /**
@@ -93,29 +114,61 @@ function createMemory({
      * @returns {{checked: number, failed: number, listFailed: boolean}}  servers looked at; servers whose file could not be changed; whether the folder could not be listed
      */
     sweep() {
-      const { ids, listFailed } = knownServerIds();
-      let failed = 0;
       // Nothing to change: commit removes what has expired, and saves only if that, or a leftover entry, changed the file.
-      for (const guildId of ids) if (!commit(guildId, () => undefined).ok) failed += 1;
-      return { checked: ids.size, failed, listFailed };
+      const { checked, failed, listFailed } = commitEverywhere(used, () => undefined);
+      return { checked, failed, listFailed };
     },
 
     /** Forgets a server completely, its setting too (Chester has left it). @returns {boolean} whether its file is gone */
     drop(guildId) {
+      erased({ guildId: String(guildId) });
       return files.drop(String(guildId));
+    },
+
+    /**
+     * Drops what is still waiting to be written for a server, and writes nothing: for clearing one that holds
+     * nothing yet, where there is nothing to delete but there may be a conversation on its way in.
+     */
+    discardWaiting(guildId) {
+      erased({ guildId: String(guildId) });
+    },
+
+    /** As in memoryEntries.js; switching memory off also drops what has not been written yet. */
+    setOn(guildId, on) {
+      if (!on) erased({ guildId: String(guildId) });
+      return entries.setOn(guildId, on);
+    },
+
+    clear(guildId) {
+      erased({ guildId: String(guildId) });
+      return entries.clear(guildId);
+    },
+
+    forgetMember(userId) {
+      erased({ userId: String(userId) });
+      return entries.forgetMember(userId);
+    },
+
+    /**
+     * Calls `listener({ guildId })` or `listener({ userId })` when a server's, or a person's, memories are deleted.
+     * @returns {Function} stops listening
+     */
+    onErase(listener) {
+      erasureListeners.add(listener);
+      return () => erasureListeners.delete(listener);
     },
 
     /** How much a server holds (expired entries are not counted). `readable` is false, and the counts zero, if its file cannot be read. */
     counts(guildId) {
-      const entries = api.list(guildId);
-      if (entries === null) return { readable: false, on: false, notes: 0, facts: 0, summaries: 0, total: 0 };
+      const held = api.list(guildId);
+      if (held === null) return { readable: false, on: false, notes: 0, facts: 0, summaries: 0, total: 0 };
       return {
         readable: true,
         on: api.isOn(guildId),
-        notes: entries.filter((e) => e.kind === KIND.NOTE).length,
-        facts: entries.filter((e) => e.kind === KIND.FACT).length,
-        summaries: entries.filter((e) => e.kind === KIND.SUMMARY).length,
-        total: entries.length,
+        notes: held.filter((e) => e.kind === KIND.NOTE).length,
+        facts: held.filter((e) => e.kind === KIND.FACT).length,
+        summaries: held.filter((e) => e.kind === KIND.SUMMARY).length,
+        total: held.length,
       };
     },
 
@@ -161,7 +214,7 @@ let shared = null;
 
 /** The app-wide store, created on first use so MEMORY_DIR is read after dotenv has run. */
 function getMemory() {
-  shared ??= createMemory({ isOptedOut: (userId) => engagement.getStore().isOptedOut(userId) });
+  shared ??= createMemory({ isOptedOut: defaultIsOptedOut });
   return shared;
 }
 
@@ -171,11 +224,11 @@ function _resetShared() {
 }
 
 module.exports = {
+  KIND,
   KINDS,
   ADMIN_KINDS,
   LIMITS,
   REASONS,
-  BEHAVIOURS,
   TTL_DAYS,
   TTL_MS,
   REMIND_DAYS,
@@ -184,9 +237,12 @@ module.exports = {
   ENTRY_ID_LENGTH,
   isReminderDue,
   isEnabled,
+  isEntryId,
+  allForgotten,
   defaultDir,
   createMemory,
   startSweeping,
   getMemory,
+  defaultIsOptedOut,
   _resetShared,
 };

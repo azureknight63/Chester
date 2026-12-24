@@ -570,3 +570,18 @@ describe('formatStarter', () => {
     expect(library.filter((quote) => formatStarter(quote, '?').startsWith('**')).length).toBeGreaterThan(0);   // the library does have titled entries
   });
 });
+
+describe('a channel topic with mentions in it', () => {
+  const topic = 'Ask <@200000000000000001> or <@!200000000000000002>, <@&300000000000000009>, in <#400000000000000001> '
+    + '<:wave:500000000000000001> <a:spin:500000000000000002> </help me:600000000000000001>';
+  const shown = 'Topic: Ask @someone or @someone, @a role, in #a channel :wave: :spin: /help me';
+
+  test('reaches the model with no raw id in it, in every prompt that shows a topic', () => {
+    const prompts = [
+      judge.buildPrompt({ channelName: 'general', topic, fresh: [{ name: 'Alex', text: 'hi' }], canReact: true, canReply: true }),
+      judge.buildStarterPrompt({ channelName: 'general', topic, quotes: ['## A saying'] }),
+      judge.buildGreetingPrompt({ guildName: 'The Inn', channelName: 'general', topic }),
+    ];
+    for (const [, user] of prompts) expect(user.content.split('\n')).toContain(shown);
+  });
+});

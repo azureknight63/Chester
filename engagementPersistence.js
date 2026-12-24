@@ -9,8 +9,9 @@
  * shape of the document (the servers, and the list of opt-outs: see engagementRecords.js) and keeps the
  * opt-outs as a Set for the per-message lookup, but not what a setting means: that is engagementStore.js.
  *
- * writeFileAtomically, removeQuietly and withoutBom are also used by memoryFiles.js and engagementWelcomed.js,
- * through engagement.js.
+ * Outside the store these are used too, through engagement.js: by engagementWelcomed.js (writeFileAtomically,
+ * removeQuietly and withoutBom), memoryFiles.js (writeFileAtomically and removeQuietly) and dailyQuotes.js
+ * (writeFileAtomically).
  */
 
 'use strict';
@@ -125,7 +126,7 @@ function createSettingsFile({ file = null, log = console, retryMs = RETRY_AFTER_
     return emptyData();
   };
 
-  /** Keeps the file that could not be fully understood: moved away (it cannot be used) or copied (it can, in part). */
+  /** Keeps the file that could not be fully understood: moved away (nothing in it can be used) or copied (something can). */
   const keepAside = (move) => {
     const aside = `${file}.corrupt-${Date.now()}`;
     if (move) fs.renameSync(file, aside);
@@ -177,13 +178,16 @@ function createSettingsFile({ file = null, log = console, retryMs = RETRY_AFTER_
       saved = JSON.parse(withoutBom(text));
     } catch (parseError) {
       // Never silently overwrite settings (above all opt-outs) that could not be understood.
+      const recovered = salvageOptOut(text);
+      // With opt-outs to carry over, the damaged file is copied, not moved: it stays where it is until the atomic save below
+      // has replaced it, so a save that fails (a full disk) does not leave the next start with no file and no opt-outs.
+      const move = recovered.length === 0;
       let aside;
       try {
-        aside = keepAside(true);
-      } catch (moveError) {
-        return refuse('move', `${file} is not valid JSON and could not be moved aside (${moveError.message})`, 'that is fixed');
+        aside = keepAside(move);
+      } catch (asideError) {
+        return refuse(move ? 'move' : 'copy', `${file} is not valid JSON and could not be ${move ? 'moved' : 'copied'} aside (${asideError.message})`, 'that is fixed');
       }
-      const recovered = salvageOptOut(text);
       recoveredFrom = aside;
       setData({ ...emptyData(), optOut: recovered });
       log.error(`[Engagement] ${file} is not valid JSON (${parseError.message}); kept as ${aside}. `

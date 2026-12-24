@@ -393,6 +393,17 @@ describe('looking through the record from time to time', () => {
     expect(record.status().kept).toBe(0);
   });
 
+  test('a write that failed is made good at the next look, with no new welcome to prompt it', () => {
+    const record = make();
+    record.begin();
+    jest.spyOn(fs, 'renameSync').mockImplementationOnce(() => { throw Object.assign(new Error('EBUSY'), { code: 'EBUSY' }); });
+    record.add(G, [member(1)], NOW);
+    expect(fs.existsSync(file)).toBe(false);
+    record.sweep(NOW + HOUR);
+    expect(Object.keys(onDisk().welcomed)).toEqual([keyOf(1)]);
+    expect(record.status().trouble).toBe(false);
+  });
+
   test('the first look is at once', () => {
     const record = make();
     write({ version: 1, since: NOW - 9 * DAY, welcomed: {} });

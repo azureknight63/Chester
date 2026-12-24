@@ -12,6 +12,9 @@ const { PermissionFlagsBits: Permission } = require('discord.js');
 const policy = require('./engagementPolicy');
 const { selfOf, offLimitsThread } = require('./engagementChannel');
 
+/** What he needs to read a channel: every behaviour asks for this. */
+const READING = Object.freeze([Permission.ViewChannel, Permission.ReadMessageHistory]);
+
 /**
  * @param {RunnerContext} ctx   what this part uses of it: client, store, governor and enabled
  * @returns {{allowedNow: Function, abilities: Function, mayStartIn: Function}}
@@ -38,18 +41,17 @@ function createAccess({ client, store, governor, enabled }) {
   function abilities(channel, entry, t) {
     const permissions = permissionsIn(channel);
     const has = (...flags) => permissions?.has(flags) === true;
-    const reading = [Permission.ViewChannel, Permission.ReadMessageHistory];
     const writing = policy.channelInfo(channel).isThread ? Permission.SendMessagesInThreads : Permission.SendMessages;
     return {
-      react: allowedNow('react', channel, entry.guildId, t) && has(...reading, Permission.AddReactions),
-      chime: allowedNow('chime', channel, entry.guildId, t) && has(...reading, writing),
+      react: allowedNow('react', channel, entry.guildId, t) && has(...READING, Permission.AddReactions),
+      chime: allowedNow('chime', channel, entry.guildId, t) && has(...READING, writing),
     };
   }
 
   /** Whether he may open a conversation in this channel now, as far as policy and permissions go. */
   function mayStartIn(channel, guildId, t) {
     if (!allowedNow('start', channel, guildId, t)) return false;
-    return permissionsIn(channel)?.has([Permission.ViewChannel, Permission.ReadMessageHistory, Permission.SendMessages]) === true;
+    return permissionsIn(channel)?.has([...READING, Permission.SendMessages]) === true;
   }
 
   return { allowedNow, abilities, mayStartIn };

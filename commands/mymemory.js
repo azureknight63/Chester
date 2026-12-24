@@ -16,18 +16,17 @@ const memoryStore = require('../memoryStore');
 const view = require('../memoryView');
 const { firstLine } = require('../engagementLog');
 const {
-	BROWSE_TTL_MS, MAX_CHOICES, MAX_CHOICE_CHARS, cut, replyPrivately, answerPrivately, dispatch, componentId, withControls, handlePress,
+	BROWSE, MAX_CHOICES, MAX_CHOICE_CHARS, cut, replyPrivately, answerPrivately, dispatch, componentId, withControls, handlePress,
 } = require('../commandReply');
 
-const FORGET = 'forget';   // the action of the menu: the third part of its custom id, and the key of PRESSES
+const FORGET = 'forget';   // the action of the menu: the third part of its custom id, and the key of PRESSES (not the subcommand's name)
 const READ_ONLY = new Set(['list']);   // the subcommands that change nothing: if one fails, nothing was changed to say
 const LIST_FOOTER = '\nDelete one with the menu below or with /mymemory forget (then list again to see more), or everything in every server with /forgetme.';
 // Added to the footer when more are listed than the menu can offer (it offers the first MAX_CHOICES, which are the newest).
 const MENU_LIMIT = ` The menu offers the newest ${MAX_CHOICES}.`;
-const NOT_FOUND = 'He holds nothing with that id that came from you or from a chat you were in. Use the id shown by /mymemory list.';
+const NOT_FOUND = `He holds nothing with that id that ${view.CAME_FROM_YOU}. Use the id shown by /mymemory list.`;
 // Said of one picked from the menu that is not there any more (deleted from another list, say): it was not mistyped.
 const ALREADY_GONE = 'That one was already gone.';
-const ENTRY_ID = new RegExp(`^[0-9a-f]{${memoryStore.ENTRY_ID_LENGTH}}$`);   // what an id looks like; anything else is not repeated back
 
 const data = new SlashCommandBuilder()
 	.setName('mymemory')
@@ -60,7 +59,7 @@ function listing(memory, guildId, userId, before = '') {
 	const reserve = before.length + LIST_FOOTER.length + (mine.length > MAX_CHOICES ? MENU_LIMIT.length : 0);
 	const { shown, text } = view.firstPage(mine, { reserve });
 	const footer = shown.length > MAX_CHOICES ? LIST_FOOTER + MENU_LIMIT : LIST_FOOTER;
-	return withControls(before + text + footer, [forgetMenu(userId, shown)], BROWSE_TTL_MS);
+	return withControls(before + text + footer, [forgetMenu(userId, shown)], BROWSE.ttlMs, BROWSE);
 }
 
 /**
@@ -72,12 +71,12 @@ function forgetText(result, menuId) {
 	if (!result.ok) return view.refusedText(result);
 	const fromMenu = menuId !== undefined;
 	if (!result.removed) return fromMenu ? ALREADY_GONE : NOT_FOUND;
-	return fromMenu && ENTRY_ID.test(menuId) ? `Deleted \`${menuId}\`.` : 'Deleted.';
+	return fromMenu && memoryStore.isEntryId(menuId) ? `Deleted \`${menuId}\`.` : 'Deleted.';   // anything else is not repeated back
 }
 
 const HANDLERS = new Map([
 	['list', ({ memory, guildId, userId }) => listing(memory, guildId, userId)],
-	[FORGET, ({ interaction, memory, guildId, userId }) => {
+	['forget', ({ interaction, memory, guildId, userId }) => {
 		const id = interaction.options.getString('id', true).trim().toLowerCase();
 		return forgetText(memory.removeOwn(guildId, userId, id));
 	}],
@@ -86,7 +85,7 @@ const HANDLERS = new Map([
 /** What each control does, by its action (see commandReply.handlePress). The menu may be used again after each choice, until its time is up. */
 const PRESSES = {
 	[FORGET]: {
-		ttlMs: BROWSE_TTL_MS,
+		...BROWSE,
 		// What is deleted is only what removeOwn lets this person delete, whatever the menu's value says.
 		run: ({ interaction, userId }) => {
 			const id = String(interaction.values?.[0] ?? '').trim().toLowerCase();

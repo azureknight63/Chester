@@ -9,7 +9,7 @@
  *
  * These are the methods of a memory that work on those records; memoryStore.js puts them in the memory
  * `createMemory` returns. What a record must look like when it is read back is memoryRules.js.
- * `forgetNotice` is the one place that knows how a record is deleted: `removeNotice` uses it here, and
+ * `forgetNotice` is the one place that knows how a record is deleted: `removeNotice` and the cap use it here, and
  * `forgetMember` (memoryEntries.js, which deletes everything about a person) is handed it by `createMemory`
  * rather than requiring this file.
  */
@@ -18,6 +18,7 @@
 
 const engagement = require('./engagement');
 const { REASONS, UNAVAILABLE, DUE_NOTICES_LIMIT, isReminderDue } = require('./memoryRules');
+const { commitEverywhere } = require('./memoryFiles');
 
 /**
  * Removes one person's record from a server's data.
@@ -75,7 +76,7 @@ function createNoticeRecords({ files, gate, now, maxNotices }) {
         const surplus = Object.keys(data.notices).length - maxNotices;
         if (surplus > 0) {
           const oldest = Object.entries(data.notices).sort(([, a], [, b]) => a.at - b.at).slice(0, surplus);
-          for (const [userKey] of oldest) delete data.notices[userKey];
+          for (const [userKey] of oldest) forgetNotice(data, userKey);
         }
       });
       return result.ok ? { ok: true } : result;
@@ -121,26 +122,15 @@ function createNoticeRecords({ files, gate, now, maxNotices }) {
      */
     stopReminders(userId) {
       const who = String(userId);
-      const { ids, listFailed } = knownServerIds();
-      let held = 0;
-      let changed = 0;
-      let failed = 0;
-      for (const guildId of ids) {
-        const result = commit(guildId, (data) => {
-          const notice = data.notices[who];
-          if (!notice) return { held: 0, changed: 0 };
-          const wasStopped = notice.stop;
-          notice.stop = true;
-          return { held: 1, changed: wasStopped ? 0 : 1 };
-        });
-        if (result.ok) {
-          held += result.value.held;
-          changed += result.value.changed;
-        } else {
-          failed += 1;
-        }
-      }
-      return { held, changed, failed, listFailed };
+      const { values, failed, listFailed } = commitEverywhere(files, (data) => {
+        const notice = data.notices[who];
+        if (!notice) return { held: 0, changed: 0 };
+        const wasStopped = notice.stop;
+        notice.stop = true;
+        return { held: 1, changed: wasStopped ? 0 : 1 };
+      });
+      const sum = (key) => values.reduce((total, value) => total + value[key], 0);
+      return { held: sum('held'), changed: sum('changed'), failed, listFailed };
     },
   };
 }

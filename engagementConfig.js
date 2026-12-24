@@ -37,9 +37,12 @@ const AVAILABLE = Object.freeze({ react: true, chime: true, start: true, greet: 
  */
 const ERROR_CODES = Object.freeze({ INPUT: 'ENGAGEMENT_INPUT', SAVE: 'ENGAGEMENT_SAVE' });
 
+/** Whether an operator's on/off setting says on: on, 1, true or yes, in any case and with any spaces around. */
+const isSwitchedOn = (value) => ENABLED_VALUES.includes(String(value ?? '').trim().toLowerCase());
+
 /** True only when the operator has set ENGAGEMENT=on (also 1, true, yes). Read lazily. */
 function isEnabled(env = process.env) {
-  return ENABLED_VALUES.includes(String(env.ENGAGEMENT ?? '').trim().toLowerCase());
+  return isSwitchedOn(env.ENGAGEMENT);
 }
 
 /**
@@ -64,6 +67,7 @@ module.exports = {
   MAX_CHANNELS,
   AVAILABLE,
   ERROR_CODES,
+  isSwitchedOn,
   isEnabled,
   defaultFile,
 };

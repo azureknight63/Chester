@@ -2,41 +2,42 @@ const fs = require('node:fs');
 const fsp = require('node:fs').promises;
 const path = require('node:path');
 require('dotenv').config();
-const { Client, Events, GatewayIntentBits, Collection, SlashCommandBuilder, MessageFlags, time, TimestampStyles } = require('discord.js');
+const { Client, Events, GatewayIntentBits, Collection, time, TimestampStyles } = require('discord.js');
 const {
 	cleanMessageContent,
 	splitMessageBySentence,
 } = require('./utils');
 const llm = require('./llm');
+const { botCredentials } = require('./botCredentials');
 const analytics = require('./analytics');
 const analyticsReport = require('./analyticsReport');
 const engagement = require('./engagement');
 const engagementRunner = require('./engagementRunner');
+const engagementGreeter = require('./engagementGreeter');
+const { mentionsEveryone } = require('./engagementChannel');
 const memoryStore = require('./memoryStore');
 const memoryNotice = require('./memoryNotice');
 const { firstLine } = require('./engagementLog');
-const { componentCommand } = require('./commandReply');
+const { componentCommand, privateReply } = require('./commandReply');
 const dailyQuotes = require('./dailyQuotes');
+const { createMentionLimit } = require('./mentionLimit');
+const { createMemoryWriter } = require('./memoryWriter');
+const { recallNote } = require('./memoryRecall');
 
 /**
  * Environment-based Bot Credential Selection
  * 
  * APP_ENV determines which bot credentials are used:
- * - "dev" (default): Uses TEST_DISCORD_TOKEN and TEST_DISCORD_CLIENT_ID
- * - "prod": Uses PROD_DISCORD_TOKEN and PROD_DISCORD_CLIENT_ID
+ * - "dev" (default): Uses TEST_DISCORD_TOKEN
+ * - "prod": Uses PROD_DISCORD_TOKEN
  * 
  * Set APP_ENV in .env file to switch between test and production bots.
  */
 const APP_ENV = process.env.APP_ENV || 'dev';
-const discordToken = APP_ENV === 'prod'
-	? process.env.PROD_DISCORD_TOKEN
-	: process.env.TEST_DISCORD_TOKEN;
-const discordClientId = APP_ENV === 'prod'
-	? process.env.PROD_DISCORD_CLIENT_ID
-	: process.env.TEST_DISCORD_CLIENT_ID;
+const { token: discordToken, prod } = botCredentials();
 
 console.log(`[INFO] Environment: ${APP_ENV}`);
-console.log(`[INFO] Using bot: ${APP_ENV === 'prod' ? 'PRODUCTION' : 'TEST'}`);
+console.log(`[INFO] Using bot: ${prod ? 'PRODUCTION' : 'TEST'}`);
 console.log(`[INFO] Proactive engagement: ${engagement.isEnabled() ? 'ENABLED (servers still start at level off)' : 'disabled'}`);
 console.log(`[INFO] Memory: ${memoryStore.isEnabled() ? 'ENABLED (servers still start with it off)' : 'disabled'}`);
 
@@ -45,7 +46,6 @@ console.log(`[INFO] Memory: ${memoryStore.isEnabled() ? 'ENABLED (servers still 
 // MEMORY=on also needs the Server Members intent, to see who joins and send them the privacy notice.
 const discordClient = new Client({ intents: engagement.gatewayIntents(GatewayIntentBits, { members: memoryStore.isEnabled() }) });
 const cron = require('node-cron');
-const filePath = 'daily_list.json';
 
 // User timers; these are to prevent spam
 const userTimers = {
@@ -74,8 +74,9 @@ const COMMAND_FAILED_TEXT = 'Dear me, something went amiss while I was seeing to
 const tooSoonText = (readyAt) => 'One moment, if you please: you must wait a few seconds before using this command again. '
 	+ `You may try again ${time(readyAt, TimestampStyles.RelativeTime)}.`;
 
-/** A reply only the person who asked can see, and that cannot ping anyone. */
-const privateReply = (content) => ({ content, flags: MessageFlags.Ephemeral, allowedMentions: { parse: [] } });
+// What someone who mentions Chester too often is told, once, until he will answer them again (see mentionLimit.js).
+const tooManyMentionsText = (readyAt) => 'You have quite outrun me, my friend. Give me a moment to get my breath '
+	+ `and ask again ${time(readyAt, TimestampStyles.RelativeTime)}.`;
 
 // What Chester writes when he is mentioned comes from a model: it may name @everyone, a role or a person, and none of
 // that may ping anybody. Only the person he is answering is notified, by the reply itself, as always.
@@ -84,15 +85,14 @@ const answer = (content) => ({ content, allowedMentions: ANSWER_MENTIONS });
 
 function updateTimers() {
 	/*
-	* Every time a command is received, update all timer entries, removing those which have expired
+	* Before a command with a delay runs, the timers that have expired are removed. Nothing is logged: a line naming
+	* who ran /quiet or /forgetme a few seconds ago would be the record those commands exist to avoid.
 	*/
-	//console.log('Updating timers...');
 	const currentTime = Math.floor(Date.now() / 1000);
 	const expirationThreshold = COMMAND_DELAY_SECONDS; // number of seconds required to have expired before the user is removed from the list
 	for (const [user, timestamp] of Object.entries(userTimers)) {
 		if ((currentTime - timestamp) > expirationThreshold) {
 			delete userTimers[user]; // this user's time has expired, so take them off the list, allowing them to use the command again
-			console.log('User ' + user + ' removed from the list!');
 		}
 	}
 }
@@ -102,43 +102,65 @@ function updateTimers() {
 const { getRandomPrompt } = require('./promptSelector');
 const chatContext = require('./chatContext');
 
+const mentionLimit = createMentionLimit();
+
+// What he says when no model would answer. It is not a conversation worth remembering.
+const TIRED_TEXT = 'Dear me, I am rather tired at this time. Please try again later.';
+
+// Every model call is counted for the statistics; a count that cannot be written does not matter to the caller.
+const countLlmCall = (success, model) => analytics.recordLlmCall(success, model).catch(() => { });
+
+// Chester writes memories only with MEMORY=on (and then only for servers that switched it on).
+const memoryWriter = memoryStore.isEnabled() ? createMemoryWriter({ llm, onLlmCall: countLlmCall }) : null;
+
+/** What he remembers that bears on this message. Memory never stops him answering: if it fails he answers without it. */
+function remembered(message, callerName) {
+	if (!memoryWriter) return '';
+	try {
+		return recallNote({ guild: message.guild, channelId: message.channelId, userId: message.author.id, callerName });
+	} catch (error) {
+		console.error('[Memory] Recalling failed:', firstLine(error));
+		return '';
+	}
+}
+
 /**
- * Sends the conversation prompt to the LLM via automatic waterfall model fallback.
+ * Sends the conversation to the LLM via automatic waterfall model fallback.
  * Returns the assistant's reply text, cleaned for Discord output.
  * Falls back to a user-friendly message if every model is exhausted.
  *
- * @param {string[]} promptLines  Array of user message strings.
+ * @param {{role: 'user'|'assistant', content: string}[]} turns  The conversation (see chatContext.buildChatPrompt).
  * @param {object} [ctx]  Names seen in the prompt (see chatContext.humanizeIds), used to
  *                        turn any raw Discord id the model writes back into a name.
+ * @param {string} [notes]  What he remembers that bears on it (see memoryRecall.js), or ''.
  * @returns {Promise<string>}
  */
-async function sendPromptToAI(promptLines, ctx = {}) {
-	const systemPrompt = getRandomPrompt();
-
-	const messages = [
-		{ role: 'system', content: systemPrompt },
-		...promptLines.map(line => ({ role: 'user', content: line })),
-	];
-
+async function sendPromptToAI(turns, ctx = {}, notes = '') {
 	try {
+		const messages = [
+			{ role: 'system', content: [getRandomPrompt(), chatContext.LAYOUT_NOTE, notes].filter(Boolean).join('\n\n') },
+			...turns,
+		];
 		const { text, model } = await llm.chat(messages, {
 			// Reasoning tokens count against this, and a reply must finish inside
 			// llm.js's per-model time limit (about 80-100 tokens/s on free models).
 			max_tokens: 2048,
 			temperature: 1,
 		});
-		analytics.recordLlmCall(true, model).catch(() => { });
-		return cleanMessageContent(chatContext.humanizeIds(text, ctx));
+		countLlmCall(true, model);
+		const reply = cleanMessageContent(chatContext.humanizeIds(text, ctx));
+		// Nothing may be left once the model's scaffolding is taken out, and Discord refuses an empty message.
+		return reply.trim() ? reply : TIRED_TEXT;
 	} catch (err) {
 		console.error('[Chester] All LLM models exhausted:', err.message);
-		analytics.recordLlmCall(false).catch(() => { });
-		return "Dear me, I am rather tired at this time. Please try again later.";
+		countLlmCall(false);
+		return TIRED_TEXT;
 	}
 }
 
 // Run startup test only in development mode
 if (process.env.APP_ENV === 'dev') {
-	sendPromptToAI(["Hello to you."]).then(testAi => {
+	sendPromptToAI([{ role: 'user', content: 'Hello to you.' }]).then(testAi => {
 		console.log(testAi);
 	});
 }
@@ -166,7 +188,7 @@ for (const file of commandFiles) {
 // a busy disk), or that was made a moment ago by something else, is never replaced by this.
 (async () => {
 	try {
-		await fsp.access(filePath, fs.constants.F_OK);
+		await fsp.access(dailyQuotes.LIST_FILE, fs.constants.F_OK);
 		console.log('File daily_list.json exists');
 	} catch (err) {
 		if (err?.code !== 'ENOENT') {
@@ -174,11 +196,12 @@ for (const file of commandFiles) {
 			return;
 		}
 		console.log('File daily_list.json does not exist');
+		// The server's id is quoted: as a number it would be rounded, and the list would name a server that is not there.
 		const baseArray = {
-			668868202721312798: ['668868203195400234']
+			'668868202721312798': ['668868203195400234']
 		};
 		try {
-			await fsp.writeFile(filePath, JSON.stringify(baseArray), { encoding: 'utf8', flag: 'wx' });
+			await fsp.writeFile(dailyQuotes.LIST_FILE, JSON.stringify(baseArray), { encoding: 'utf8', flag: 'wx' });
 		} catch (writeErr) {
 			if (writeErr?.code === 'EEXIST') console.log('File daily_list.json was made in the meantime, and is left as it is');
 			else console.error('Error creating daily_list.json:', firstLine(writeErr));
@@ -303,35 +326,44 @@ discordClient.login(discordToken).catch((err) => {
 
 // Proactive engagement exists only with ENGAGEMENT=on: otherwise no listener is even attached.
 const engagementRun = engagement.isEnabled()
-	? engagementRunner.createRunner({
-		client: discordClient,
-		onLlmCall: (success, model) => analytics.recordLlmCall(success, model).catch(() => { }),
-	})
+	? engagementRunner.createRunner({ client: discordClient, onLlmCall: countLlmCall })
 	: null;
+
+/** The events that say somebody joined, or got past the screening, handed to whoever wants to know. */
+function listenForMembers(target) {
+	discordClient.on(Events.GuildMemberAdd, (member) => target.onMemberAdd(member));
+	discordClient.on(Events.GuildMemberUpdate, (before, after) => target.onMemberUpdate(before, after));
+	// A member discord.js has not got cached (after a restart, nearly all of them) is not reported by the update event but as
+	// "available", with nothing known of what came before: that is how someone who passes the screening after a restart is seen.
+	discordClient.on(Events.GuildMemberAvailable, (member) => target.onMemberUpdate(null, member));
+}
 if (engagementRun) {
 	discordClient.on(Events.MessageCreate, (message) => engagementRun.onMessage(message));
 	discordClient.on(Events.ChannelDelete, (channel) => engagementRun.onChannelDeleted(channel));
 	discordClient.on(Events.ThreadDelete, (thread) => engagementRun.onChannelDeleted(thread));
-	discordClient.on(Events.GuildMemberAdd, (member) => engagementRun.onMemberAdd(member));
-	discordClient.on(Events.GuildMemberUpdate, (before, after) => engagementRun.onMemberUpdate(before, after));
-	// A member discord.js had not cached (after a restart, nearly all of them) is reported as "available" when they change,
-	// with nothing known of before: that is how someone who passes the screening after a restart is seen (see engagementGreeter.js).
-	discordClient.on(Events.GuildMemberAvailable, (member) => engagementRun.onMemberUpdate(null, member));
+	listenForMembers(engagementRun);
+}
+
+// What a member deletes or changes before it has been written down is not written down. (An edit is told apart from
+// the update Discord sends when it adds a link preview by its time of editing.)
+if (memoryWriter) {
+	discordClient.on(Events.MessageDelete, (message) => memoryWriter.forgetMessage(message.id));
+	discordClient.on(Events.MessageBulkDelete, (messages) => {
+		for (const id of messages.keys()) memoryWriter.forgetMessage(id);
+	});
+	discordClient.on(Events.MessageUpdate, (before, after) => {
+		if (after.editedTimestamp) memoryWriter.forgetMessage(after.id);
+	});
 }
 
 // The privacy notice for new members exists only with MEMORY=on: otherwise no listener is even attached.
 const memoryNotifier = memoryStore.isEnabled() ? memoryNotice.createNotifier({ client: discordClient }) : null;
-if (memoryNotifier) {
-	discordClient.on(Events.GuildMemberAdd, (member) => memoryNotifier.onMemberAdd(member));
-	discordClient.on(Events.GuildMemberUpdate, (before, after) => memoryNotifier.onMemberUpdate(before, after));
-	// A member discord.js has not got cached (after a restart, nearly all of them) is not reported by the update event above but as
-	// "available", with nothing known of what came before: that is how someone who passes the screening after a restart is seen.
-	discordClient.on(Events.GuildMemberAvailable, (member) => memoryNotifier.onMemberUpdate(null, member));
-}
+if (memoryNotifier) listenForMembers(memoryNotifier);
 
 discordClient.on('clientReady', () => {
 	console.log(`Logged in to Discord as ${discordClient.user.tag}!`);
 	engagementRun?.start();
+	if (!engagementRun) engagementGreeter.sweepWelcomedWhileOff();   // what the record of welcomes holds still expires
 	memoryNotifier?.start();
 	memoryStore.startSweeping();   // removes expired memories from disk, whatever MEMORY says: it only ever deletes
 });
@@ -342,109 +374,83 @@ discordClient.on(Events.GuildDelete, (guild) => {
 	try {
 		memoryStore.getMemory().drop(guild.id);
 	} catch (err) {
-		console.error('[Memory] Could not delete the memory of a server Chester left:', err);
+		console.error('[Memory] Could not delete the memory of a server Chester left:', firstLine(err));
 	}
 });
 
+/** Puts `text` where the placeholder is, or posts it as a reply of its own if the placeholder cannot be changed. */
+async function replaceOrReply(placeholder, message, text) {
+	try {
+		await placeholder.edit(answer(text));
+	} catch (error) {
+		console.error('[Chester] Could not change the placeholder:', firstLine(error));
+		await message.reply(answer(text));
+	}
+}
+
+/** Answers a message that mentions Chester, and sets aside what it said to be remembered. */
+async function answerMention(message) {
+	// Validate before doing any work.
+	if (!message.content.trim()) {
+		await message.reply(answer("I'm not sure what you meant to say. Could you please try again?"));
+		return;
+	}
+
+	// The channel's last 10 messages, oldest first, laid out as conversation turns ending with this one. Everything is
+	// written with the names people see in this server, never raw `<@id>` mentions, which the model used to echo back.
+	const fetched = await message.channel.messages.fetch({ limit: 10 });
+	const recent = fetched.sort((a, b) => a.createdTimestamp - b.createdTimestamp);
+	const { turns, callerName, keptText, names } = await chatContext.buildChatPrompt(message, recent, discordClient.user,
+		memoryWriter ? { hide: (id) => engagement.getStore().isOptedOut(id) } : {});
+
+	let placeholder;
+	try {
+		placeholder = await message.reply(answer(chatContext.THINKING_TEXT));
+	} catch (error) {
+		console.error('[Chester] Could not send the placeholder:', firstLine(error));
+		return;
+	}
+
+	const notes = remembered(message, callerName);
+	// Set aside before the model is asked, so that deleting the message, /forgetme or /memory clear while he is
+	// still thinking reaches it. Only the member's words are kept, never his answer.
+	memoryWriter?.note({
+		guildId: message.guildId, channelId: message.channelId, messageId: message.id,
+		userId: message.author.id, name: callerName, text: keptText,
+	});
+	const response = await sendPromptToAI(turns, { names, botId: discordClient.user.id, callerName }, notes);
+	if (response === TIRED_TEXT) memoryWriter?.forgetMessage(message.id);   // there was no conversation
+	// What was said is not logged: replies repeat what members told him.
+	console.log(`[Chester] Answering a mention (${response.length} characters).`);
+
+	// Discord allows 2000 characters to a message.
+	const [first, ...rest] = splitMessageBySentence(response);
+	await replaceOrReply(placeholder, message, first);
+	for (const part of rest) await message.reply(answer(part));
+}
+
 discordClient.on('messageCreate', async (message) => {
-	console.log("A message!");
 	let mentionDone = () => { };   // set once this turns out to be a mention (see below)
 	try {
-		if (message.author.bot) { return false; } // Do not respond to this bot's own messages. That would be silly.
-		if (message.mentions.everyone || message.content.includes('@everyone') || message.content.includes('@here')) {
-			return; // Check if the message mentions @everyone or @here.
+		if (message.author.bot) return; // Do not respond to this bot's own messages. That would be silly.
+		if (mentionsEveryone(message)) return;
+		// has() counts a mention of a role Chester holds as a mention of him, as well as one of him.
+		if (!message.mentions.has(discordClient.user)) return;
+
+		const turn = mentionLimit.take(message.author.id);
+		if (!turn.ok) {
+			if (turn.tell) await message.reply(answer(tooManyMentionsText(Math.ceil(turn.retryAt / 1000))));
+			return;
 		}
-		let mentionedRoles = [];
-		if (message.mentions.roles.size > 0) {
-			// Iterate over the mentioned roles.
-			message.mentions.roles.forEach((mentionedRole) => {
-				const roleName = mentionedRole.name;
-				const roleId = mentionedRole.id;
-
-				console.log(`Mentioned Role: ${roleName} (ID: ${roleId})`);
-				mentionedRoles.push(roleId);
-			});
-		}
-
-		let bot_Chester_rolename_used = false;
-		if (mentionedRoles.size > 0) {
-			mentionedRoles.forEach(mentionedRole => {
-				const roleName = mentionedRole.name;
-				if ((roleName == "Chester") && (discordClient.user.roles.cache.has(mentionedRole))) { // if the bot has a role named "Chester", which is common, and a user mentions that role,
-					bot_Chester_rolename_used = true; // count it as a mention
-				}
-			});
-		}
-		if ((message.mentions.has(discordClient.user)) || (bot_Chester_rolename_used)) {
-			// Respond to the mention. Unprompted engagement waits from now until the reply is sent.
-			mentionDone = engagementRunner.mentionTraffic.begin();
-			console.log('--- Message sent to AI... ---');
-			analytics.recordChat(message.guildId).catch(() => { });
-
-			// Validate before doing any work.
-			if (!message.content.trim()) {
-				await message.reply(answer("I'm not sure what you meant to say. Could you please try again?"));
-				return;
-			}
-
-			// Fetch the most recent 10 messages from the channel and sort them in chronological order.
-			const fetchedMessages = await message.channel.messages.fetch({ limit: 10 });
-			const sortedMessages = fetchedMessages.sort((a, b) => a.createdTimestamp - b.createdTimestamp);
-
-			// Combine the current message and the context. Everything is written with the names people
-			// see in this server (nicknames), never raw `<@id>` mentions, which the model used to echo back.
-			const { promptLines: fullPrompt, callerName, names } =
-				await chatContext.buildChatPrompt(message, sortedMessages, discordClient.user);
-
-			// Send placeholder message
-			let placeholderMessage;
-			try {
-				placeholderMessage = await message.reply(answer('*Chester is thinking…*'));
-			} catch (error) {
-				console.error('Error sending placeholder message: ' + error);
-				return;
-			}
-
-			let response = "";
-			try {
-				response = await sendPromptToAI(fullPrompt, { names, botId: discordClient.user.id, callerName });
-			} catch (error) {
-				console.error('Error conversing with LLM: ' + error);
-				try {
-					await placeholderMessage.edit(answer("My apologies, but I'm a bit confused with what you were saying. Would you mind trying again?"));
-				} catch (editError) {
-					console.error('Error editing placeholder message: ' + editError);
-					await message.reply(answer("My apologies, but I'm a bit confused with what you were saying. Would you mind trying again?"));
-				}
-				return;
-			}
-			console.log('--- RESPONSE FROM BOT ---');
-			console.log(response);
-
-			// Split the response into messages that respect Discord's 2000 character limit
-			const splitMessages = splitMessageBySentence(response);
-
-			// Replace the placeholder with the first response message
-			if (splitMessages.length > 0) {
-				try {
-					await placeholderMessage.edit(answer(splitMessages[0]));
-				} catch (editError) {
-					console.error('Error editing placeholder message: ' + editError);
-					await message.reply(answer(splitMessages[0]));
-				}
-
-				// Send any additional messages if the response was split
-				for (let i = 1; i < splitMessages.length; i++) {
-					await message.reply(answer(splitMessages[i]));
-				}
-			}
-		}
+		// Unprompted engagement waits from now until the reply is sent.
+		mentionDone = engagementRunner.mentionTraffic.begin();
+		analytics.recordChat(message.guildId).catch(() => { });
+		await answerMention(message);
 	} catch (error) {
-		console.log("Error in LLM messaging: " + error);
+		console.error('[Chester] Answering a mention failed:', firstLine(error));
 	} finally {
 		mentionDone();
 	}
-
 });
 
 // end Chatbot interaction

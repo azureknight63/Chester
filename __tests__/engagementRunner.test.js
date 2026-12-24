@@ -2388,3 +2388,50 @@ describe('the mention counter', () => {
     expect(await runner.tick()).toBe('said-nothing');
   });
 });
+
+describe('a burst of chatting that begins after a long wait for the next look', () => {
+  test('is waited out like any other: the two minutes are counted from when it began, not from the first unseen message', async () => {
+    const w = makeWorld();
+    w.arrives(alex, 'one');
+    w.settle();
+    await w.runner.tick();                       // the channel is looked at, and is not due again for ten minutes
+    expect(w.llm.chat).toHaveBeenCalledTimes(1);
+    w.advance(MINUTE);
+    w.arrives(bea, 'two');                       // unseen from here on
+    w.advance(12 * MINUTE);
+    w.arrives(cal, 'three');                     // a new conversation begins, with the channel due again
+    w.advance(1_000);
+    expect(await w.runner.tick()).toBe('nothing-due');
+    w.settle();
+    await w.runner.tick();
+    expect(w.llm.chat).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('a member who runs /quiet while a conversation-starter is being written', () => {
+  const world = () => {
+    const w = makeWorld({ level: 'lively' });
+    w.say(alex, 'I have been thinking about hats', { ageMs: 9 * HOUR });
+    w.silentFor(8);
+    return w;
+  };
+  const answer = (w, meanwhile) => {
+    w.llm.chat.mockImplementationOnce(async () => {
+      meanwhile();
+      return { text: JSON.stringify({ quote: 2, question: 'Do you wear a hat, then?' }), model: 'groq:test' };
+    });
+    return w.runner.tick();
+  };
+
+  test('has nothing posted from what the model was shown of them', async () => {
+    const w = world();
+    expect(await answer(w, () => w.store.setOptOut(ALEX, true))).toBe('said-nothing');
+    expect(w.channel.send).not.toHaveBeenCalled();
+  });
+
+  test('(and without that, it is posted)', async () => {
+    const w = world();
+    expect(await answer(w, () => {})).toBe('started');
+    expect(w.channel.send).toHaveBeenCalledTimes(1);
+  });
+});
