@@ -10,7 +10,9 @@
  *
  * Exports:
  *   getFreeModels()    — returns the in-memory list, hydrating from disk or
- *                        network as needed (at most one fetch per 24 h)
+ *                        network as needed. A list on disk is fetched again once
+ *                        it is 24 h old; if that fetch fails the old list is used
+ *                        and the fetch is tried again an hour later
  *   refreshModels()    — forces a fresh network fetch and rewrites the cache
  *   clearMemoryCache() — resets the in-memory cache (useful for testing)
  */
@@ -20,6 +22,8 @@
 const fs = require('fs');
 const path = require('path');
 const axios = require('axios');
+const engagement = require('./engagement');   // for the one crash-safe file writer
+const { PROVIDERS, credential } = require('./providers');
 
 // ---------------------------------------------------------------------------
 // Config
@@ -31,6 +35,8 @@ const CACHE_FILE = path.join(__dirname, '.model_cache.json');
 // runway that a bad day for a few free models doesn't exhaust the waterfall.
 const MAX_MODELS = 8;
 const CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
+// How long an out-of-date list is used after a failed fetch before fetching is tried again.
+const STALE_HOLD_MS = 60 * 60 * 1000;
 const FETCH_TIMEOUT_MS = 10_000;
 const ROLEPLAY_CATEGORY = 'roleplay';
 // Bump whenever the filtering/ranking rules change so a cache written by older
@@ -50,16 +56,15 @@ const CACHE_VERSION = 2;
  * @param {object} params  Optional query-string parameters.
  */
 function buildRequestConfig(params = {}) {
-    const key = process.env.OPENROUTER_API_KEY;
-    if (!key) throw new Error('OPENROUTER_API_KEY is not set in the environment.');
+    const key = credential('openrouter');
+    if (!key) throw new Error(`${PROVIDERS.openrouter.keyEnv} is not set in the environment.`);
 
     return {
         params,
         timeout: FETCH_TIMEOUT_MS,
         headers: {
             Authorization: `Bearer ${key}`,
-            'HTTP-Referer': 'https://github.com/azureknight63/Chester',
-            'X-Title': 'Chester',
+            ...PROVIDERS.openrouter.headers,
         },
     };
 }
@@ -111,7 +116,7 @@ function isTextOnly(model) {
 async function fetchModels(category = null) {
     const params = category ? { category } : {};
     const response = await axios.get(
-        'https://openrouter.ai/api/v1/models',
+        PROVIDERS.openrouter.modelsUrl,
         buildRequestConfig(params),
     );
     return response.data?.data ?? [];
@@ -183,15 +188,13 @@ function readCache() {
 }
 
 /**
- * Persists the model list atomically: writes to a temp file then renames.
- * This prevents a corrupt cache if the process is killed mid-write.
+ * Persists the model list atomically, so that a process killed mid-write
+ * does not leave a corrupt cache.
  */
 function writeCache(models) {
     const payload = JSON.stringify({ version: CACHE_VERSION, fetchedAt: Date.now(), models }, null, 2);
-    const tmp = `${CACHE_FILE}.tmp`;
     try {
-        fs.writeFileSync(tmp, payload, 'utf8');
-        fs.renameSync(tmp, CACHE_FILE);
+        engagement.writeFileAtomically(CACHE_FILE, payload);
     } catch (err) {
         // Non-fatal — the in-memory list remains valid for this session.
         console.error('[ModelManager] Failed to write model cache:', err.message);
@@ -199,17 +202,21 @@ function writeCache(models) {
 }
 
 /**
- * Returns true when the cache is structurally valid, has not expired, and
- * contains only non-empty strings — preventing a tampered or truncated file
- * from injecting bad values into inference calls.
+ * Returns true when the cache is structurally valid and contains only non-empty
+ * strings — preventing a tampered or truncated file from injecting bad values
+ * into inference calls. It says nothing about age.
  */
-function isCacheValid(cache) {
+function isCacheWellFormed(cache) {
     if (!cache) return false;
     if (cache.version !== CACHE_VERSION) return false;
     if (typeof cache.fetchedAt !== 'number') return false;
     if (!Array.isArray(cache.models) || cache.models.length === 0) return false;
-    if (!cache.models.every(m => typeof m === 'string' && m.length > 0)) return false;
-    return Date.now() - cache.fetchedAt < CACHE_TTL_MS;
+    return cache.models.every(m => typeof m === 'string' && m.length > 0);
+}
+
+/** Returns true when the cache is well formed and has not expired. */
+function isCacheValid(cache) {
+    return isCacheWellFormed(cache) && Date.now() - cache.fetchedAt < CACHE_TTL_MS;
 }
 
 // ---------------------------------------------------------------------------
@@ -218,6 +225,8 @@ function isCacheValid(cache) {
 
 /** @type {string[] | null} */
 let _memoryCache = null;
+/** When the in-memory list is an old one kept after a failed fetch, the time to try again; otherwise 0. */
+let _retryAt = 0;
 
 // ---------------------------------------------------------------------------
 // Refresh lock — prevents concurrent fetches when multiple callers race on a
@@ -269,6 +278,7 @@ async function refreshModels() {
 
         writeCache(ranked);
         _memoryCache = ranked;
+        _retryAt = 0;
         console.log('[ModelManager] Model list refreshed:', ranked);
         return ranked;
     })().finally(() => {
@@ -284,18 +294,31 @@ async function refreshModels() {
  *   2. Disk cache       — single file read, fully validated
  *   3. OpenRouter API   — network fetch, updates both caches
  *
+ * If the fetch fails and the disk holds an out-of-date but well-formed list,
+ * that list is returned and kept for STALE_HOLD_MS before fetching again.
+ *
  * @returns {Promise<string[]>}
+ * @throws When the fetch fails and there is no list to fall back on.
  */
 async function getFreeModels() {
-    if (_memoryCache) return _memoryCache;
+    if (_memoryCache && (_retryAt === 0 || Date.now() < _retryAt)) return _memoryCache;
 
     const disk = readCache();
     if (isCacheValid(disk)) {
         _memoryCache = disk.models;
+        _retryAt = 0;
         return disk.models;
     }
 
-    return refreshModels();
+    try {
+        return await refreshModels();
+    } catch (err) {
+        if (!isCacheWellFormed(disk)) throw err;
+        console.warn('[ModelManager] Could not refresh the model list; using the old one for now:', err.message);
+        _memoryCache = disk.models;
+        _retryAt = Date.now() + STALE_HOLD_MS;
+        return disk.models;
+    }
 }
 
 /**
@@ -305,6 +328,7 @@ async function getFreeModels() {
  */
 function clearMemoryCache() {
     _memoryCache = null;
+    _retryAt = 0;
 }
 
 module.exports = { getFreeModels, refreshModels, clearMemoryCache };

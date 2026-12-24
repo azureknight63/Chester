@@ -215,3 +215,98 @@ describe('checkAll and render', () => {
     expect(render(results)).toContain('No provider has an API key set');
   });
 });
+
+describe("checkProvider: OpenRouter's catalogue is public, so the key is asked about too", () => {
+  const publicCatalogue = (keyAnswer) => fakeHttp(async (url) => {
+    if (url === 'https://openrouter.ai/api/v1/key') return keyAnswer();
+    return catalogue('openrouter/free');
+  });
+
+  test('a wrong or revoked key is not reported as accepted', async () => {
+    const http = publicCatalogue(() => { throw httpError(401); });
+    const r = await checkProvider('openrouter', { env: ENV, http });
+    expect(r).toMatchObject({ ok: false, state: 'bad-key' });
+  });
+
+  test('a good key passes, and was sent to the key address', async () => {
+    const http = publicCatalogue(() => ({ data: { data: { label: 'k' } } }));
+    expect((await checkProvider('openrouter', { env: ENV, http })).ok).toBe(true);
+    const [url, config] = http.get.mock.calls[0];
+    expect(url).toBe('https://openrouter.ai/api/v1/key');
+    expect(config.headers.Authorization).toBe('Bearer or-secret');
+  });
+
+  test('another failure of the key address names it', async () => {
+    const r = await checkProvider('openrouter', { env: ENV, http: publicCatalogue(() => { throw httpError(500); }) });
+    expect(r).toMatchObject({ state: 'error', detail: 'HTTP 500 from https://openrouter.ai/api/v1/key' });
+  });
+});
+
+describe('checkProvider --probe asks as llm.js does', () => {
+  const served = async () => catalogue('gpt-oss-120b');
+  const probe = (post, env = ENV) => {
+    const http = fakeHttp(served, post);
+    return checkProvider('cerebras', { env, http, probe: true }).then((r) => ({ r, http }));
+  };
+
+  test('LLM_REASONING_EFFORT is what is sent', async () => {
+    const { http } = await probe(undefined, { ...ENV, LLM_REASONING_EFFORT: 'high' });
+    expect(http.post.mock.calls[0][1].reasoning_effort).toBe('high');
+  });
+
+  test('LLM_REASONING_EFFORT=off sends none', async () => {
+    const { http } = await probe(undefined, { ...ENV, LLM_REASONING_EFFORT: 'off' });
+    expect(http.post.mock.calls[0][1]).not.toHaveProperty('reasoning_effort');
+  });
+
+  test('a model that refuses the reasoning parameters is asked again without them, and passes', async () => {
+    const { r, http } = await probe(async (_url, body) => {
+      if (body.reasoning_effort) throw httpError(400, '`reasoning_effort` is not supported with this model');
+      return { data: { choices: [] } };
+    });
+    expect(r).toMatchObject({ ok: true, state: 'ok' });
+    expect(http.post).toHaveBeenCalledTimes(2);
+  });
+
+  test('another 400 is a failure, asked once', async () => {
+    const { r, http } = await probe(async () => { throw httpError(400, 'bad model'); });
+    expect(r).toMatchObject({ ok: false, state: 'error' });
+    expect(http.post).toHaveBeenCalledTimes(1);
+  });
+
+  test('a 200 that carries an error is not a success', async () => {
+    const { r } = await probe(async () => ({ data: { error: { code: 502, message: 'Provider returned error' } } }));
+    expect(r).toMatchObject({ ok: false, state: 'error' });
+    expect(r.detail).toContain('Provider returned error');
+  });
+});
+
+describe('what a host says reaches the terminal harmless', () => {
+  const hostile = 'denied for csk-secret \u001b[31m\r\nAll 3 keyed provider(s) check out.';
+
+  test.each([
+    ['an HTTP error on a real request', async () => { throw httpError(500, hostile); }],
+    ['an error in a 200', async () => ({ data: { error: { message: hostile } } })],
+    ['a network error', async () => { throw new Error(hostile); }],
+  ])('%s', async (_what, post) => {
+    const http = fakeHttp(async () => catalogue('gpt-oss-120b'), post);
+    const { detail } = await checkProvider('cerebras', { env: ENV, http, probe: true });
+    expect(detail).toContain('denied for [key]');
+    expect(detail).not.toContain('csk-secret');
+    expect(detail).not.toMatch(/[\u001b\r\n]/);
+  });
+
+  test('a model id in the list of what is served', async () => {
+    const http = fakeHttp(async () => catalogue('evil/\u001b]0;title\u0007csk-secret'));
+    const { detail } = await checkProvider('cerebras', { env: ENV, http });
+    expect(detail).toContain('[key]');
+    expect(detail).not.toMatch(/[\u001b\u0007]/);
+  });
+
+  test('a network error on the catalogue', async () => {
+    const http = fakeHttp(async () => { throw new Error(hostile); });
+    const { detail } = await checkProvider('cerebras', { env: ENV, http });
+    expect(detail).toContain('denied for [key]');
+    expect(detail).not.toMatch(/[\u001b\r\n]/);
+  });
+});

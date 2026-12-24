@@ -40,11 +40,13 @@ const PROVIDERS = {
     label: 'OpenRouter',
     url: 'https://openrouter.ai/api/v1/chat/completions',
     modelsUrl: 'https://openrouter.ai/api/v1/models',
+    // The catalogue is public and answers any key, so checking a key needs its own address.
+    keyUrl: 'https://openrouter.ai/api/v1/key',
     keyEnv: 'OPENROUTER_API_KEY',
     // Its models are not fixed: modelManager ranks the free catalogue daily.
     ranked: true,
     headers: {
-      'HTTP-Referer': 'https://github.com/azureknight/Chester',
+      'HTTP-Referer': 'https://github.com/azureknight63/Chester',
       'X-Title': 'Chester',
     },
     reasoning: (effort) => ({ reasoning: { effort } }),
@@ -80,6 +82,28 @@ const PROVIDERS = {
 const REASONING_KEYS = new Set(
   Object.values(PROVIDERS).flatMap((p) => Object.keys(p.reasoning('low'))),
 );
+
+/** True when a 400 names the reasoning parameters that were sent as the problem. */
+function blamesReasoning(err, body) {
+  if (err.response?.status !== 400) return false;
+  if (!Object.keys(body).some((k) => REASONING_KEYS.has(k))) return false;
+  // "reasoning", not "reason": the latter shows up in unrelated 400 bodies.
+  return JSON.stringify(err.response?.data ?? '').toLowerCase().includes('reasoning');
+}
+
+/** The request body without any provider's reasoning control. */
+const withoutReasoning = (body) => Object.fromEntries(Object.entries(body).filter(([k]) => !REASONING_KEYS.has(k)));
+
+/**
+ * Text that came from a host, or from an error about a request to it, made fit to print: the key blanked
+ * out, every control or invisible character (line breaks and terminal escapes among them) turned into a
+ * space, and the whole cut short. The key goes first, so that a cut cannot leave part of it showing.
+ */
+function safeText(value, secret = '', max = 200) {
+  const raw = typeof value === 'string' ? value : JSON.stringify(value) ?? String(value);
+  const redacted = secret ? raw.split(secret).join('[key]') : raw;
+  return redacted.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+/gu, ' ').slice(0, max);
+}
 
 /**
  * The ordered provider names to use: LLM_PROVIDERS (case-insensitive, duplicates
@@ -152,6 +176,9 @@ module.exports = {
   DEFAULT_PROVIDERS,
   DEFAULT_OPENROUTER_FALLBACK,
   REASONING_KEYS,
+  blamesReasoning,
+  withoutReasoning,
+  safeText,
   requestedProviders,
   openrouterFallback,
   credential,

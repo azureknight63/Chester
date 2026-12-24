@@ -3,7 +3,8 @@
  * check-providers.js
  *
  * Checks every LLM provider that has an API key set, without spending any tokens:
- * it asks each host for its model catalogue (a plain GET) and confirms
+ * it asks each host for its model catalogue (a plain GET, after a second one for the
+ * key itself where the catalogue is public, as OpenRouter's is) and confirms
  *   - the key is accepted (401 means wrong or revoked),
  *   - the account has usable quota (402 means billing is needed),
  *   - the model Chester would use is still served (404s on every call otherwise).
@@ -31,6 +32,7 @@
 const axios = require('axios');
 const {
   PROVIDERS, requestedProviders, credential, configuredModels, openrouterFallback, reasoningParams,
+  blamesReasoning, withoutReasoning, safeText,
 } = require('../providers');
 
 const TIMEOUT_MS = 15_000;
@@ -49,25 +51,39 @@ function wantedModels(name, env) {
 /** One real, minimal request. Returns a failing result, or null when the host answered. */
 async function probeInference(name, model, { env, http }) {
   const cfg = PROVIDERS[name];
+  const key = credential(name, env);
+  const said = (value) => safeText(value, key, 160);
+  // The request llm.js would make: the same effort, and the same second try when the host refuses it.
+  const body = {
+    model,
+    messages: [{ role: 'user', content: 'Reply with one word: ok' }],
+    max_tokens: 64,
+    ...reasoningParams(name, env.LLM_REASONING_EFFORT ?? 'low'),
+  };
+  const post = (b) => http.post(cfg.url, b, {
+    timeout: TIMEOUT_MS,
+    headers: { Authorization: `Bearer ${key}`, ...cfg.headers },
+  });
   try {
-    await http.post(cfg.url, {
-      model,
-      messages: [{ role: 'user', content: 'Reply with one word: ok' }],
-      max_tokens: 64,
-      ...reasoningParams(name, 'low'),
-    }, {
-      timeout: TIMEOUT_MS,
-      headers: { Authorization: `Bearer ${credential(name, env)}`, ...cfg.headers },
-    });
+    let res;
+    try {
+      res = await post(body);
+    } catch (err) {
+      if (!blamesReasoning(err, body)) throw err;
+      res = await post(withoutReasoning(body));
+    }
+    // OpenRouter can answer 200 and put the failure in the body.
+    const error = res.data?.error;
+    if (error) return { provider: name, ok: false, state: 'error', detail: `the real request was answered with an error: ${said(error.message ?? error)}` };
     return null;
   } catch (err) {
     const status = err.response?.status;
-    const msg = String(err.response?.data?.error?.message ?? err.response?.data?.message ?? err.message).slice(0, 160);
+    const msg = said(err.response?.data?.error?.message ?? err.response?.data?.message ?? err.message);
     if (status === 401) return { provider: name, ok: false, state: 'bad-key', detail: `${cfg.label} rejected the key on a real request (HTTP 401)` };
     if (status === 402) return { provider: name, ok: false, state: 'no-quota', detail: `the catalogue is readable but real requests are refused (HTTP 402): billing is needed. ${msg}` };
     if (status === 429) return { provider: name, ok: false, state: 'rate-limited', detail: `real request rate-limited (HTTP 429): ${msg}` };
     if (status) return { provider: name, ok: false, state: 'error', detail: `real request failed with HTTP ${status}: ${msg}` };
-    return { provider: name, ok: false, state: 'unreachable', detail: `${err.code ?? 'error'}: ${err.message}` };
+    return { provider: name, ok: false, state: 'unreachable', detail: `${err.code ?? 'error'}: ${msg}` };
   }
 }
 
@@ -84,19 +100,20 @@ async function checkProvider(name, { env = process.env, http = axios, probe = fa
     return { provider: name, ok: false, state: 'no-key', detail: `${cfg.keyEnv} is not set` };
   }
 
+  const request = { timeout: TIMEOUT_MS, headers: { Authorization: `Bearer ${key}`, ...cfg.headers } };
+  let url = cfg.keyUrl;
   let body;
   try {
-    const res = await http.get(cfg.modelsUrl, {
-      timeout: TIMEOUT_MS,
-      headers: { Authorization: `Bearer ${key}`, ...cfg.headers },
-    });
-    body = res.data;
+    // A public catalogue (OpenRouter's) answers any key, so the key is asked about on its own first.
+    if (url) await http.get(url, request);
+    url = cfg.modelsUrl;
+    body = (await http.get(url, request)).data;
   } catch (err) {
     const status = err.response?.status;
     if (status === 401) return { provider: name, ok: false, state: 'bad-key', detail: `${cfg.label} rejected the key (HTTP 401): wrong or revoked` };
     if (status === 402) return { provider: name, ok: false, state: 'no-quota', detail: `${cfg.label} says the account has no usable quota (HTTP 402): billing is needed` };
-    if (status) return { provider: name, ok: false, state: 'error', detail: `HTTP ${status} from ${cfg.modelsUrl}` };
-    return { provider: name, ok: false, state: 'unreachable', detail: `${err.code ?? 'error'}: ${err.message}` };
+    if (status) return { provider: name, ok: false, state: 'error', detail: `HTTP ${status} from ${url}` };
+    return { provider: name, ok: false, state: 'unreachable', detail: `${err.code ?? 'error'}: ${safeText(err.message, key)}` };
   }
 
   const ids = catalogueIds(body);
@@ -106,7 +123,7 @@ async function checkProvider(name, { env = process.env, http = axios, probe = fa
 
   const missing = wantedModels(name, env).filter((m) => !ids.includes(m));
   if (missing.length) {
-    const hint = ids.slice(0, 12).join(', ');
+    const hint = ids.slice(0, 12).map((id) => safeText(id, key, 100)).join(', ');
     return {
       provider: name, ok: false, state: 'missing-model',
       detail: `not in ${cfg.label}'s catalogue (retired?): ${missing.join(', ')}. It serves ${ids.length} models, e.g. ${hint}`,
@@ -135,6 +152,9 @@ async function checkAll(opts = {}) {
   return results;
 }
 
+/** A provider that has a key and did not check out: what the summary counts and the exit status reports. */
+const failed = (r) => r.state !== 'no-key' && !r.ok;
+
 function render(results) {
   const lines = results.map((r) => {
     const mark = r.ok ? 'OK     ' : r.state === 'no-key' ? 'no key ' : 'FAIL   ';
@@ -142,11 +162,11 @@ function render(results) {
     return `${mark} ${r.provider.padEnd(11)} (${flag})  ${r.detail}`;
   });
   const keyed = results.filter((r) => r.state !== 'no-key');
-  const failed = keyed.filter((r) => !r.ok);
+  const failures = keyed.filter(failed);
   lines.push('');
   if (keyed.length === 0) lines.push('No provider has an API key set, so nothing was checked.');
-  else if (failed.length === 0) lines.push(`All ${keyed.length} keyed provider(s) check out.`);
-  else lines.push(`${failed.length} of ${keyed.length} keyed provider(s) failed.`);
+  else if (failures.length === 0) lines.push(`All ${keyed.length} keyed provider(s) check out.`);
+  else lines.push(`${failures.length} of ${keyed.length} keyed provider(s) failed.`);
   const unlisted = keyed.filter((r) => r.ok && !r.enabled);
   if (unlisted.length) lines.push(`Not in use yet: add ${unlisted.map((r) => r.provider).join(', ')} to LLM_PROVIDERS to enable.`);
   return lines.join('\n');
@@ -158,7 +178,7 @@ if (require.main === module) {
   require('dotenv').config({ quiet: true });
   checkAll({ probe: process.argv.includes('--probe') }).then((results) => {
     console.log(render(results));
-    process.exit(results.some((r) => r.state !== 'no-key' && !r.ok) ? 1 : 0);
+    process.exit(results.some(failed) ? 1 : 0);
   }).catch((err) => {
     console.error('check-providers failed:', err.message);
     process.exit(2);

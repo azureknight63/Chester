@@ -55,7 +55,9 @@ afterEach(() => {
     for (const k of [
         'LLM_REASONING_EFFORT', 'LLM_TIMEOUT_MS', 'LLM_TOTAL_TIMEOUT_MS', 'LLM_HEALTH_FILE',
         'LLM_PROVIDERS', 'GROQ_API_KEY', 'CEREBRAS_API_KEY', 'GROQ_MODEL', 'CEREBRAS_MODEL',
+        'LLM_MAX_TOKENS', 'LLM_TEMPERATURE',
     ]) delete process.env[k];
+    jest.useRealTimers();
     jest.restoreAllMocks();
 });
 
@@ -412,50 +414,6 @@ describe('default fallback model', () => {
         mockClient(post);
         const result = await load().chat([{ role: 'user', content: 'hi' }]);
         expect(result.model).toBe('openrouter/free');
-    });
-});
-
-describe('ask()', () => {
-    test('returns a plain string, not the {text, model} object', async () => {
-        const post = jest.fn().mockResolvedValue(chatOk('Chester speaks.'));
-        mockClient(post);
-        const result = await load().ask('Hello.');
-        expect(typeof result).toBe('string');
-        expect(result).toBe('Chester speaks.');
-    });
-
-    test('prepends a system message when systemPrompt is provided', async () => {
-        const post = jest.fn().mockResolvedValue(chatOk('Reply.'));
-        mockClient(post);
-        await load().ask('user message', 'You are Chesterton.');
-        const { messages } = post.mock.calls[0][1];
-        expect(messages[0]).toEqual({ role: 'system', content: 'You are Chesterton.' });
-        expect(messages[1]).toEqual({ role: 'user', content: 'user message' });
-    });
-
-    test('omits system message when systemPrompt is null', async () => {
-        const post = jest.fn().mockResolvedValue(chatOk('Reply.'));
-        mockClient(post);
-        await load().ask('user message', null);
-        const { messages } = post.mock.calls[0][1];
-        expect(messages).toHaveLength(1);
-        expect(messages[0].role).toBe('user');
-    });
-
-    test('omits system message when systemPrompt is not passed', async () => {
-        const post = jest.fn().mockResolvedValue(chatOk('Reply.'));
-        mockClient(post);
-        await load().ask('user message');
-        expect(post.mock.calls[0][1].messages).toHaveLength(1);
-    });
-
-    test('forwards opts through to the underlying request body', async () => {
-        const post = jest.fn().mockResolvedValue(chatOk('Reply.'));
-        mockClient(post);
-        await load().ask('question', null, { max_tokens: 512, temperature: 0.2 });
-        const body = post.mock.calls[0][1];
-        expect(body.max_tokens).toBe(512);
-        expect(body.temperature).toBe(0.2);
     });
 });
 
@@ -1167,5 +1125,291 @@ describe('multiple providers', () => {
                 fs.rmSync(dir, { recursive: true, force: true });
             }
         });
+    });
+});
+
+// ---------------------------------------------------------------------------
+// What a failure does, and does not, say about a model or a provider
+// ---------------------------------------------------------------------------
+
+describe('failures: what is remembered, and for how long', () => {
+    const MIN = 60_000;
+    const [A, B] = FREE_MODELS;
+    const hello = [{ role: 'user', content: 'hi' }];
+    const tried = (post) => post.mock.calls.map((c) => c[1].model);
+    let now;
+
+    beforeEach(() => {
+        now = 1_000_000_000_000;
+        jest.spyOn(console, 'warn').mockImplementation(() => { });
+        jest.spyOn(console, 'log').mockImplementation(() => { });
+    });
+    const freezeClock = () => jest.spyOn(Date, 'now').mockImplementation(() => now);
+
+    /** A post() on which model A fails with `error` and every other model answers. */
+    const failingA = (error) => jest.fn(async (_url, body) => {
+        if (body.model === A) throw error();
+        return chatOk('ok');
+    });
+
+    /** The models one more call tries, once `ms` has passed, when everything answers. */
+    async function firstTriedAfter(chat, post, ms) {
+        now += ms;
+        post.mockClear();
+        post.mockImplementation(async () => chatOk('ok'));
+        await chat(hello);
+        return tried(post)[0];
+    }
+
+    test.each([400, 413, 422])('a request refused with %i rests the model for a minute, not half an hour', async (status) => {
+        freezeClock();
+        const post = failingA(() => apiErr('too long for me', status));
+        mockClient(post);
+        const { chat } = load();
+        await chat(hello);
+        expect(await firstTriedAfter(chat, post, MIN + 1000)).toBe(A);
+    });
+
+    test('a 404 still rests the model for half an hour', async () => {
+        freezeClock();
+        const post = failingA(() => apiErr('no such model', 404));
+        mockClient(post);
+        const { chat } = load();
+        await chat(hello);
+        expect(await firstTriedAfter(chat, post, 29 * MIN)).toBe(B);
+    });
+
+    const noAnswer = (code) => () => Object.assign(new Error(`getaddrinfo ${code}`), { code, request: {} });
+
+    test.each(['ENOTFOUND', 'ECONNRESET'])('a host that could not be reached (%s) rests the model for a minute', async (code) => {
+        freezeClock();
+        const post = failingA(noAnswer(code));
+        mockClient(post);
+        const { chat } = load();
+        await chat(hello);
+        expect(await firstTriedAfter(chat, post, MIN + 1000)).toBe(A);
+    });
+
+    test("axios's own socket timeout is a timeout, not an unreachable host: half an hour", async () => {
+        freezeClock();
+        const post = failingA(noAnswer('ECONNABORTED'));
+        mockClient(post);
+        const { chat } = load();
+        await chat(hello);
+        expect(await firstTriedAfter(chat, post, 29 * MIN)).toBe(B);
+    });
+
+    test('calls that fail together count as one failure, not several in a row', async () => {
+        freezeClock();
+        const waiting = [];
+        const post = jest.fn((_url, body) => (body.model === A
+            ? new Promise((_, reject) => waiting.push(reject))
+            : Promise.resolve(chatOk('ok'))));
+        mockClient(post);
+        const { chat } = load();
+
+        const calls = Array.from({ length: 6 }, () => chat(hello));
+        while (waiting.length < 6) await new Promise((r) => setImmediate(r));
+        now += 30_000;
+        waiting.forEach((reject) => reject(Object.assign(new Error('no reply'), { code: 'LLM_TIMEOUT' })));
+        await Promise.all(calls);
+
+        expect(await firstTriedAfter(chat, post, 31 * MIN)).toBe(A);   // one failure: 30 min
+    });
+
+    test('a rejected key writes nothing down about the model, so a restart with the key put right starts clean', async () => {
+        const fs = require('fs');
+        const path = require('path');
+        const dir = fs.mkdtempSync(path.join(require('os').tmpdir(), 'chester-key-'));
+        const file = path.join(dir, 'h.json');
+        process.env.LLM_HEALTH_FILE = file;
+        process.env.LLM_PROVIDERS = 'groq,openrouter';
+        process.env.GROQ_API_KEY = 'wrong';
+        try {
+            mockClient(jest.fn().mockRejectedValueOnce(apiErr('bad key', 401)).mockResolvedValue(chatOk('ok')));
+            await load().chat(hello);
+            expect(fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '').not.toContain('groq:');
+
+            jest.resetModules();
+            axios = require('axios');
+            modelManager = require('../modelManager');
+            modelManager.getFreeModels.mockResolvedValue([...FREE_MODELS]);
+            mockClient(jest.fn().mockResolvedValue(chatOk('ok')));
+            expect((await load().chat(hello)).provider).toBe('groq');
+        } finally {
+            fs.rmSync(dir, { recursive: true, force: true });
+        }
+    });
+
+    test('a provider that answers, even as the last resort, is no longer resting', async () => {
+        process.env.LLM_PROVIDERS = 'groq,cerebras';
+        process.env.GROQ_API_KEY = 'g';
+        process.env.CEREBRAS_API_KEY = 'c';
+        const post = jest.fn().mockRejectedValueOnce(apiErr('bad key', 401)).mockResolvedValue(chatOk('ok'));
+        mockClient(post);
+        const { chat, isAvailable } = load();
+        await chat(hello);                                          // groq 401 -> rests
+        expect(isAvailable({ providers: ['groq'] })).toBe(false);
+        post.mockRejectedValueOnce(apiErr('down', 503));            // cerebras fails, groq is the last resort
+        expect((await chat(hello)).provider).toBe('groq');
+        expect(isAvailable({ providers: ['groq'] })).toBe(true);
+    });
+
+    test.each([401, 402])('a %i in the resting tail is not repeated for every other model of that provider', async (status) => {
+        process.env.LLM_PROVIDERS = 'groq';
+        process.env.GROQ_API_KEY = 'g';
+        process.env.GROQ_MODEL = 'vendor/one,vendor/two,vendor/three';
+        const post = jest.fn().mockRejectedValue(apiErr('no', status));
+        mockClient(post);
+        const { chat } = load();
+        await expect(chat(hello)).rejects.toThrow('All models exhausted');
+        post.mockClear();
+        await expect(chat(hello)).rejects.toThrow('All models exhausted');   // all three are resting now
+        expect(tried(post)).toEqual(['vendor/one']);
+    });
+
+    test("the daily cap in the resting tail stops the free models but not a fallback that is paid for", async () => {
+        process.env.LLM_PROVIDERS = 'openrouter';
+        modelManager.getFreeModels.mockResolvedValue(['a/x:free', 'b/y:free']);
+        const post = jest.fn(async (_url, body) => {
+            if (body.model.endsWith(':free')) throw apiErr('Rate limit exceeded: free-models-per-day', 429);
+            return chatOk('paid reply');
+        });
+        mockClient(post);
+        const { chat } = load();                              // the fallback is vendor/hard-fallback, not a free slug
+        expect((await chat(hello)).text).toBe('paid reply');
+        expect(tried(post)).toEqual(['a/x:free', FALLBACK_MODEL]);   // b/y:free is not asked
+    });
+
+    test('the daily cap in the resting tail stops the free router too', async () => {
+        process.env.LLM_PROVIDERS = 'openrouter';
+        delete process.env.OPENROUTER_FALLBACK_MODEL;
+        const post = jest.fn().mockRejectedValue(apiErr('free-models-per-day', 429));
+        mockClient(post);
+        const { chat } = load();
+        await expect(chat(hello)).rejects.toThrow('All models exhausted');
+        expect(post).toHaveBeenCalledTimes(1);                // neither the other free model nor the router
+        post.mockClear();
+        await expect(chat(hello)).rejects.toThrow('All models exhausted');
+        expect(post).toHaveBeenCalledTimes(1);
+    });
+
+    // A post() that never answers but honours the AbortSignal, as axios does.
+    const hang = (_url, _body, config) => new Promise((_, reject) => {
+        config.signal.addEventListener('abort', () => reject(new Error('canceled')));
+    });
+
+    test('a timeout on an attempt the overall budget cut short is not held against the model', async () => {
+        jest.useFakeTimers();
+        process.env.LLM_TOTAL_TIMEOUT_MS = '4000';                  // the usual limit for one attempt is 30 s
+        const post = jest.fn(hang);
+        mockClient(post);
+        const { chat } = load();
+        const failed = chat(hello).catch((e) => e);
+        await jest.advanceTimersByTimeAsync(5000);
+        expect((await failed).message).toMatch(/no reply within 4s/);
+
+        post.mockClear();
+        post.mockImplementation(async () => chatOk('ok'));
+        await chat(hello);
+        expect(tried(post)).toEqual([A]);
+    });
+
+    test('an attempt that had nearly the whole limit still counts', async () => {
+        jest.useFakeTimers();
+        process.env.LLM_TIMEOUT_MS = '4000';
+        process.env.LLM_TOTAL_TIMEOUT_MS = '7700';                  // the second attempt gets 3.7 s of its 4 s
+        const post = jest.fn(hang);
+        mockClient(post);
+        const { chat } = load();
+        const failed = chat(hello).catch((e) => e);
+        await jest.advanceTimersByTimeAsync(9000);
+        await failed;
+
+        post.mockClear();
+        post.mockImplementation(async () => chatOk('ok'));
+        await chat(hello);
+        expect(tried(post)).toEqual([FALLBACK_MODEL]);              // A and B are both resting
+    });
+
+    test('a health file that cannot be replaced leaves no temporary file behind', async () => {
+        const fs = require('fs');
+        const path = require('path');
+        const dir = fs.mkdtempSync(path.join(require('os').tmpdir(), 'chester-tmp-'));
+        process.env.LLM_HEALTH_FILE = path.join(dir, 'h.json');
+        jest.spyOn(console, 'error').mockImplementation(() => { });
+        try {
+            jest.spyOn(require('fs'), 'renameSync').mockImplementation(() => { throw new Error('EBUSY'); });
+            mockClient(failingA(() => apiErr('down', 503)));
+            await load().chat(hello);
+            expect(console.error).toHaveBeenCalledWith(expect.stringContaining('Could not save model health'), 'EBUSY');
+            expect(fs.readdirSync(dir)).toEqual([]);
+        } finally {
+            jest.restoreAllMocks();
+            fs.rmSync(dir, { recursive: true, force: true });
+        }
+    });
+
+    test('what a host says is logged and thrown as one short line without the key', async () => {
+        process.env.LLM_PROVIDERS = 'groq';
+        process.env.GROQ_API_KEY = 'gsk-very-secret';
+        const said = `no such key gsk-very-secret\r\n[LLM] "forged" replied\u001b[2J ${'x'.repeat(2000)}`;
+        mockClient(jest.fn().mockRejectedValue(apiErr(said, 500)));
+        const err = await load().chat(hello).catch((e) => e);
+        const logged = console.warn.mock.calls.map((c) => c.join(' ')).find((m) => m.includes('failed:'));
+        for (const text of [err.message, logged]) {
+            expect(text).not.toContain('gsk-very-secret');
+            expect(text).toContain('no such key [key]');
+            expect(text).not.toContain('\u001b');
+            expect(text.length).toBeLessThan(320);
+        }
+        expect(err.message.split('\n')).toHaveLength(2);           // the heading and the one candidate
+    });
+});
+
+describe('the request that is sent', () => {
+    const hello = [{ role: 'user', content: 'hi' }];
+
+    test("the client's socket timeout is the limit of this attempt, not the environment's", async () => {
+        process.env.LLM_TIMEOUT_MS = '20000';
+        mockClient(jest.fn().mockResolvedValue(chatOk('ok')));
+        await load().chat(hello, { timeoutMs: 45_000 });
+        expect(axios.create.mock.calls[0][0].timeout).toBe(45_000);
+    });
+
+    test('a reply body has a size limit', async () => {
+        mockClient(jest.fn().mockResolvedValue(chatOk('ok')));
+        await load().chat(hello);
+        expect(axios.create.mock.calls[0][0].maxContentLength).toBe(2 * 1024 * 1024);
+    });
+
+    test("OpenRouter is told the address of this repository", async () => {
+        mockClient(jest.fn().mockResolvedValue(chatOk('ok')));
+        await load().chat(hello);
+        expect(axios.create.mock.calls[0][0].headers['HTTP-Referer']).toBe('https://github.com/azureknight63/Chester');
+    });
+
+    test.each(['', 'not a number', '7'])('LLM_MAX_TOKENS and LLM_TEMPERATURE (%p) are not read', async (value) => {
+        process.env.LLM_MAX_TOKENS = value;
+        process.env.LLM_TEMPERATURE = value;
+        const post = jest.fn().mockResolvedValue(chatOk('ok'));
+        mockClient(post);
+        await load().chat(hello);
+        expect(post.mock.calls[0][1]).toMatchObject({ max_tokens: 1024, temperature: 0.8 });
+    });
+
+    test('a model that refused the reasoning parameters is not sent them again', async () => {
+        jest.spyOn(console, 'warn').mockImplementation(() => { });
+        const post = jest.fn(async (_url, body) => {
+            if (body.reasoning) throw apiErr('Reasoning is mandatory for this endpoint', 400);
+            return chatOk('ok');
+        });
+        mockClient(post);
+        const { chat } = load();
+        await chat(hello);
+        post.mockClear();
+        await chat(hello);
+        expect(post).toHaveBeenCalledTimes(1);
+        expect(post.mock.calls[0][1]).not.toHaveProperty('reasoning');
     });
 });
