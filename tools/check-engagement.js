@@ -30,6 +30,7 @@ const { ApplicationFlagsBitField, GatewayIntentBits } = require('discord.js');
 const engagement = require('../engagement');
 const memoryStore = require('../memoryStore');
 const { firstLine } = require('../engagementLog');
+const { botCredentials } = require('../botCredentials');
 
 const APPLICATION_URL = 'https://discord.com/api/v10/applications/@me';
 const TIMEOUT_MS = 15_000;
@@ -100,11 +101,10 @@ const tokenAsSentByTheBot = (raw) => raw.replace(/^(Bot|Bearer)\s*/i, '');
 async function inspect({ env = process.env, http = axios, available = engagement.AVAILABLE } = {}) {
   const enabled = engagement.isEnabled(env);
   const memory = memoryStore.isEnabled(env);
-  // The same choice of token as chester.js makes at start-up.
-  const prod = (env.APP_ENV || 'dev') === 'prod';
-  const token = tokenAsSentByTheBot((prod ? env.PROD_DISCORD_TOKEN : env.TEST_DISCORD_TOKEN) ?? '');
+  const credentials = botCredentials(env);
+  const token = tokenAsSentByTheBot(credentials.token ?? '');
   if (!token.trim()) {
-    return { ok: false, state: STATE.NO_TOKEN, enabled, memory, detail: `${prod ? 'PROD' : 'TEST'}_DISCORD_TOKEN is not set` };
+    return { ok: false, state: STATE.NO_TOKEN, enabled, memory, detail: `${credentials.tokenName} is not set` };
   }
 
   let app;
