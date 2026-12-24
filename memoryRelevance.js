@@ -26,6 +26,11 @@ const ORDINARY = new Set(`
   you your
   answer ask asked call called end find found keep keeps kept learn learned learning learns mean means meant
   mind name part place play played playing plays point put question set start started turn watch word words
+  asks asking bring brings brought chats chatting describe described describes describing discuss discussed
+  discusses discussing enjoy enjoyed enjoying enjoys knew knowing knows liked likes liking loved loves loving
+  mention mentioned mentioning mentions prefer preferred prefers says saying share shared shares sharing speak
+  speaking speaks spoke spoken subject subjects talk talked talking talks tells telling thinking thinks thought
+  topic topics wanted wanting wants
 `.trim().split(/\s+/));
 
 const APOSTROPHES = /[\u2018\u2019]/g;   // a phone types these

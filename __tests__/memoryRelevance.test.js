@@ -17,6 +17,18 @@ describe('a message that has nothing to do with what is held', () => {
   });
 });
 
+describe('the words an account of a conversation is put in', () => {
+  // Seen live on 2026-12-24: "what we are talking about" brought up a memory of somebody who likes talking.
+  const TALKER = { text: 'Enjoys talking about any subject endlessly, loves to discuss it, and mentioned this topic.' };
+
+  test.each([
+    'I like it best when you only bring up what has to do with what we are talking about.',
+    'what subjects do you enjoy?', 'he talked and talked', 'she loves that topic', 'nobody mentioned it', 'shall we discuss it?',
+  ])('"%s" is not about that', (message) => {
+    expect(isRelevant(TALKER, message)).toBe(false);
+  });
+});
+
 describe('a message about the same subject', () => {
   test.each([
     ['in the words of the entry', 'my cello needs new strings', [CELLO]],
