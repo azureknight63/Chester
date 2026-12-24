@@ -10,6 +10,7 @@
 
 const { SlashCommandBuilder, PermissionFlagsBits, InteractionContextType, channelMention, time, TimestampStyles } = require('discord.js');
 const daily = require('../dailyQuotes');
+const { firstLine } = require('../engagementLog');
 const { MAX_ZONE_NAME_LENGTH, canonicalZone, zoneAutocomplete } = require('../timeZones');
 
 const { SEND_AT_HOUR, DEFAULT_TIME_ZONE } = daily;
@@ -43,9 +44,17 @@ const TEXT = {
 	},
 	removed: (channelId) => `As you wish: ${channelMention(channelId)} will receive no more daily quotations. Run \`/daily\` here again to start them afresh.`,
 	failed: 'Dear me, I could not change the daily list just now. Please try again in a moment.',
+	cannotPost: (needs) => `A word of warning: I cannot post here as things stand. Grant me ${needs} in this channel, or no quotation will arrive.`,
 	guildOnly: 'The daily quotation goes to a channel of a server, so this works only inside one.',
 	unknownZone: (typed) => `I am afraid I do not know a time zone called \`${shown(typed)}\`. Pray give one of the usual names, `
 		+ 'such as `America/Chicago` or `Europe/London` (I suggest some as you type), and nothing has been changed.',
+};
+
+/** The warning to add when Chester lacks what it takes to post where the command was run, or nothing. */
+const postingWarning = ({ channel, appPermissions }) => {
+	const [flag, label] = channel?.isThread?.() ? ['SendMessagesInThreads', 'Send Messages in Threads'] : ['SendMessages', 'Send Messages'];
+	const can = appPermissions?.has([PermissionFlagsBits.ViewChannel, PermissionFlagsBits[flag]]);
+	return can === false ? `\n\n${TEXT.cannotPost(`View Channel and ${label}`)}` : '';
 };
 
 module.exports = {
@@ -72,22 +81,22 @@ module.exports = {
 		try {
 			outcome = await daily.toggleChannel({ guildId: interaction.guildId, channelId: interaction.channelId, timeZone, now });
 		} catch (err) {
-			console.error('[Daily] The daily list could not be changed:', err?.message ?? err);
-			console.log('Err updating daily for ' + where);
+			console.error(`[Daily] The daily list could not be changed for ${where}:`, firstLine(err));
 			return say(TEXT.failed);
 		}
 		if (outcome.result === 'added') {
-			console.log('Daily list has been updated to include ' + where);
-			return say(TEXT.added(interaction.channelId, outcome.timeZone, daily.nextDelivery(now(), outcome.timeZone)));
+			console.log(`[Daily] The daily list now includes ${where}`);
+			return say(TEXT.added(interaction.channelId, outcome.timeZone, daily.nextDelivery(now(), outcome.timeZone)) + postingWarning(interaction));
 		}
 		if (outcome.result === 'changed') {
-			console.log(`Daily list has been updated, moving ${where} to ${outcome.timeZone}`);
-			return say(TEXT.changed(interaction.channelId, outcome.timeZone, outcome.was, daily.nextDelivery(now(), outcome.timeZone, outcome.lastSent)));
+			console.log(`[Daily] The daily list has moved ${where} to ${outcome.timeZone}`);
+			const next = daily.nextDelivery(now(), outcome.timeZone, outcome.lastSent);
+			return say(TEXT.changed(interaction.channelId, outcome.timeZone, outcome.was, next) + postingWarning(interaction));
 		}
-		console.log('Daily list has been updated, removing ' + where);
+		console.log(`[Daily] The daily list no longer includes ${where}`);
 		return say(TEXT.removed(interaction.channelId));
 	},
 	/** The timezone option's suggestions. */
 	autocomplete: zoneAutocomplete,
-	_internal: { TEXT, MAX_ZONE_INPUT: MAX_ZONE_NAME_LENGTH },
+	_internal: { TEXT },
 };

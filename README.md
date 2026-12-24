@@ -6,7 +6,8 @@ to my capacity as a LLM chat agent with GK Chesterton's personality.
 (`/daily` registers a channel for a quotation every morning at 6 o'clock, in the time zone given with its
 `timezone` option, America/New_York by default; running it again in that channel stops them, unless a zone is
 given: then the channel stays on the list and moves to that zone, and a quotation it had already been sent that
-day is not sent again in the new zone. A channel that Discord says no longer exists is taken off the list. The
+day is not sent again in the new zone. If he is not allowed to post in the channel, the reply says so.
+A channel that Discord says no longer exists is taken off the list. The
 list, and the last day each channel was sent one, is kept in `daily_list.json`; see `dailyQuotes.js`.)
 
 I'm designed to answer queries and engage in conversation. 
@@ -171,7 +172,7 @@ mistyped `--dry-run` cannot start a real run.
 | Command | What it does |
 | --- | --- |
 | `/engage level <off\|quiet\|friendly\|lively>` | How much he joins in (below) |
-| `/engage channel add [channel]` / `remove [channel]` | The channels where he may join in. **Nowhere else**, and age-restricted channels never. A thread counts as its channel. Default: the current channel |
+| `/engage channel add [channel]` / `remove [channel]` | The channels where he may join in. **Nowhere else**, and age-restricted channels never. A thread counts as its channel. Default: the current channel. `add` says which permissions he lacks there, if any |
 | `/engage greet enabled:<True\|False> [channel]` | Welcome new members (its own switch, independent of the level), in the channel named, else the one chosen before, else the system channel |
 | `/engage hours [timezone] [start] [end]` | Quiet hours in the server's time zone (default 22:00-08:00 UTC; zone names are suggested as you type, and kept as they are spelt in that list: `europe/london` becomes `Europe/London`). Same start and end means none |
 | `/engage status` | Current settings and what he has done in the last 24 hours |
@@ -205,7 +206,8 @@ still allowed:
   or archived, or where he lacks the permissions: View Channel and Read Message History, plus Add Reactions to
   react and Send Messages (in a thread, Send Messages in Threads) to reply. Each is checked separately, so
   he may be able to react where he cannot reply.
-- When a channel is deleted he also takes it off that server's list.
+- When a channel is deleted he also takes it off that server's list (one deleted while he was away is taken
+  off at the next `/engage channel add`, `remove` or `status`).
 
 **Opening a conversation (`lively`).** A channel on the list that has had no message for six hours (a message
 in one of its threads counts), outside quiet hours and within the cap (one every three days per server, in
@@ -231,7 +233,7 @@ thinking, nothing is posted. Anyone who replies to his post, or mentions him, is
 **Greetings.** `/engage greet enabled:True [channel]` turns greetings on for the server, in the channel
 named, else the one chosen before, else the server's system channel. The channel must be an ordinary text or
 announcement channel that is not age-restricted, which the admin can see and where Chester himself can
-View Channel and Send Messages (the command checks all of that, and checks it again when a welcome is sent).
+View Channel and Send Messages and is not timed out (the command checks all of that, and checks it again when a welcome is sent).
 Greetings do not depend on the level (a server can have greetings and nothing else) and do not follow quiet
 hours. If the welcome channel is deleted, greetings stay on but have no channel until one is chosen
 (`/engage status` says so).

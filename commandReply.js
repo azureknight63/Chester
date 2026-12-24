@@ -145,6 +145,11 @@ const BROWSE_TTL_MS = 10 * 60_000;      // how long page buttons and menus last
 // well before. withControls refuses a longer time than this (a minute short of the token's).
 const TOKEN_LIFETIME_MS = 14 * 60_000;
 
+// The two kinds of control. A confirmation's numbers are stated twice (where the control is made and in its PressAction),
+// and the two must agree: `withControls(text, rows, CONFIRM.ttlMs, CONFIRM)` and `{ ...CONFIRM, run }`, likewise BROWSE.
+const CONFIRM = Object.freeze({ ttlMs: CONFIRM_TTL_MS, once: true });
+const BROWSE = Object.freeze({ ttlMs: BROWSE_TTL_MS });
+
 /** Said, privately, to someone who presses a control that was laid out for someone else. */
 const NOT_YOURS = 'Sorry, those were laid out for whoever ran the command, so they do nothing for you. Run it yourself, if you would.';
 /** Said in place of controls that were pressed after their time ran out, and of confirmations that ran out unanswered. Nothing they offered was done. */
@@ -226,6 +231,9 @@ function noteOnScreen(key, rows) {
 
 /** Starts the timer that takes the controls of the message `key` away (see withControls for what that does). Never throws. */
 function startExpiry(interaction, key, { components, ttlMs, once }, log) {
+  // Pressed before Discord's answer to the reply came back: the press has seen to these, and a timer armed now would
+  // later write over what it said.
+  if (once && usedOnce.has(key)) return;
   const open = { rows: components, timer: undefined };
   open.timer = setTimeout(async () => {
     controlsOut.delete(key);
@@ -324,7 +332,10 @@ async function admitPress(interaction, { userId, ttlMs, once = false, now = Date
  *   `more` is what follows it in the custom id
  * @typedef {{ ttlMs: number, once?: boolean, run: (press: Press) => string|WithControls|Promise<string|WithControls> }} PressAction
  *   `ttlMs` how long the control may be pressed; `once` that it is a confirmation (the first press uses it up); `run` what it does,
- *   and gives the new text, or text with controls
+ *   and gives the new text, or text with controls. Of controls it gives, only the text and the rows are used: their `ttlMs`
+ *   and `once` are ignored. They stay under the timer of the controls that were pressed, and a `once` press has stopped that
+ *   timer and used the message up, so a `once` action must not give controls (nothing would take them away, and a `once`
+ *   one among them would be refused as done already).
  */
 
 /**
@@ -381,6 +392,8 @@ module.exports = {
   MAX_CHOICE_CHARS,
   CONFIRM_TTL_MS,
   BROWSE_TTL_MS,
+  CONFIRM,
+  BROWSE,
   TOKEN_LIFETIME_MS,
   NO_PINGS,
   UNKNOWN_SUBCOMMAND,

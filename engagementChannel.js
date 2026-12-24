@@ -10,13 +10,20 @@
 
 'use strict';
 
-const { ChannelType } = require('discord.js');
+const { ChannelType, PermissionFlagsBits: Permission } = require('discord.js');
 
 const DISCORD_EPOCH = 1420070400000n;                  // a snowflake id holds the time it was made, counted from here
 const SNOWFLAKE_SHAPE = /^\d{5,25}$/;                  // an id that BigInt can read (a malformed one must not throw)
 
 /** Chester as a member of the guild (a user object when that is not cached). */
 const selfOf = (guild, client) => guild?.members?.me ?? client.user;
+
+/**
+ * Whether Chester (`me`: see selfOf) can post in a channel: he has View Channel and Send Messages there, and no moderator
+ * has timed him out (the channel's permissions still say he can then). False when it cannot be told.
+ */
+const canSpeakIn = (channel, me) => me?.isCommunicationDisabled?.() !== true
+  && channel.permissionsFor?.(me)?.has([Permission.ViewChannel, Permission.SendMessages]) === true;
 
 /**
  * Whether a message is for Chester (or for everyone), and so not his to react to unprompted. When
@@ -73,6 +80,7 @@ function lastActivityAt(channel) {
 
 module.exports = {
   selfOf,
+  canSpeakIn,
   isAddressed,
   isPerson,
   offLimitsThread,

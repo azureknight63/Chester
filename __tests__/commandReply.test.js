@@ -261,6 +261,7 @@ describe('what commandReply.js offers', () => {
     const added = [
       'BROWSE_TTL_MS', 'CONFIRM_TTL_MS', 'NO_PINGS', 'TOKEN_LIFETIME_MS', 'UNKNOWN_CONTROL',
       'componentCommand', 'editedReply', 'handlePress', 'isWithControls', 'mayManageServer',
+      'BROWSE', 'CONFIRM',
     ];
     expect(Object.keys(commandReply).sort()).toEqual([...before, ...added].sort());
   });

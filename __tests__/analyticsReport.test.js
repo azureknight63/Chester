@@ -127,9 +127,8 @@ describe('formatServerGrowth', () => {
         expect(result).toContain('no prior week data');
     });
 
-    test('handles zero-to-some growth with +∞', () => {
-        const result = formatServerGrowth(3, 0);
-        expect(result).toContain('+∞');
+    test('handles zero-to-some growth with +∞, signed once', () => {
+        expect(formatServerGrowth(3, 0)).toBe('3 (+3 vs last week, +∞% growth)');
     });
 });
 
@@ -292,5 +291,74 @@ describe('sendReport', () => {
         });
 
         await expect(sendReport(emptySnapshot)).resolves.toBe(true);
+    });
+});
+
+// ---------------------------------------------------------------------------
+// The window, the size of a field, and a report that cannot be posted
+// ---------------------------------------------------------------------------
+
+describe('uptime is measured against the window the report covers', () => {
+    const NOW = Date.UTC(2026, 11, 21, 9, 0);
+    const ago = (ms) => new Date(NOW - ms).toISOString();
+    const DAY = 24 * 60 * 60_000;
+
+    test.each([
+        ['a first window of one day, up half of it', 720, ago(DAY), '50.00%'],
+        ['two weeks after a missed report, up half of them', 10_080, ago(14 * DAY), '50.00%'],
+        ['no usable start: a week', 5_040, 'unknown', '50.00%'],
+        ['a start in the future (the clock was set back): a week', 5_040, ago(-DAY), '50.00%'],
+    ])('%s', (_, ticks, start, expected) => {
+        expect(formatUptime(ticks, start, NOW)).toBe(expected);
+    });
+
+    test('the report uses the start of its window', async () => {
+        process.env.ANALYTICS_WEBHOOK_URL = 'https://discord.com/api/webhooks/test/token';
+        axios.post.mockResolvedValue({ status: 204 });
+        jest.useFakeTimers().setSystemTime(NOW);
+        await sendReport(makeSnapshot({ uptimeTicks: 60, windowStart: ago(2 * 60 * 60_000) }));
+        jest.useRealTimers();
+        const uptime = axios.post.mock.calls[0][1].embeds[0].fields.find((f) => f.name.includes('Process Uptime'));
+        expect(uptime.value).toBe('50.00%');
+    });
+});
+
+describe('a field never outgrows what Discord takes (1024 characters)', () => {
+    const many = (n, key) => Object.fromEntries(Array.from({ length: n }, (_, i) => [key(i), n - i]));
+
+    test.each([
+        ['servers that chatted', formatChatByGuild, (i) => i.toString(16).padStart(12, '0')],
+        ['commands', formatCommandCounts, (i) => `command-number-${i}`],
+        ['models', formatModelCounts, (i) => `provider/model-number-${i}`],
+    ])('%s: whole lines, the busiest first, and a count of the rest', (_, format, key) => {
+        const lines = format(many(200, key)).split('\n');
+        const more = /^\.\.\.and (\d+) more$/.exec(lines.pop());
+        expect(more).not.toBeNull();
+        expect(lines.length + Number(more[1])).toBe(200);
+        expect([...lines, more[0]].join('\n').length).toBeLessThanOrEqual(1024);
+        expect(lines.length).toBeGreaterThan(15);
+        expect(lines[0]).toContain(key(0));
+        for (const line of lines) expect(line).toMatch(/\d\)?$/);   // no line is cut short
+    });
+
+    test('a report of a great many servers is within the limit in every field', async () => {
+        process.env.ANALYTICS_WEBHOOK_URL = 'https://discord.com/api/webhooks/test/token';
+        axios.post.mockResolvedValue({ status: 204 });
+        await sendReport(makeSnapshot({ chatByGuild: many(500, (i) => i.toString(16).padStart(12, '0')) }));
+        for (const field of axios.post.mock.calls[0][1].embeds[0].fields) expect(field.value.length).toBeLessThanOrEqual(1024);
+    });
+});
+
+describe('a report that cannot be posted', () => {
+    test('leaves its figures in the log, since the counters are reset already', async () => {
+        process.env.ANALYTICS_WEBHOOK_URL = 'https://discord.com/api/webhooks/test/token';
+        axios.post.mockRejectedValue(new Error('Request failed with status code 400'));
+        const errors = jest.spyOn(console, 'error').mockImplementation(() => { });
+        const snapshot = makeSnapshot();
+        await expect(sendReport(snapshot)).rejects.toThrow('status code 400');
+        const logged = errors.mock.calls.flat().join(' ');
+        expect(JSON.parse(logged.slice(logged.indexOf('{')))).toEqual(snapshot);
+        expect(logged).not.toContain('webhooks/test/token');
+        errors.mockRestore();
     });
 });

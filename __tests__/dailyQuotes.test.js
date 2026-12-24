@@ -731,3 +731,56 @@ describe('time zone lists and names (timeZones.js)', () => {
     expect(respond).toHaveBeenLastCalledWith([]);
   });
 });
+
+describe('a channel listed under a key that is not quite its server\'s (an older seed wrote one id rounded)', () => {
+  const SIX_NY = Date.UTC(2026, 11, 20, 11, 0);
+  const ROUNDED = '668868202721312800';   // what 668868202721312798 becomes as a number
+  const quotesPath = () => path.join(dir, 'quotes.json');
+
+  test('the rounded key is what an unquoted id in an object literal gives', () => {
+    expect(Object.keys({ 668868202721312798: 1 })).toEqual([ROUNDED]);
+  });
+
+  test('/daily there again takes it off, rather than adding it a second time', async () => {
+    writeJson(listFile(), { [ROUNDED]: [C1] });
+    expect(await toggleChannel({ file: listFile(), guildId: G1, channelId: C1 })).toMatchObject({ result: 'removed' });
+    expect(readJson(listFile())).toEqual({});
+  });
+
+  test('moving its zone does not add it under the real key', async () => {
+    writeJson(listFile(), { [ROUNDED]: [C1] });
+    expect(await toggleChannel({ file: listFile(), guildId: G1, channelId: C1, timeZone: 'Asia/Tokyo' })).toMatchObject({ result: 'changed' });
+    expect(readJson(listFile())).toEqual({ [ROUNDED]: [C1], [SETTINGS_KEY]: [{ channel: C1, timeZone: 'Asia/Tokyo' }] });
+  });
+
+  test('a list that already holds it twice sends it one quotation, and stopping takes both', async () => {
+    const h = harness({ [G1]: [C1, id(1)], [ROUNDED]: [C1] });
+    h.at(SIX_NY);
+    expect(await h.run()).toEqual({ due: 2, sent: 2, failed: 0 });
+    expect(h.sends.get(C1)).toHaveLength(1);
+    expect(await toggleChannel({ file: listFile(), guildId: G1, channelId: C1 })).toMatchObject({ result: 'removed' });
+    expect(readJson(listFile())).toEqual({ [G1]: [id(1)], [SETTINGS_KEY]: [{ channel: id(1), lastSent: '2026-12-20' }] });
+  });
+
+  test('a channel that is gone is taken off every key', async () => {
+    const h = harness({ [G1]: [C1], [ROUNDED]: [C1] }, { missing: [C1] });
+    h.at(SIX_NY);
+    expect(await h.run()).toEqual({ due: 1, sent: 0, failed: 1 });
+    expect(readJson(listFile())).toEqual({});
+  });
+
+  test('a channel deleted while still cached (the send is refused with Unknown Channel) is taken off too', async () => {
+    const h = harness({ [G1]: [C1, id(1)] });
+    h.cache.get(C1).send.mockRejectedValue(discordError(10003, 'Unknown Channel'));
+    h.at(SIX_NY);
+    expect(await h.run()).toEqual({ due: 2, sent: 1, failed: 1 });
+    expect(readJson(listFile())[G1]).toEqual([id(1)]);
+    expect(h.log.warn).toHaveBeenCalledWith(expect.stringMatching(new RegExp(`Channel ${C1} was not found.*taken off`)));
+  });
+
+  test('a quotation file saved with a byte-order mark is still read', async () => {
+    writeJson(listFile(), { [G1]: [C1] });
+    fs.writeFileSync(quotesPath(), String.fromCharCode(0xFEFF) + JSON.stringify(['one']));
+    expect((await claimDueChannels({ t: SIX_NY, file: listFile(), quotesFile: quotesPath() })).quotes).toEqual(['one']);
+  });
+});

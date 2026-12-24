@@ -55,8 +55,6 @@ const STEP_MS = RUN_EVERY_MINUTES * MINUTE_MS;
 const MAX_SEARCH_MS = 49 * HOUR_MS;
 const UNKNOWN_CHANNEL = 10003;                 // Discord's error code for a channel that does not exist
 
-// Which zone names are offered, and how a typed one is spelt when stored, is timeZones.js's (shared with /engage).
-
 const formatters = new Map();
 /** The local date ("2026-12-20") and minutes since local midnight, at `t`, in `timeZone`. */
 function localClock(t, timeZone) {
@@ -144,10 +142,12 @@ function settingsMap(data) {
  */
 function channelsOf(data, { settings = settingsMap(data), onBadZone } = {}) {
   const out = [];
+  const seen = new Set();   // a channel listed twice (see serversListing) gets one quotation
   for (const [guildId, channels] of Object.entries(data)) {
     if (!engagement.isSnowflake(guildId) || !Array.isArray(channels)) continue;
     for (const channelId of channels) {
-      if (typeof channelId !== 'string') continue;
+      if (typeof channelId !== 'string' || seen.has(channelId)) continue;
+      seen.add(channelId);
       const s = settings.get(channelId);
       const timeZone = usableZone(s?.timeZone, onBadZone && ((stored) => onBadZone(channelId, stored)));
       out.push({ guildId, channelId, timeZone, lastSent: typeof s?.lastSent === 'string' ? s.lastSent : null });
@@ -174,11 +174,20 @@ function dropSetting(data, channelId) {
   if (data[SETTINGS_KEY].length === 0) delete data[SETTINGS_KEY];
 }
 
-/** Takes a channel off its server's list, with its settings (and so the days it was sent one). */
-function unregister(data, guildId, channelId) {
-  const left = data[guildId].filter((c) => c !== channelId);
-  if (left.length) data[guildId] = left;
-  else delete data[guildId];
+/**
+ * The server keys whose lists hold a channel. Usually its own server's alone, but an older seed wrote one server's id
+ * unquoted, so that it was stored rounded, under another key. A channel id is unique, so any key that lists it counts.
+ */
+const serversListing = (data, channelId) => Object.keys(data)
+  .filter((key) => engagement.isSnowflake(key) && Array.isArray(data[key]) && data[key].includes(channelId));
+
+/** Takes a channel off every list that holds it, with its settings (and so the days it was sent one). */
+function unregister(data, channelId) {
+  for (const guildId of serversListing(data, channelId)) {
+    const left = data[guildId].filter((c) => c !== channelId);
+    if (left.length) data[guildId] = left;
+    else delete data[guildId];
+  }
   dropSetting(data, channelId);
 }
 
@@ -191,7 +200,7 @@ async function readList(file) {
     if (err?.code === 'ENOENT') return {};
     throw err;
   }
-  const data = JSON.parse(text.replace(/^\uFEFF/, ''));
+  const data = JSON.parse(engagement.withoutBom(text));
   if (data === null || typeof data !== 'object' || Array.isArray(data)) throw new Error(`${file} does not hold a list of servers`);
   return data;
 }
@@ -199,8 +208,8 @@ async function readList(file) {
 /**
  * Written whole to a temporary file, flushed to disk, and then renamed (engagement.writeFileAtomically), so that neither
  * a crash nor a power cut leaves half a list or an empty one. A temporary file left by an earlier failure is never
- * written through, and this one is removed again if anything goes wrong. The file is a few kilobytes and the call is
- * inside the one-at-a-time section, so the synchronous write blocks nothing that matters.
+ * written through, and this one is removed again if anything goes wrong. The write is synchronous and so holds up
+ * everything else while it runs; for a file of a few kilobytes that is too short to matter.
  */
 async function writeList(file, data) {
   engagement.writeFileAtomically(file, JSON.stringify(data));
@@ -239,9 +248,8 @@ function exclusive(work) {
 function toggleChannel({ file = LIST_FILE, guildId, channelId, timeZone = null, now = Date.now }) {
   return exclusive(async () => {
     const data = await readList(file);
-    const channels = Array.isArray(data[guildId]) ? data[guildId] : [];
-    if (!channels.includes(channelId)) {
-      data[guildId] = [...channels, channelId];
+    if (serversListing(data, channelId).length === 0) {
+      data[guildId] = [...(Array.isArray(data[guildId]) ? data[guildId] : []), channelId];
       dropSetting(data, channelId);   // an older bot may have left a setting behind: it must not outlive the registration
       if (timeZone) setSetting(data, channelId, { timeZone });
       await writeList(file, data);
@@ -250,7 +258,7 @@ function toggleChannel({ file = LIST_FILE, guildId, channelId, timeZone = null, 
     const entry = settingsMap(data).get(channelId);
     const zoneWas = usableZone(entry?.timeZone);
     if (!timeZone) {
-      unregister(data, guildId, channelId);
+      unregister(data, channelId);
       await writeList(file, data);
       return { result: 'removed', timeZone: zoneWas };
     }
@@ -267,9 +275,9 @@ function removeChannels({ file = LIST_FILE, channels }) {
   return exclusive(async () => {
     const data = await readList(file);
     let removed = 0;
-    for (const { guildId, channelId } of channels) {
-      if (!Array.isArray(data[guildId]) || !data[guildId].includes(channelId)) continue;
-      unregister(data, guildId, channelId);
+    for (const { channelId } of channels) {
+      if (serversListing(data, channelId).length === 0) continue;
+      unregister(data, channelId);
       removed += 1;
     }
     if (removed > 0) await writeList(file, data);
@@ -279,7 +287,7 @@ function removeChannels({ file = LIST_FILE, channels }) {
 
 /** The quotations, as the file holds them: a list of strings. */
 async function readQuotes(file) {
-  const quotes = JSON.parse(await fs.promises.readFile(file, 'utf8'));
+  const quotes = JSON.parse(engagement.withoutBom(await fs.promises.readFile(file, 'utf8')));
   if (!Array.isArray(quotes) || quotes.length === 0) throw new Error(`${file} holds no quotations`);
   return quotes.map(String);
 }
@@ -363,12 +371,13 @@ function createDailyJob({ client, file = LIST_FILE, quotesFile = QUOTES_FILE, no
   /** Sends today's quotation to one channel. @returns {Promise<'sent'|'failed'|'gone'>} */
   async function deliver(channelId, quotes, t) {
     const trouble = (message) => complain(`channel:${channelId}`, `[Daily] Channel ${channelId} ${message}`, t);
+    const gone = () => {
+      trouble('was not found (Discord says it does not exist); it is taken off the daily list.');
+      return 'gone';
+    };
     try {
       const found = await lookUp(channelId);
-      if (found.gone) {
-        trouble('was not found (Discord says it does not exist); it is taken off the daily list.');
-        return 'gone';
-      }
+      if (found.gone) return gone();
       if (!found.channel?.send) {
         trouble(`cannot be posted to (${found.reason ?? 'it is not a channel that takes messages'}); no quotation today.`);
         return 'failed';
@@ -376,6 +385,7 @@ function createDailyJob({ client, file = LIST_FILE, quotesFile = QUOTES_FILE, no
       await postQuote(found.channel, pickQuote(quotes, random));
       return 'sent';
     } catch (err) {
+      if (err?.code === UNKNOWN_CHANNEL) return gone();   // deleted, though it was still in the cache
       trouble(`was not sent the quotation (${firstLine(err)}).`);
       return 'failed';
     }

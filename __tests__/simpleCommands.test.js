@@ -7,7 +7,7 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { MessageFlags, InteractionContextType, PermissionFlagsBits } = require('discord.js');
+const { MessageFlags, InteractionContextType, PermissionFlagsBits, PermissionsBitField } = require('discord.js');
 
 const flush = () => new Promise((resolve) => setImmediate(resolve));
 
@@ -79,6 +79,40 @@ describe('/quote', () => {
     load(async () => ({ data: '<p>No quotations here.</p>' }));
     await quote._internal.ensureQuotes();
     expect(quote._internal.isReady()).toBe(false);
+  });
+
+  test('one page that cannot be read does not throw away the others, and is logged as one line', async () => {
+    load(async (url) => {
+      if (url.includes('/CHRISTMAS/')) throw new Error('Request failed with status code 404\nbody');
+      return { data: '<p>“A quotation.”</p>' };
+    });
+    await quote._internal.ensureQuotes();
+    expect(quote._internal.isReady()).toBe(true);
+    expect(errors).toHaveBeenCalledTimes(1);
+    expect(errors).toHaveBeenCalledWith(expect.stringContaining('/CHRISTMAS/'), 'Request failed with status code 404');
+  });
+
+  test('a page is given a time limit and a size limit', async () => {
+    load(async () => ({ data: '<p>“A quotation.”</p>' }));
+    await quote._internal.ensureQuotes();
+    for (const [, options] of axios.get.mock.calls) {
+      expect(options.timeout).toBeGreaterThan(0);
+      expect(options.maxContentLength).toBeGreaterThan(0);
+    }
+  });
+
+  test('a long quotation is never cut through the middle of a character', async () => {
+    const smile = String.fromCodePoint(0x1F642);
+    // the second half of a pair falls at the 2000th place, whichever of the two lengths of lead is used
+    for (const lead of ['', 'a']) {
+      load(async () => ({ data: `<p>“${lead}${smile.repeat(1500)}”</p>` }));
+      await quote._internal.ensureQuotes();
+      const reply = jest.fn().mockResolvedValue();
+      await quote.execute({ reply });
+      const { content } = reply.mock.calls[0][0];
+      expect(content.length).toBeLessThanOrEqual(2000);
+      expect(content.isWellFormed()).toBe(true);
+    }
   });
 
   test('once gathered: a quotation, which can ping nobody, cut to fit a message', async () => {
@@ -235,9 +269,41 @@ describe('/daily', () => {
 
   test('a list that cannot be read is answered with an apology, not silence, and nothing is written', async () => {
     fs.writeFileSync('daily_list.json', '{not json');
+    console.log.mockClear();
     const i = await run();
     expect(said(i)).toEqual({ content: daily._internal.TEXT.failed, allowedMentions: { parse: [] } });
     expect(fs.readFileSync('daily_list.json', 'utf8')).toBe('{not json');
+    // one failure, one tagged line, which says where
+    expect(console.log).not.toHaveBeenCalled();
+    expect(console.error).toHaveBeenCalledTimes(1);
+    const [line, ...more] = console.error.mock.calls[0];
+    expect(line).toMatch(/^\[Daily\] .* for /);
+    expect(line).toContain(': general');
+    expect(more.join(' ')).not.toContain('\n');
+  });
+
+  test.each([
+    ['a channel he may not post in', false, ['ViewChannel'], 'View Channel and Send Messages '],
+    ['a channel he may not see', false, ['SendMessages'], 'View Channel and Send Messages '],
+    ['a thread he may not post in', true, ['ViewChannel', 'SendMessages'], 'View Channel and Send Messages in Threads '],
+  ])('registering %s warns that nothing will arrive', async (_, thread, granted, needs) => {
+    const appPermissions = new PermissionsBitField(granted.map((name) => PermissionFlagsBits[name]));
+    const i = await run({ appPermissions, channel: { name: 'here', isThread: () => thread } });
+    expect(said(i).content).toContain('will receive a quotation');
+    expect(said(i).content).toContain(`Grant me ${needs}`);
+    const moved = await run({ timezone: 'Asia/Tokyo', appPermissions, channel: { name: 'here', isThread: () => thread } });
+    expect(said(moved).content).toContain(`Grant me ${needs}`);
+    const removed = await run({ appPermissions, channel: { name: 'here', isThread: () => thread } });
+    expect(said(removed).content).not.toContain('Grant me');
+  });
+
+  test.each([
+    ['a channel', false, ['ViewChannel', 'SendMessages']],
+    ['a thread', true, ['ViewChannel', 'SendMessagesInThreads']],
+  ])('registering %s he can post in carries no warning', async (_, thread, granted) => {
+    const appPermissions = new PermissionsBitField(granted.map((name) => PermissionFlagsBits[name]));
+    const i = await run({ appPermissions, channel: { name: 'here', isThread: () => thread } });
+    expect(said(i).content).not.toContain('Grant me');
   });
 
   test('a list that cannot be written is answered with the apology too', async () => {
@@ -294,7 +360,6 @@ describe('/daily', () => {
     const [zone] = json.options;
     const timeZones = require('../timeZones');
     expect(zone).toEqual(expect.objectContaining({ name: 'timezone', autocomplete: true, max_length: timeZones.MAX_ZONE_NAME_LENGTH }));
-    expect(daily._internal.MAX_ZONE_INPUT).toBe(timeZones.MAX_ZONE_NAME_LENGTH);
     expect(zone.required).toBeFalsy();
     expect(zone.description.length).toBeLessThanOrEqual(100);
     expect(zone.description).toContain(`${dailyQuotes.SEND_AT_HOUR} o'clock`);

@@ -399,6 +399,19 @@ describe('library command: an unused menu is put away when its time is up', () =
     expect(i.editReply).toHaveBeenCalledTimes(1);
   });
 
+  test('a click that could not be acknowledged, and is not repeated: the menu is still put away in its time', async () => {
+    const i = ask('expire-4');
+    await library.execute(i);
+    const chosen = {
+      customId: `${PICK_ID}:pdf:100000000000000001`, isStringSelectMenu: () => true, user: { id: '100000000000000001' },
+      values: ['Orthodoxy'], message: { id: 'expire-4', createdTimestamp: Date.now() },
+      reply: jest.fn(), update: jest.fn(), deferUpdate: jest.fn().mockRejectedValue(refused()), editReply: jest.fn(),
+    };
+    await expect(library.handleComponent(chosen)).rejects.toThrow('Unknown interaction');
+    await jest.advanceTimersByTimeAsync(PICK_TTL_MS);
+    expect(i.editReply).toHaveBeenLastCalledWith({ content: TEXT.stale, components: [] });
+  });
+
   test('a refused edit at that point is logged as one line, without the token, and does not throw', async () => {
     const errors = jest.spyOn(console, 'error').mockImplementation(() => {});
     const i = ask('expire-3');
