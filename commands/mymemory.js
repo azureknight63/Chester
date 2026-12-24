@@ -19,15 +19,14 @@ const {
 	BROWSE_TTL_MS, MAX_CHOICES, MAX_CHOICE_CHARS, cut, replyPrivately, answerPrivately, dispatch, componentId, withControls, handlePress,
 } = require('../commandReply');
 
-const FORGET = 'forget';   // the action of the menu: the third part of its custom id, and the key of PRESSES
+const FORGET = 'forget';   // the action of the menu: the third part of its custom id, and the key of PRESSES (not the subcommand's name)
 const READ_ONLY = new Set(['list']);   // the subcommands that change nothing: if one fails, nothing was changed to say
 const LIST_FOOTER = '\nDelete one with the menu below or with /mymemory forget (then list again to see more), or everything in every server with /forgetme.';
 // Added to the footer when more are listed than the menu can offer (it offers the first MAX_CHOICES, which are the newest).
 const MENU_LIMIT = ` The menu offers the newest ${MAX_CHOICES}.`;
-const NOT_FOUND = 'He holds nothing with that id that came from you or from a chat you were in. Use the id shown by /mymemory list.';
+const NOT_FOUND = `He holds nothing with that id that ${view.CAME_FROM_YOU}. Use the id shown by /mymemory list.`;
 // Said of one picked from the menu that is not there any more (deleted from another list, say): it was not mistyped.
 const ALREADY_GONE = 'That one was already gone.';
-const ENTRY_ID = new RegExp(`^[0-9a-f]{${memoryStore.ENTRY_ID_LENGTH}}$`);   // what an id looks like; anything else is not repeated back
 
 const data = new SlashCommandBuilder()
 	.setName('mymemory')
@@ -72,12 +71,12 @@ function forgetText(result, menuId) {
 	if (!result.ok) return view.refusedText(result);
 	const fromMenu = menuId !== undefined;
 	if (!result.removed) return fromMenu ? ALREADY_GONE : NOT_FOUND;
-	return fromMenu && ENTRY_ID.test(menuId) ? `Deleted \`${menuId}\`.` : 'Deleted.';
+	return fromMenu && memoryStore.isEntryId(menuId) ? `Deleted \`${menuId}\`.` : 'Deleted.';   // anything else is not repeated back
 }
 
 const HANDLERS = new Map([
 	['list', ({ memory, guildId, userId }) => listing(memory, guildId, userId)],
-	[FORGET, ({ interaction, memory, guildId, userId }) => {
+	['forget', ({ interaction, memory, guildId, userId }) => {
 		const id = interaction.options.getString('id', true).trim().toLowerCase();
 		return forgetText(memory.removeOwn(guildId, userId, id));
 	}],

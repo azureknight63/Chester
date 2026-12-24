@@ -53,8 +53,7 @@ const NOT_REMEMBERED = 'Note: this bot is not keeping settings on disk right now
 /** Deletes what Chester remembers about the member. @returns {boolean} whether all of it is gone */
 function forgetMemories(userId) {
 	try {
-		const { failed, listFailed } = memoryStore.getMemory().forgetMember(userId);
-		return failed === 0 && !listFailed;
+		return memoryStore.allForgotten(memoryStore.getMemory().forgetMember(userId));
 	} catch (err) {
 		console.error('[Memory] /quiet could not delete what is remembered:', err);
 		return false;
@@ -73,6 +72,8 @@ const PRESSES = {
 		ttlMs: CONFIRM_TTL_MS,
 		once: true,
 		run: ({ userId }) => {
+			// Once more, while still opted out: what the first attempt did not delete must not come back into use.
+			forgetMemories(userId);
 			engagement.getStore().setOptOut(userId, false);
 			return OPTED_IN;
 		},
@@ -83,7 +84,7 @@ const PRESSES = {
 module.exports = {
 	data: new SlashCommandBuilder()
 		.setName('quiet')
-		.setDescription('Ask Chester to leave you alone unless you mention him (run again to undo).'),
+		.setDescription('Chester leaves you alone unless you mention him, and permanently deletes what he holds from you.'),
 	async execute(interaction) {
 		return answerPrivately(interaction, () => {
 			const store = engagement.getStore();

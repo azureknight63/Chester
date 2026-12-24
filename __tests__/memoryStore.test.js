@@ -872,6 +872,30 @@ describe('the files on disk', () => {
   });
 });
 
+describe('what add accepts is still there when the file is read again', () => {
+  test.each([
+    'Con{}text: note: hello',                    // the braces go first, and what is left looks like a label
+    'Context: note: hello',
+    'Re{}ply: hi there',
+    'An ordinary note.',
+  ])('%j', (text) => {
+    const added = on().add(G, note(text));
+    const kept = added.ok ? [added.entry.text] : [];
+    expect(make().list(G).map((e) => e.text)).toEqual(kept);       // a second memory reads the file afresh
+  });
+});
+
+describe('dropping a server whose file cannot be deleted', () => {
+  test('still deletes the leftover temporary copy of its entries, and says it was not all deleted', () => {
+    const file = path.join(dir, `${G}.json`);
+    fs.mkdirSync(file);                                             // a folder in its place: it cannot be removed as a file
+    fs.writeFileSync(`${file}.tmp`, 'a copy of the entries');
+    expect(make().drop(G)).toBe(false);
+    expect(fs.existsSync(`${file}.tmp`)).toBe(false);
+    expect(log.warn).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe('a file that cannot be understood is left alone', () => {
   const write = (text, name = `${G}.json`) => fs.writeFileSync(path.join(dir, name), text);
 

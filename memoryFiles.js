@@ -21,7 +21,9 @@ const { firstLine, createComplainer } = require('./engagementLog');
 const { UNAVAILABLE, isPlainObject, isLive, readEntry, readNotice } = require('./memoryRules');
 
 const RETRY_AFTER_TROUBLE_MS = 60_000;       // a file that could not be read is looked at again after this
-const MAX_FILE_BYTES = 2 * 1024 * 1024;      // far more than 200 entries need; a larger file is not one of ours
+// A larger file than this is not one of ours. It must stay above what a server's file can hold: LIMITS.entriesPerServer entries
+// and MAX_NOTICES privacy-notice records (about 85 bytes each), since a write is not checked against it.
+const MAX_FILE_BYTES = 2 * 1024 * 1024;
 const STORE_VERSION = 1;
 const PRIVATE_DIR = 0o700;                   // the folder, like the files in it, is for the bot's own user
 const JSON_EXT = '.json';
@@ -54,7 +56,7 @@ function defaultDir(env = process.env, base = __dirname) {
  * @typedef {object} ServerFiles
  * @property {(guildId: string) => ServerData|null} load   a server's data, read on first use; null while its file cannot be read
  * @property {(guildId: string, change: (data: ServerData) => *) => ({ok: true, value: *}|{ok: false, reason: 'unavailable'})} commit   applies `change`, drops what has expired, saves if anything changed
- * @property {() => {ids: Set<string>, listFailed: boolean}} knownServerIds   every server that has memory, loaded or with a file
+ * @property {() => {ids: Set<string>, listFailed: boolean}} knownServerIds   every server that has memory, loaded or with a file; leftover temporary files are deleted on the way
  * @property {(guildId: string) => boolean} drop   forgets a server completely; whether its file is gone
  * @property {() => string[]} unreadable           the servers whose file could not be read when last looked at, and not yet looked at again
  * @property {boolean} persistent                  whether memory is kept on disk (false: in memory only)
@@ -107,11 +109,11 @@ function createServerFiles({ dir, now, log }) {
     }
     let parsed;
     try {
-      parsed = JSON.parse(raw.charCodeAt(0) === 0xFEFF ? raw.slice(1) : raw);   // a Windows editor adds a byte-order mark
+      parsed = JSON.parse(engagement.withoutBom(raw));
     } catch {
       return fileProblem(guildId, 'its file is not valid JSON');
     }
-    if (!parsed || typeof parsed !== 'object' || parsed.version !== STORE_VERSION || typeof parsed.on !== 'boolean' || !Array.isArray(parsed.entries)
+    if (!isPlainObject(parsed) || parsed.version !== STORE_VERSION || typeof parsed.on !== 'boolean' || !Array.isArray(parsed.entries)
       || (parsed.notices !== undefined && !isPlainObject(parsed.notices))) {
       return fileProblem(guildId, 'its file is not in a form this version understands');
     }
@@ -123,10 +125,10 @@ function createServerFiles({ dir, now, log }) {
       const notice = engagement.isSnowflake(userId) ? readNotice(rawNotice, now) : null;
       if (notice) notices[userId] = notice;
     }
-    const left = parsed.entries.length - entries.length + rawNotices.length - Object.keys(notices).length;
-    if (left > 0) {
+    const dropped = parsed.entries.length - entries.length + rawNotices.length - Object.keys(notices).length;
+    if (dropped > 0) {
       dirty.add(guildId);
-      complain(`dropped:${guildId}`, `[Memory] Server ${guildId}: ${left} unreadable entries were left out, and will be erased from the file at its next change.`, now());
+      complain(`dropped:${guildId}`, `[Memory] Server ${guildId}: ${dropped} unreadable entries were left out, and will be erased from the file at its next change.`, now());
     }
     return { version: STORE_VERSION, on: parsed.on, entries, notices };
   }
@@ -213,14 +215,17 @@ function createServerFiles({ dir, now, log }) {
     troubled.delete(guildId);
     dirty.delete(guildId);
     if (!persistent || !engagement.isSnowflake(guildId)) return true;
-    try {
-      fs.rmSync(fileOf(guildId), { force: true });
-      fs.rmSync(`${fileOf(guildId)}${TEMP_EXT}`, { force: true });
-      return true;
-    } catch (err) {
-      complain(`drop:${guildId}`, `[Memory] Server ${guildId}: its file could not be deleted (${firstLine(err)}).`, now());
-      return false;
+    let gone = true;
+    // One at a time: a file that cannot be deleted must not leave the other, which is a copy of the entries too.
+    for (const file of [fileOf(guildId), `${fileOf(guildId)}${TEMP_EXT}`]) {
+      try {
+        fs.rmSync(file, { force: true });
+      } catch (err) {
+        complain(`drop:${guildId}`, `[Memory] Server ${guildId}: its file could not be deleted (${firstLine(err)}).`, now());
+        gone = false;
+      }
     }
+    return gone;
   }
 
   /** The servers whose file could not be read when last looked at, and not yet looked at again. */
@@ -229,7 +234,27 @@ function createServerFiles({ dir, now, log }) {
   return { load, commit, knownServerIds, drop, unreadable, persistent };
 }
 
+/**
+ * Applies `change` to every server's data, one commit each. A server whose file cannot be changed is counted,
+ * and does not stop the others.
+ * @param {Pick<ServerFiles, 'commit'|'knownServerIds'>} files
+ * @param {(data: ServerData) => *} change
+ * @returns {{values: *[], checked: number, failed: number, listFailed: boolean}}  what `change` returned for each server changed; servers looked at; servers whose file could not be changed; whether the folder could not be listed
+ */
+function commitEverywhere({ commit, knownServerIds }, change) {
+  const { ids, listFailed } = knownServerIds();
+  const values = [];
+  let failed = 0;
+  for (const guildId of ids) {
+    const result = commit(guildId, change);
+    if (result.ok) values.push(result.value);
+    else failed += 1;
+  }
+  return { values, checked: ids.size, failed, listFailed };
+}
+
 module.exports = {
   defaultDir,
   createServerFiles,
+  commitEverywhere,
 };
