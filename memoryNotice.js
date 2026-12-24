@@ -41,6 +41,7 @@ const memoryStore = require('./memoryStore');
 const { firstLine, createComplainer } = require('./engagementLog');
 const { RECENT_JOIN_DAYS, joinedRecently, screeningChange, guildIdOf } = require('./engagementJoins');
 const { DAY_MS } = require('./engagementLimits');
+const { MAX_MESSAGE_CHARS } = require('./commandReply');
 
 const { TTL_DAYS, REMIND_DAYS, REMIND_MS } = memoryStore;
 
@@ -51,7 +52,6 @@ const REMIND_CHECK_MS = 30 * 60_000;     // how often reminders that are due are
 const REMIND_BATCH = 20;                 // how many are taken from them at a time (the rest at the next look)
 const MAX_QUEUE = 200;                   // how many notices may wait; more are dropped
 const MAX_NAME_CHARS = 50;               // the longest server name shown in a notice
-const MAX_MESSAGE_CHARS = 2000;          // Discord's limit for a message
 const MAX_ATTEMPTS_KEPT = 5000;          // how many attempts this process remembers (the oldest are forgotten first)
 const SKIP_MS = DAY_MS;                  // how long a reminder that could not be sent is left alone
 const SKIPPED_OUTCOMES = new Set(['no-server', 'not-needed', 'unavailable']);   // what makes a reminder wait: nothing changes by looking again soon
@@ -65,20 +65,20 @@ const UNKNOWN_MEMBER = 10007;            // Discord: "Unknown Member" (they have
  */
 const ADMIN_NOTE = `Every member who joins from now on is sent a private message (a direct message) that explains this and offers \`/mymemory\`, \`/forgetme\` and \`/quiet\`, and again every ${REMIND_DAYS} days unless they press its "${STOP_LABEL}" button. `
   + `People whose messages are closed to bots do not get it, and nor do the people already in the server (except someone who joined in the last ${RECENT_JOIN_DAYS} days and is first seen after a restart without having had it), so tell them yourself. `
-  + 'Members can opt out at any time: `/quiet` (he remembers nothing about them, and never reacts to, replies to or welcomes them on his own), `/forgetme` (deletes everything he holds from them) and `/mymemory` (to see what he holds and delete it piece by piece).';
+  + 'Members can opt out at any time: `/quiet` (he keeps nothing from them, and never reacts to, replies to or welcomes them on his own), `/forgetme` (deletes everything he holds from them) and `/mymemory` (to see what he holds and delete it piece by piece).';
 const ADMIN_STATUS_NOTE = `New members are sent a private message about this, and a reminder every ${REMIND_DAYS} days.`;
 
 const STOPPED_TEXT = 'Done. I will not remind you about this again. The commands above keep working whenever you want them.';
 // Said instead when there is no record of them to mark: `/forgetme` deletes it, and a stop that is not recorded would be a promise nothing keeps.
 const NOTHING_TO_STOP_TEXT = 'I do not hold a reminder for you in any server (`/forgetme` deletes them), so there is nothing to stop. '
-  + 'If you join a server where my memory is on, I will send this notice again, once; `/quiet` is what stops that for good.';
+  + `If you join a server where my memory is on, I will send you this notice again, and remind you every ${REMIND_DAYS} days until you press its button; \`/quiet\` is what stops that for good.`;
 // Said instead to someone who ran `/quiet`: that deletes their records too, and it already keeps every notice from them. Pointing them at
 // `/quiet` here would be wrong, since running it again turns the opt-out off.
 const NOTHING_TO_STOP_OPTED_OUT_TEXT = 'I hold no reminder for you, and since you ran `/quiet` I send you no notice, so there is nothing to stop. Running `/quiet` again would undo that.';
 const NOT_STOPPED_TEXT = 'I could not save that just now. Please press the button again in a little while.';
 
-/** Control and formatting characters (line breaks, zero-width and direction marks) are not shown in a name. */
-const HIDDEN = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu;
+/** Control, formatting and private-use characters (line breaks, zero-width and direction marks) are not shown in a name. */
+const HIDDEN = /[\p{Cc}\p{Cf}\p{Co}\p{Zl}\p{Zp}]/gu;
 
 /**
  * A server's name made safe to put in a notice: one line, cut short, and inside a code span, where
@@ -110,12 +110,16 @@ function noticeText({ serverName, reminder = false, stopped = false } = {}) {
     '',
     'I write these down by myself, a few minutes after we talk, and only from messages that mention me or reply to me, with my answers. The AI services that power me read that text. What was said in a channel that not everyone can see, I bring up only in that channel.',
     '',
-    'Admins can read the notes and summaries, and can delete everything I hold for the server. Your own facts are for your eyes only, though an admin can clear them all at once.',
+    'Admins can read the notes and summaries, and can delete everything I hold for the server. No command shows your own facts to anyone but you, though an admin can clear them all at once.',
+    '',
+    'I use what I remember when I answer: your facts when I answer you, and summaries and notes when I answer anyone. Others in the channel can read those answers.',
     '',
     '**It is up to you.** Type these in any channel of the server (only you will see the answers):',
     '- `/mymemory list` shows what I hold about you, and `/mymemory forget` deletes one thing.',
     '- `/forgetme` deletes everything I hold from you, in every server.',
-    '- `/quiet` means I remember nothing about you, and never react to, reply to or welcome you on my own, anywhere (I still answer when you mention me). Run it again to undo it.',
+    '- `/quiet` does that too, and then I keep nothing more from you, and never react to, reply to or welcome you on my own, anywhere (I still answer when you mention me). Run it again to opt back in; what was deleted stays deleted.',
+    '',
+    'Neither of those two reaches what I kept from a chat you were not in, even if it names you: a server admin can delete that.',
     '',
     stopped
       ? 'You asked me, in another server, not to remind you about this, so I will not.'
@@ -136,6 +140,9 @@ function noticePayload(options) {
   };
 }
 
+/** Who is sent no notice whatever else is true: a bot, and someone the server's membership screening still holds back. */
+const ineligible = (member) => Boolean(member.user?.bot || member.pending);
+
 /** Whether an interaction is a press of the button on a notice. */
 const isStopButton = (interaction) => interaction?.isButton?.() === true && interaction.customId === STOP_ID;
 
@@ -146,7 +153,8 @@ const isStopButton = (interaction) => interaction?.isButton?.() === true && inte
  */
 async function handleStopButton(interaction, {
   memory = memoryStore.getMemory(),
-  isOptedOut = (userId) => engagement.getStore().isOptedOut(userId),
+  // While the settings cannot be trusted everybody counts as opted out. That does not mean this person ran `/quiet`, so it is not said of them then.
+  isOptedOut = (userId) => !engagement.getStore().health().problem && memoryStore.defaultIsOptedOut(userId),
   log = console,
 } = {}) {
   let done = false;
@@ -183,7 +191,7 @@ async function handleStopButton(interaction, {
 function createNotifier({
   client,
   memory = memoryStore.getMemory(),
-  isOptedOut = (userId) => engagement.getStore().isOptedOut(userId),
+  isOptedOut = memoryStore.defaultIsOptedOut,
   enabled = memoryStore.isEnabled,
   now = Date.now,
   log = console,
@@ -195,6 +203,12 @@ function createNotifier({
   const skipUntil = new Map(); // `${guildId}:${userId}` -> until when a reminder that could not be sent is left alone
   const complain = createComplainer({ log });
   let sending = false;
+  let inFlight = null;         // the item being sent
+
+  // `/forgetme` or `/quiet` while a notice is on its way: the record of the person is not written back afterwards.
+  memory.onErase(({ userId }) => {
+    if (inFlight !== null && userId === inFlight.userId) inFlight.erased = true;
+  });
 
   const keyOf = ({ guildId, userId }) => `${guildId}:${userId}`;
 
@@ -215,7 +229,10 @@ function createNotifier({
     return at !== undefined && now() - at < REMIND_MS;
   };
 
-  /** Whether this member is due a notice now: never told, or told long enough ago and not asked to stop. null if the server's file cannot be read. */
+  /**
+   * Whether this member is due a notice now: never told, or told long enough ago and not asked to stop.
+   * @returns {{reminder: boolean}|false|null}  false: not due, or tried recently; null: the server's file cannot be read
+   */
   function dueFor(guildId, userId) {
     if (recentlyTried(guildId, userId)) return false;   // tried already, whether or not that could be written down
     const told = memory.noticeFor(guildId, userId);
@@ -235,7 +252,7 @@ function createNotifier({
    */
   function queueIfDue(member, { seenLate = false } = {}) {
     try {
-      if (!enabled() || !member?.id || member.user?.bot || member.pending) return;
+      if (!enabled() || !member?.id || ineligible(member)) return;
       if (seenLate && !joinedRecently(member, now())) return;
       const guildId = guildIdOf(member);
       const userId = String(member.id);
@@ -291,8 +308,9 @@ function createNotifier({
   /** The member to send to: the one who joined, else one this process knows, else one asked for. Null if they have left. */
   async function memberFor(guild, { userId, member }) {
     const cache = guild.members?.cache;
-    // The member who joined waited in the queue: if they have left since, they are not sent a notice for a server they are not in.
-    if (member) return cache && !cache.has(userId) ? null : member;
+    // The member who joined waited in the queue. One who is no longer cached has not necessarily left (a new gateway session
+    // empties the cache), so they are looked up, and only Discord saying there is no such member means they have gone.
+    if (member && (!cache || cache.has(userId))) return member;
     const known = cache?.get(userId);
     if (known) return known;
     try {
@@ -310,6 +328,8 @@ function createNotifier({
     const due = dueFor(guildId, userId);
     if (due === null) return 'unavailable';
     if (due === false) return 'not-needed';
+    // A reminder is only for someone on record. With no record left (`/forgetme` or `/quiet` deleted it while this waited), nothing is sent.
+    if (item.member === null && !due.reminder) return 'not-needed';
     const guild = client.guilds?.cache?.get(guildId);
     if (!guild) return 'no-server';
 
@@ -324,8 +344,9 @@ function createNotifier({
       memory.removeNotice(guildId, userId);   // they have left: nothing to remind
       return 'gone';
     }
-    if (member.user?.bot || member.pending) return 'not-needed';
+    if (ineligible(member)) return 'not-needed';
     if (!wanted(guildId, userId)) return 'not-needed';   // they may have opted out, or an admin switched memory off, while they were looked up
+    if (item.erased && item.member === null) return 'not-needed';   // or had their record deleted
 
     let outcome = 'sent';
     // Asked in another server not to be reminded: the first notice here is still sent, without the promise or the button.
@@ -343,7 +364,7 @@ function createNotifier({
     attempted.delete(keyOf(item));   // so that a key tried again counts as the newest, not as the place it first had in the map
     attempted.set(keyOf(item), now());
     while (attempted.size > maxAttempts) attempted.delete(attempted.keys().next().value);
-    if (isOptedOut(userId)) return outcome;   // they opted out while it was being sent: no record of them is made
+    if (item.erased || isOptedOut(userId)) return outcome;   // they had themselves deleted, or opted out, meanwhile: no record of them is made
     if (!memory.noteNotice(guildId, userId).ok) {
       complain(`note:${guildId}`, `[Memory] Server ${guildId}: could not note that a privacy notice was sent; that member may be sent another.`, now());
     }
@@ -360,6 +381,7 @@ function createNotifier({
     if (!item) return null;
     queued.delete(keyOf(item));
     sending = true;
+    inFlight = item;
     try {
       const outcome = await deliver(item);
       if (SKIPPED_OUTCOMES.has(outcome)) skipUntil.set(keyOf(item), now() + SKIP_MS);
@@ -369,6 +391,7 @@ function createNotifier({
       return 'failed';
     } finally {
       sending = false;
+      inFlight = null;
     }
   }
 

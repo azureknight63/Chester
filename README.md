@@ -250,9 +250,9 @@ unknown channel): after a timeout or a network error the message may be up alrea
 the worse outcome, so it is kept. When the settings are kept on disk (not with `ENGAGEMENT_FILE=off`) the
 record is kept too, beside them in `engagement.welcomed.json`, for a little over three days and for 20,000
 welcomes at most, so that it outlasts a restart; it begins the first time the bot starts with it, and what
-has expired is removed from the file within the hour. Neither `/quiet` nor `/forgetme` erases a member from
-it: their id and the time of their welcome can stay in that file for about three days afterwards (an id and
-a time, nothing else; an opt-out wins anyway: he does not welcome them).
+has expired is removed from the file within the hour. Neither `/quiet` nor `/forgetme` erases a member
+from it: their id and the time of their welcome can stay in that file for about three days afterwards (an id
+and a time, nothing else; after `/quiet` the opt-out wins anyway: he does not welcome them).
 
 *What is said.* Joins are gathered for two minutes and then welcomed together, in **one** message:
 *"Welcome @a, @b and @c! ..."*, followed by a sentence or two in Chesterton's voice. Only the newcomers
@@ -319,7 +319,7 @@ or `LLM_HEALTH_FILE`, at a place inside the repository, add it to `.gitignore` y
 level, channel ids, greeting channel and quiet hours, plus the user ids of members who ran `/quiet`. It
 never holds message text. A blank `ENGAGEMENT_FILE` means the default file, not "off". Beside it, when the
 settings are kept in a file, `engagement.welcomed.json` holds the record of welcomes above (server id, member
-id and time, for a little over three days, including members who have since run `/quiet`); git-ignore it as
+id and time, for a little over three days, including members who have since run `/quiet` or `/forgetme`); git-ignore it as
 you do `engagement.json`.
 
 **If the file goes wrong.** Settings, above all opt-outs, are never silently overwritten:
@@ -390,9 +390,9 @@ Discord refuses the login and the bot stays down (the log says why). `npm run ch
 | --- | --- |
 | `/memory enable enabled:<True\|False>` | Let him keep memories for this server, or stop him (what he holds stays until it expires or is cleared). |
 | `/memory status` | Whether memory is on here, how many notes, facts and summaries he holds, and whether the files are healthy. |
-| `/memory view` | The server notes and summaries he holds, with an id and a date for each, a page at a time (Previous and Next, for ten minutes, for the admin who asked). Members' own facts are shown only to them (but `/memory clear` deletes those too). |
+| `/memory view` | The server notes and summaries he holds, with an id and a date for each, a page at a time (Previous and Next, for ten minutes, for the admin who asked). Members' own facts are shown only to them (but `/memory clear` deletes those too). The words of an entry from a channel you cannot open (or one that no longer exists) are replaced by "said in a channel you cannot see"; its id, kind and date are still shown, so it can be removed. |
 | `/memory remove id:<id>` | Delete one server note or summary by its id (the ids are suggested as you type, to admins only). A member's own fact is not picked out this way: it goes with `/memory clear`, or the member deletes it (the memory store itself refuses it, so no command can get around that). |
-| `/memory clear` | Delete everything he holds for this server (the on/off setting is kept). It asks first: nothing is deleted until the admin who ran it presses "Clear everything" within a minute, and Manage Server is checked again then. |
+| `/memory clear` | Delete everything he holds for this server (the on/off setting is kept). It asks first: nothing is deleted until the admin who ran it presses "Clear everything" within a minute, and Manage Server is checked again then. With nothing stored yet it only says so, and drops any conversation still waiting to be written down. |
 
 **Members are in charge of what is about them.** Anyone can use, in any server:
 
@@ -412,8 +412,9 @@ Memory is only fair if people know about it. So while it is on for a server, **e
 direct message, which only they can see,** that says what he may keep (notes about the server, facts members
 tell him about themselves, and summaries of conversations with him), that he writes these down by himself from
 the messages addressed to him, that the AI providers read that text, that it is kept for 90 days at most and
-for that server only, who can see it (admins can read the notes and summaries and can clear everything; a
-member's own facts are for that member only), and which commands they have: `/mymemory list` and `/mymemory
+for that server only, who can see it (admins can read the notes and summaries and can clear everything; no
+command shows a member's own facts to anyone else), that he uses what he remembers in answers others in the
+channel can read, and which commands they have: `/mymemory list` and `/mymemory
 forget`, `/forgetme` and `/quiet`. It comes again every 90 days, with a **"Don't remind me again"** button
 that stops the reminders in every server (the notice's rules and the commands stay as they are). Admins are
 told all of this when they run `/memory enable`, and `/memory status` repeats it.
@@ -447,7 +448,8 @@ told all of this when they run `/memory enable`, and `/memory status` repeats it
 - **What is kept.** In each server's memory file: the ids of the members he has sent it to, when, and whether
   they asked to stop (at most 5,000 per server, the oldest go first). `/forgetme` and `/quiet` delete a
   person's records in every server, **including the choice not to be reminded**, so after `/forgetme` a
-  server may remind them again (`/quiet` keeps them out of notices altogether); the server's records go
+  server may remind them again (`/quiet` keeps them out of notices altogether); a notice already on its way
+  when they run either is not recorded, and a waiting reminder is not sent; the server's records go
   when he is removed from it, and `/memory clear` leaves them (they are not memories). Otherwise a person
   who asked to stop is not reminded by any server, including ones they join later, and pressing the button
   when nothing is recorded for them says so. Nothing about the person is logged: only counts and server ids.

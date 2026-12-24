@@ -20,7 +20,7 @@ const memoryStore = require('../memoryStore');
 const view = require('../memoryView');
 const { firstLine } = require('../engagementLog');
 const {
-	CONFIRM_TTL_MS, answerPrivately, componentId, withControls, handlePress,
+	CONFIRM, answerPrivately, componentId, withControls, handlePress,
 } = require('../commandReply');
 
 // The actions of its buttons: the third part of a custom id, and the keys of PRESSES.
@@ -53,8 +53,7 @@ const NOT_REMEMBERED = 'Note: this bot is not keeping settings on disk right now
 /** Deletes what Chester remembers about the member. @returns {boolean} whether all of it is gone */
 function forgetMemories(userId) {
 	try {
-		const { failed, listFailed } = memoryStore.getMemory().forgetMember(userId);
-		return failed === 0 && !listFailed;
+		return memoryStore.allForgotten(memoryStore.getMemory().forgetMember(userId));
 	} catch (err) {
 		console.error('[Memory] /quiet could not delete what is remembered:', err);
 		return false;
@@ -65,25 +64,26 @@ function forgetMemories(userId) {
 const askToUndo = (userId) => withControls(UNDO_ASK, [new ActionRowBuilder().addComponents(
 	new ButtonBuilder().setCustomId(componentId('quiet', UNDO, userId)).setLabel('Yes, undo /quiet').setStyle(ButtonStyle.Primary),
 	new ButtonBuilder().setCustomId(componentId('quiet', STAY, userId)).setLabel('No, stay quiet').setStyle(ButtonStyle.Secondary),
-)], CONFIRM_TTL_MS, { once: true });
+)], CONFIRM.ttlMs, CONFIRM);
 
 /** What each button does, by its action (see commandReply.handlePress). Both are answers to a question: the first press uses them up. */
 const PRESSES = {
 	[UNDO]: {
-		ttlMs: CONFIRM_TTL_MS,
-		once: true,
+		...CONFIRM,
 		run: ({ userId }) => {
+			// Once more, while still opted out: what the first attempt did not delete must not come back into use.
+			forgetMemories(userId);
 			engagement.getStore().setOptOut(userId, false);
 			return OPTED_IN;
 		},
 	},
-	[STAY]: { ttlMs: CONFIRM_TTL_MS, once: true, run: () => STAYED },
+	[STAY]: { ...CONFIRM, run: () => STAYED },
 };
 
 module.exports = {
 	data: new SlashCommandBuilder()
 		.setName('quiet')
-		.setDescription('Ask Chester to leave you alone unless you mention him (run again to undo).'),
+		.setDescription('Chester leaves you alone unless you mention him, and permanently deletes what he holds from you.'),
 	async execute(interaction) {
 		return answerPrivately(interaction, () => {
 			const store = engagement.getStore();

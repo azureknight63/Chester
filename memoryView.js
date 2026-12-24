@@ -28,7 +28,7 @@ const MAX_ID_INPUT = 32;
 const CAME_FROM_YOU = 'came from you or from a chat you were in';
 
 /** Said by /forgetme and /quiet: what their promise does not reach. */
-const NAMED_ONLY = 'A summary of a chat you were not in, that only names you, is not covered by this: a server admin can remove it with /memory remove, or clear that server\'s memory with /memory clear.';
+const NAMED_ONLY = 'A note or summary from a chat you were not in, that only names you, is not covered by this: a server admin can remove it with /memory remove, or clear that server\'s memory with /memory clear.';
 
 const CANNOT_READ = 'I cannot read what he holds for this server just now, so I cannot tell you what it is. Please try again later.';
 const CANNOT_CHANGE = 'I could not change that just now, so nothing was changed. Please try again later.';
@@ -54,6 +54,7 @@ const failedText = (readOnly, subcommand) => (readOnly.has(subcommand) ? CANNOT_
  */
 const refusedText = (result, known = {}) => (Object.hasOwn(known, result.reason) ? known[result.reason] : CANNOT_CHANGE);
 
+/** The day of `at` (epoch ms) as 2026-06-01, in UTC. */
 const dayOf = (at) => new Date(at).toISOString().slice(0, 10);
 
 /**
@@ -66,8 +67,10 @@ const dayOf = (at) => new Date(at).toISOString().slice(0, 10);
  * @param {{plain?: boolean, dated?: boolean}} [options]
  */
 function entryHead(e, { plain = false, dated = true } = {}) {
-  const day = dated && Number.isFinite(e.at) ? `, ${plain ? dayOf(e.at) : `<t:${Math.floor(e.at / 1000)}:d>`}` : '';
-  return `${plain ? e.id : `\`${e.id}\``} (${e.kind}${day})`;
+  const id = plain ? e.id : `\`${e.id}\``;
+  if (!dated || !Number.isFinite(e.at)) return `${id} (${e.kind})`;
+  const day = plain ? dayOf(e.at) : `<t:${Math.floor(e.at / 1000)}:d>`;
+  return `${id} (${e.kind}, ${day})`;
 }
 
 /** One line: `id` (kind, date) text. */
@@ -153,6 +156,7 @@ module.exports = {
   privateReply,
   failedText,
   refusedText,
+  dayOf,
   entryHead,
   entryLine,
   entryLabel,

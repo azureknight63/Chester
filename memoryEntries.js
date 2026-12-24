@@ -9,6 +9,9 @@
  * in by `createMemory` so that this file need not require that one). memoryStore.js puts them in the memory
  * `createMemory` returns; the files they change are kept by memoryFiles.js, and what an entry may be is
  * memoryRules.js.
+ *
+ * Whoever holds a copy of what is about to be deleted is told by `createMemory` (memoryStore.js), which wraps
+ * the methods here that delete in bulk (`setOn` off, `clear`, `forgetMember`). A new one needs the same there.
  */
 
 'use strict';
@@ -18,6 +21,10 @@ const {
   KIND, KINDS, ADMIN_KINDS, LIMITS, REASONS, MAX_ID_ATTEMPTS,
   isLive, isValidAbout, cleanEntryText,
 } = require('./memoryRules');
+const { commitEverywhere } = require('./memoryFiles');
+
+/** The most of each kind that a server keeps; for a fact, the most about one member. */
+const KEPT = Object.freeze({ [KIND.NOTE]: LIMITS.notes, [KIND.SUMMARY]: LIMITS.summaries, [KIND.FACT]: LIMITS.factsPerMember });
 
 const copy = (e) => ({ ...e, about: [...e.about] });
 const involves = (e, userId) => e.about.includes(userId);
@@ -52,7 +59,7 @@ const sameEntry = (e, kind, text, about, channel) => e.kind === kind && e.text =
  * @param {(data: import('./memoryFiles').ServerData, userId: string) => boolean} options.forgetNotice   deletes a person's privacy-notice record from a server's data (memoryNoticeRecords.js's); `forgetMember` needs it
  */
 function createEntries({ files, gate, now, isOptedOut, makeId, forgetNotice }) {
-  const { load, commit, knownServerIds } = files;
+  const { load, commit } = files;
 
   function newId(data) {
     for (let i = 0; i < MAX_ID_ATTEMPTS; i++) {
@@ -112,9 +119,7 @@ function createEntries({ files, gate, now, isOptedOut, makeId, forgetNotice }) {
         }
         const entry = { id: newId(data), kind, text: clean, about: people, at: now(), ...(channel === undefined ? {} : { channel }) };
         data.entries.push(entry);
-        if (kind === KIND.NOTE) dropOldest(data, (e) => e.kind === KIND.NOTE, LIMITS.notes);
-        if (kind === KIND.SUMMARY) dropOldest(data, (e) => e.kind === KIND.SUMMARY, LIMITS.summaries);
-        if (kind === KIND.FACT) dropOldest(data, (e) => e.kind === KIND.FACT && involves(e, people[0]), LIMITS.factsPerMember);
+        dropOldest(data, (e) => e.kind === kind && (kind !== KIND.FACT || involves(e, people[0])), KEPT[kind]);
         dropOldest(data, () => true, LIMITS.entriesPerServer);
         return { ok: true, entry: copy(entry), renewed: false };
       });
@@ -138,7 +143,9 @@ function createEntries({ files, gate, now, isOptedOut, makeId, forgetNotice }) {
     /**
      * What may be put in front of the model for a reply: this server's notes and summaries, and the facts about
      * `userIds` (the people in the conversation), newest first, at most `limit`; nothing that lists anyone who has opted out.
-     * Empty unless memory is on, and whenever anything is in doubt. (Later stages decide how it is worded.)
+     * Empty unless memory is on, and whenever anything is in doubt.
+     * This does not look at where an entry came from: a caller that puts these in front of the model must also
+     * apply the channel rule (`mayRepeat` in memoryRecall.js), or a closed channel's words are repeated elsewhere.
      * @returns {import('./memoryRules').MemoryEntry[]}
      */
     recall(guildId, { userIds = [], limit = LIMITS.recall } = {}) {
@@ -198,18 +205,11 @@ function createEntries({ files, gate, now, isOptedOut, makeId, forgetNotice }) {
      */
     forgetMember(userId) {
       const who = String(userId);
-      const { ids, listFailed } = knownServerIds();
-      let removed = 0;
-      let failed = 0;
-      for (const guildId of ids) {
-        const result = commit(guildId, (data) => {
-          forgetNotice(data, who);   // the note of when they were last told goes too: nothing about them is kept
-          return deleteWhere(data, (e) => involves(e, who));
-        });
-        if (result.ok) removed += result.value;
-        else failed += 1;
-      }
-      return { removed, failed, listFailed };
+      const { values, failed, listFailed } = commitEverywhere(files, (data) => {
+        forgetNotice(data, who);   // the note of when they were last told goes too: nothing about them is kept
+        return deleteWhere(data, (e) => involves(e, who));
+      });
+      return { removed: values.reduce((sum, n) => sum + n, 0), failed, listFailed };
     },
   };
 }

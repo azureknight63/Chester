@@ -15,6 +15,7 @@
 
 const { ChannelType, PermissionFlagsBits } = require('discord.js');
 const memoryStore = require('./memoryStore');
+const { dayOf } = require('./memoryView');
 
 const MAX_OWN_FACTS = 5;   // of the LIMITS.recall entries used, at most this many are the caller's own facts
 
@@ -41,8 +42,6 @@ function isOpenToAll(guild, channelId) {
 /** Whether an entry from channel `from` may be used in channel `here`. An entry that does not say where it is from may not. */
 const mayRepeat = (guild, from, here) => Boolean(from) && (from === here || isOpenToAll(guild, from));
 
-const dayOf = (at) => new Date(at).toISOString().slice(0, 10);
-
 /**
  * The block of notes for an answer to `userId` in `channelId`, or '' when there is nothing to use.
  *
@@ -59,11 +58,11 @@ function recallNote({ guild, channelId, userId, callerName, memory = memoryStore
   const usable = memory
     .recall(guild.id, { userIds: [userId], limit: memoryStore.LIMITS.entriesPerServer })
     .filter((e) => mayRepeat(guild, e.channel, channelId));
-  const own = usable.filter((e) => e.kind === 'fact').slice(0, MAX_OWN_FACTS);
-  const others = usable.filter((e) => e.kind !== 'fact').slice(0, memoryStore.LIMITS.recall - own.length);
+  const own = usable.filter((e) => e.kind === memoryStore.KIND.FACT).slice(0, MAX_OWN_FACTS);
+  const others = usable.filter((e) => e.kind !== memoryStore.KIND.FACT).slice(0, memoryStore.LIMITS.recall - own.length);
   const lines = [
     ...own.map((e) => `- About ${callerName}: ${e.text}`),
-    ...others.map((e) => (e.kind === 'summary' ? `- A conversation on ${dayOf(e.at)}: ${e.text}` : `- About this server: ${e.text}`)),
+    ...others.map((e) => (e.kind === memoryStore.KIND.SUMMARY ? `- A conversation on ${dayOf(e.at)}: ${e.text}` : `- About this server: ${e.text}`)),
   ];
   return lines.length === 0 ? '' : [HEADER, ...lines].join('\n');
 }

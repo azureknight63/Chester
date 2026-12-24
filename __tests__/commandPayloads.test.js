@@ -140,16 +140,6 @@ const CASES = {
   'memory: outside a server': () => memCmd({ sub: 'status', inGuild: false }),
   'memory: without Manage Server': () => memCmd({ sub: 'enable', options: { enabled: true }, perms: false }),
   'memory: enable on (real store, operator switch on)': () => memCmd({ sub: 'enable', options: { enabled: true } }),
-  'memory: enable on when this build has every behaviour': async () => {
-    const real = Object.getOwnPropertyDescriptor(memoryStore, 'BEHAVIOURS');
-    const all = Object.fromEntries(Object.entries(real.value).map(([k, v]) => [k, { ...v, available: true }]));
-    Object.defineProperty(memoryStore, 'BEHAVIOURS', { value: all, configurable: true });
-    try {
-      return await memCmd({ sub: 'enable', options: { enabled: true } });
-    } finally {
-      Object.defineProperty(memoryStore, 'BEHAVIOURS', real);
-    }
-  },
   'memory: enable off': () => memCmd({ sub: 'enable', options: { enabled: false } }),
   'memory: enable on while the operator switch is off': () => {
     delete process.env.MEMORY;
@@ -521,21 +511,7 @@ const EXPECTED = {
   'memory: enable on (real store, operator switch on)': {
     replies: [
       {
-        content: 'Done. Chester may now keep memories for this server. A few minutes after people talk with him (by mentioning or replying to him) he writes down, by himself, a short summary, things they told him about themselves and now and then a note about the server, and he draws on these when he answers. What was said in a channel not everyone can see is brought up only in that channel. They expire after 90 days. Members can see and delete theirs with /mymemory, and /forgetme or /quiet removes everything that came from a person. You can see the notes and summaries with /memory view; members\' own facts are shown only to them, but /memory clear deletes those too.\n\nEvery member who joins from now on is sent a private message (a direct message) that explains this and offers `/mymemory`, `/forgetme` and `/quiet`, and again every 90 days unless they press its "Don\'t remind me again" button. People whose messages are closed to bots do not get it, and nor do the people already in the server (except someone who joined in the last 3 days and is first seen after a restart without having had it), so tell them yourself. Members can opt out at any time: `/quiet` (he remembers nothing about them, and never reacts to, replies to or welcomes them on his own), `/forgetme` (deletes everything he holds from them) and `/mymemory` (to see what he holds and delete it piece by piece).',
-        flags: 64,
-        allowedMentions: {
-          parse: [],
-        },
-      },
-    ],
-    replyCalls: 1,
-    rejected: null,
-    logged: [],
-  },
-  'memory: enable on when this build has every behaviour': {
-    replies: [
-      {
-        content: 'Done. Chester may now keep memories for this server. A few minutes after people talk with him (by mentioning or replying to him) he writes down, by himself, a short summary, things they told him about themselves and now and then a note about the server, and he draws on these when he answers. What was said in a channel not everyone can see is brought up only in that channel. They expire after 90 days. Members can see and delete theirs with /mymemory, and /forgetme or /quiet removes everything that came from a person. You can see the notes and summaries with /memory view; members\' own facts are shown only to them, but /memory clear deletes those too.\n\nEvery member who joins from now on is sent a private message (a direct message) that explains this and offers `/mymemory`, `/forgetme` and `/quiet`, and again every 90 days unless they press its "Don\'t remind me again" button. People whose messages are closed to bots do not get it, and nor do the people already in the server (except someone who joined in the last 3 days and is first seen after a restart without having had it), so tell them yourself. Members can opt out at any time: `/quiet` (he remembers nothing about them, and never reacts to, replies to or welcomes them on his own), `/forgetme` (deletes everything he holds from them) and `/mymemory` (to see what he holds and delete it piece by piece).',
+        content: 'Done. Chester may now keep memories for this server. A few minutes after people talk with him (by mentioning or replying to him) he writes down, by himself, a short summary, things they told him about themselves and now and then a note about the server, and he draws on these when he answers. What was said in a channel not everyone can see is brought up only in that channel. They expire after 90 days. Members can see and delete theirs with /mymemory, and /forgetme or /quiet removes everything that came from a person. You can see the notes and summaries with /memory view; members\' own facts are shown only to them, but /memory clear deletes those too.\n\nEvery member who joins from now on is sent a private message (a direct message) that explains this and offers `/mymemory`, `/forgetme` and `/quiet`, and again every 90 days unless they press its "Don\'t remind me again" button. People whose messages are closed to bots do not get it, and nor do the people already in the server (except someone who joined in the last 3 days and is first seen after a restart without having had it), so tell them yourself. Members can opt out at any time: `/quiet` (he keeps nothing from them, and never reacts to, replies to or welcomes them on his own), `/forgetme` (deletes everything he holds from them) and `/mymemory` (to see what he holds and delete it piece by piece).',
         flags: 64,
         allowedMentions: {
           parse: [],
@@ -1203,7 +1179,7 @@ const EXPECTED = {
   'memory: the reply cannot be sent': {
     replies: [
       {
-        content: 'Done. Chester may now keep memories for this server. A few minutes after people talk with him (by mentioning or replying to him) he writes down, by himself, a short summary, things they told him about themselves and now and then a note about the server, and he draws on these when he answers. What was said in a channel not everyone can see is brought up only in that channel. They expire after 90 days. Members can see and delete theirs with /mymemory, and /forgetme or /quiet removes everything that came from a person. You can see the notes and summaries with /memory view; members\' own facts are shown only to them, but /memory clear deletes those too.\n\nEvery member who joins from now on is sent a private message (a direct message) that explains this and offers `/mymemory`, `/forgetme` and `/quiet`, and again every 90 days unless they press its "Don\'t remind me again" button. People whose messages are closed to bots do not get it, and nor do the people already in the server (except someone who joined in the last 3 days and is first seen after a restart without having had it), so tell them yourself. Members can opt out at any time: `/quiet` (he remembers nothing about them, and never reacts to, replies to or welcomes them on his own), `/forgetme` (deletes everything he holds from them) and `/mymemory` (to see what he holds and delete it piece by piece).',
+        content: 'Done. Chester may now keep memories for this server. A few minutes after people talk with him (by mentioning or replying to him) he writes down, by himself, a short summary, things they told him about themselves and now and then a note about the server, and he draws on these when he answers. What was said in a channel not everyone can see is brought up only in that channel. They expire after 90 days. Members can see and delete theirs with /mymemory, and /forgetme or /quiet removes everything that came from a person. You can see the notes and summaries with /memory view; members\' own facts are shown only to them, but /memory clear deletes those too.\n\nEvery member who joins from now on is sent a private message (a direct message) that explains this and offers `/mymemory`, `/forgetme` and `/quiet`, and again every 90 days unless they press its "Don\'t remind me again" button. People whose messages are closed to bots do not get it, and nor do the people already in the server (except someone who joined in the last 3 days and is first seen after a restart without having had it), so tell them yourself. Members can opt out at any time: `/quiet` (he keeps nothing from them, and never reacts to, replies to or welcomes them on his own), `/forgetme` (deletes everything he holds from them) and `/mymemory` (to see what he holds and delete it piece by piece).',
         flags: 64,
         allowedMentions: {
           parse: [],
@@ -1549,7 +1525,7 @@ const EXPECTED = {
   'forgetme: entries deleted': {
     replies: [
       {
-        content: '- Deleted 3 entries that came from you or from chats you were in, in every server.\n- To stop him keeping anything new about you, use /quiet.\n- A summary of a chat you were not in, that only names you, is not covered by this: a server admin can remove it with /memory remove, or clear that server\'s memory with /memory clear.',
+        content: '- Deleted 3 entries that came from you or from chats you were in, in every server.\n- To stop him keeping anything new about you, use /quiet.\n- A note or summary from a chat you were not in, that only names you, is not covered by this: a server admin can remove it with /memory remove, or clear that server\'s memory with /memory clear.',
         flags: 64,
         allowedMentions: {
           parse: [],
@@ -1570,7 +1546,7 @@ const EXPECTED = {
   'forgetme: one entry deleted': {
     replies: [
       {
-        content: '- Deleted 1 entry that came from you or from chats you were in, in every server.\n- To stop him keeping anything new about you, use /quiet.\n- A summary of a chat you were not in, that only names you, is not covered by this: a server admin can remove it with /memory remove, or clear that server\'s memory with /memory clear.',
+        content: '- Deleted 1 entry that came from you or from chats you were in, in every server.\n- To stop him keeping anything new about you, use /quiet.\n- A note or summary from a chat you were not in, that only names you, is not covered by this: a server admin can remove it with /memory remove, or clear that server\'s memory with /memory clear.',
         flags: 64,
         allowedMentions: {
           parse: [],
@@ -1591,7 +1567,7 @@ const EXPECTED = {
   'forgetme: nothing held': {
     replies: [
       {
-        content: '- He held nothing that came from you or from a chat you were in.\n- To stop him keeping anything new about you, use /quiet.\n- A summary of a chat you were not in, that only names you, is not covered by this: a server admin can remove it with /memory remove, or clear that server\'s memory with /memory clear.',
+        content: '- He held nothing that came from you or from a chat you were in.\n- To stop him keeping anything new about you, use /quiet.\n- A note or summary from a chat you were not in, that only names you, is not covered by this: a server admin can remove it with /memory remove, or clear that server\'s memory with /memory clear.',
         flags: 64,
         allowedMentions: {
           parse: [],
@@ -1612,7 +1588,7 @@ const EXPECTED = {
   'forgetme: nothing deleted, one server could not be changed': {
     replies: [
       {
-        content: '- One server\'s memory could not be changed just now, so please run this again later.\n- To stop him keeping anything new about you, use /quiet.\n- A summary of a chat you were not in, that only names you, is not covered by this: a server admin can remove it with /memory remove, or clear that server\'s memory with /memory clear.',
+        content: '- One server\'s memory could not be changed just now, so please run this again later.\n- To stop him keeping anything new about you, use /quiet.\n- A note or summary from a chat you were not in, that only names you, is not covered by this: a server admin can remove it with /memory remove, or clear that server\'s memory with /memory clear.',
         flags: 64,
         allowedMentions: {
           parse: [],
@@ -1633,7 +1609,7 @@ const EXPECTED = {
   'forgetme: some deleted, three servers could not be changed': {
     replies: [
       {
-        content: '- Deleted 2 entries that came from you or from chats you were in, in every server.\n- 3 servers\' memories could not be changed just now, so please run this again later.\n- To stop him keeping anything new about you, use /quiet.\n- A summary of a chat you were not in, that only names you, is not covered by this: a server admin can remove it with /memory remove, or clear that server\'s memory with /memory clear.',
+        content: '- Deleted 2 entries that came from you or from chats you were in.\n- 3 servers\' memories could not be changed just now, so please run this again later.\n- To stop him keeping anything new about you, use /quiet.\n- A note or summary from a chat you were not in, that only names you, is not covered by this: a server admin can remove it with /memory remove, or clear that server\'s memory with /memory clear.',
         flags: 64,
         allowedMentions: {
           parse: [],
@@ -1654,7 +1630,7 @@ const EXPECTED = {
   'forgetme: nothing found but the folder could not be listed': {
     replies: [
       {
-        content: '- I could not look through all the servers\' memories just now, so please run this again later.\n- To stop him keeping anything new about you, use /quiet.\n- A summary of a chat you were not in, that only names you, is not covered by this: a server admin can remove it with /memory remove, or clear that server\'s memory with /memory clear.',
+        content: '- I could not look through all the servers\' memories just now, so please run this again later.\n- To stop him keeping anything new about you, use /quiet.\n- A note or summary from a chat you were not in, that only names you, is not covered by this: a server admin can remove it with /memory remove, or clear that server\'s memory with /memory clear.',
         flags: 64,
         allowedMentions: {
           parse: [],
@@ -1675,7 +1651,7 @@ const EXPECTED = {
   'forgetme: some deleted, failures, and the folder could not be listed': {
     replies: [
       {
-        content: '- Deleted 2 entries that came from you or from chats you were in, in every server.\n- One server\'s memory could not be changed just now, so please run this again later.\n- I could not look through all the servers\' memories just now, so please run this again later.\n- To stop him keeping anything new about you, use /quiet.\n- A summary of a chat you were not in, that only names you, is not covered by this: a server admin can remove it with /memory remove, or clear that server\'s memory with /memory clear.',
+        content: '- Deleted 2 entries that came from you or from chats you were in.\n- One server\'s memory could not be changed just now, so please run this again later.\n- I could not look through all the servers\' memories just now, so please run this again later.\n- To stop him keeping anything new about you, use /quiet.\n- A note or summary from a chat you were not in, that only names you, is not covered by this: a server admin can remove it with /memory remove, or clear that server\'s memory with /memory clear.',
         flags: 64,
         allowedMentions: {
           parse: [],
@@ -1696,7 +1672,7 @@ const EXPECTED = {
   'forgetme: nothing held (real store)': {
     replies: [
       {
-        content: '- He held nothing that came from you or from a chat you were in.\n- To stop him keeping anything new about you, use /quiet.\n- A summary of a chat you were not in, that only names you, is not covered by this: a server admin can remove it with /memory remove, or clear that server\'s memory with /memory clear.',
+        content: '- He held nothing that came from you or from a chat you were in.\n- To stop him keeping anything new about you, use /quiet.\n- A note or summary from a chat you were not in, that only names you, is not covered by this: a server admin can remove it with /memory remove, or clear that server\'s memory with /memory clear.',
         flags: 64,
         allowedMentions: {
           parse: [],
@@ -1723,7 +1699,7 @@ const EXPECTED = {
   'forgetme: the reply cannot be sent': {
     replies: [
       {
-        content: '- He held nothing that came from you or from a chat you were in.\n- To stop him keeping anything new about you, use /quiet.\n- A summary of a chat you were not in, that only names you, is not covered by this: a server admin can remove it with /memory remove, or clear that server\'s memory with /memory clear.',
+        content: '- He held nothing that came from you or from a chat you were in.\n- To stop him keeping anything new about you, use /quiet.\n- A note or summary from a chat you were not in, that only names you, is not covered by this: a server admin can remove it with /memory remove, or clear that server\'s memory with /memory clear.',
         flags: 64,
         allowedMentions: {
           parse: [],
@@ -1757,7 +1733,7 @@ const EXPECTED = {
   'quiet: opts out, everything deleted, settings in memory only': {
     replies: [
       {
-        content: 'Understood. In every server, Chester will no longer react to you, reply to you or greet you on his own, and your messages will not be sent to an AI model for that purpose. He will also remember nothing new about you, and everything he held that came from you or from a chat you were in has been deleted. A summary of a chat you were not in, that only names you, is not covered by this: a server admin can remove it with /memory remove, or clear that server\'s memory with /memory clear. If you mention him he will still answer, since you asked. To answer, he reads the recent messages in that channel, as he always has, and that includes anyone\'s, so this does not hide your messages from a conversation someone else starts with him. Run `/quiet` again to undo this. Note: this bot is not keeping settings on disk right now, so this will be forgotten when it restarts, and you would need to run `/quiet` again.',
+        content: 'Understood. In every server, Chester will no longer react to you, reply to you or greet you on his own, and your messages will not be sent to an AI model for that purpose. He will also remember nothing new about you, and everything he held that came from you or from a chat you were in has been deleted. A note or summary from a chat you were not in, that only names you, is not covered by this: a server admin can remove it with /memory remove, or clear that server\'s memory with /memory clear. If you mention him he will still answer, since you asked. To answer, he reads the recent messages in that channel, as he always has, and that includes anyone\'s, so this does not hide your messages from a conversation someone else starts with him. Run `/quiet` again to undo this. Note: this bot is not keeping settings on disk right now, so this will be forgotten when it restarts, and you would need to run `/quiet` again.',
         flags: 64,
         allowedMentions: { parse: [] },
       },
@@ -1770,7 +1746,7 @@ const EXPECTED = {
   'quiet: opts out, everything deleted, settings saved on disk': {
     replies: [
       {
-        content: 'Understood. In every server, Chester will no longer react to you, reply to you or greet you on his own, and your messages will not be sent to an AI model for that purpose. He will also remember nothing new about you, and everything he held that came from you or from a chat you were in has been deleted. A summary of a chat you were not in, that only names you, is not covered by this: a server admin can remove it with /memory remove, or clear that server\'s memory with /memory clear. If you mention him he will still answer, since you asked. To answer, he reads the recent messages in that channel, as he always has, and that includes anyone\'s, so this does not hide your messages from a conversation someone else starts with him. Run `/quiet` again to undo this.',
+        content: 'Understood. In every server, Chester will no longer react to you, reply to you or greet you on his own, and your messages will not be sent to an AI model for that purpose. He will also remember nothing new about you, and everything he held that came from you or from a chat you were in has been deleted. A note or summary from a chat you were not in, that only names you, is not covered by this: a server admin can remove it with /memory remove, or clear that server\'s memory with /memory clear. If you mention him he will still answer, since you asked. To answer, he reads the recent messages in that channel, as he always has, and that includes anyone\'s, so this does not hide your messages from a conversation someone else starts with him. Run `/quiet` again to undo this.',
         flags: 64,
         allowedMentions: { parse: [] },
       },
@@ -1783,7 +1759,7 @@ const EXPECTED = {
   'quiet: opts out, not everything could be deleted': {
     replies: [
       {
-        content: 'Understood. In every server, Chester will no longer react to you, reply to you or greet you on his own, and your messages will not be sent to an AI model for that purpose. He will also remember nothing new about you and will not use what he already held, but I could not delete all of it just now. Please run `/forgetme` in a little while, and leave `/quiet` as it is until then. A summary of a chat you were not in, that only names you, is not covered by this: a server admin can remove it with /memory remove, or clear that server\'s memory with /memory clear. If you mention him he will still answer, since you asked. To answer, he reads the recent messages in that channel, as he always has, and that includes anyone\'s, so this does not hide your messages from a conversation someone else starts with him. Run `/quiet` again to undo this. Note: this bot is not keeping settings on disk right now, so this will be forgotten when it restarts, and you would need to run `/quiet` again.',
+        content: 'Understood. In every server, Chester will no longer react to you, reply to you or greet you on his own, and your messages will not be sent to an AI model for that purpose. He will also remember nothing new about you and will not use what he already held, but I could not delete all of it just now. Please run `/forgetme` in a little while, and leave `/quiet` as it is until then. A note or summary from a chat you were not in, that only names you, is not covered by this: a server admin can remove it with /memory remove, or clear that server\'s memory with /memory clear. If you mention him he will still answer, since you asked. To answer, he reads the recent messages in that channel, as he always has, and that includes anyone\'s, so this does not hide your messages from a conversation someone else starts with him. Run `/quiet` again to undo this. Note: this bot is not keeping settings on disk right now, so this will be forgotten when it restarts, and you would need to run `/quiet` again.',
         flags: 64,
         allowedMentions: { parse: [] },
       },
@@ -1796,7 +1772,7 @@ const EXPECTED = {
   'quiet: opts out, the folder could not be listed': {
     replies: [
       {
-        content: 'Understood. In every server, Chester will no longer react to you, reply to you or greet you on his own, and your messages will not be sent to an AI model for that purpose. He will also remember nothing new about you and will not use what he already held, but I could not delete all of it just now. Please run `/forgetme` in a little while, and leave `/quiet` as it is until then. A summary of a chat you were not in, that only names you, is not covered by this: a server admin can remove it with /memory remove, or clear that server\'s memory with /memory clear. If you mention him he will still answer, since you asked. To answer, he reads the recent messages in that channel, as he always has, and that includes anyone\'s, so this does not hide your messages from a conversation someone else starts with him. Run `/quiet` again to undo this. Note: this bot is not keeping settings on disk right now, so this will be forgotten when it restarts, and you would need to run `/quiet` again.',
+        content: 'Understood. In every server, Chester will no longer react to you, reply to you or greet you on his own, and your messages will not be sent to an AI model for that purpose. He will also remember nothing new about you and will not use what he already held, but I could not delete all of it just now. Please run `/forgetme` in a little while, and leave `/quiet` as it is until then. A note or summary from a chat you were not in, that only names you, is not covered by this: a server admin can remove it with /memory remove, or clear that server\'s memory with /memory clear. If you mention him he will still answer, since you asked. To answer, he reads the recent messages in that channel, as he always has, and that includes anyone\'s, so this does not hide your messages from a conversation someone else starts with him. Run `/quiet` again to undo this. Note: this bot is not keeping settings on disk right now, so this will be forgotten when it restarts, and you would need to run `/quiet` again.',
         flags: 64,
         allowedMentions: { parse: [] },
       },
@@ -1809,7 +1785,7 @@ const EXPECTED = {
   'quiet: opts out, deleting the memories throws': {
     replies: [
       {
-        content: 'Understood. In every server, Chester will no longer react to you, reply to you or greet you on his own, and your messages will not be sent to an AI model for that purpose. He will also remember nothing new about you and will not use what he already held, but I could not delete all of it just now. Please run `/forgetme` in a little while, and leave `/quiet` as it is until then. A summary of a chat you were not in, that only names you, is not covered by this: a server admin can remove it with /memory remove, or clear that server\'s memory with /memory clear. If you mention him he will still answer, since you asked. To answer, he reads the recent messages in that channel, as he always has, and that includes anyone\'s, so this does not hide your messages from a conversation someone else starts with him. Run `/quiet` again to undo this. Note: this bot is not keeping settings on disk right now, so this will be forgotten when it restarts, and you would need to run `/quiet` again.',
+        content: 'Understood. In every server, Chester will no longer react to you, reply to you or greet you on his own, and your messages will not be sent to an AI model for that purpose. He will also remember nothing new about you and will not use what he already held, but I could not delete all of it just now. Please run `/forgetme` in a little while, and leave `/quiet` as it is until then. A note or summary from a chat you were not in, that only names you, is not covered by this: a server admin can remove it with /memory remove, or clear that server\'s memory with /memory clear. If you mention him he will still answer, since you asked. To answer, he reads the recent messages in that channel, as he always has, and that includes anyone\'s, so this does not hide your messages from a conversation someone else starts with him. Run `/quiet` again to undo this. Note: this bot is not keeping settings on disk right now, so this will be forgotten when it restarts, and you would need to run `/quiet` again.',
         flags: 64,
         allowedMentions: { parse: [] },
       },
@@ -1822,7 +1798,7 @@ const EXPECTED = {
   'quiet: opts out (real stores)': {
     replies: [
       {
-        content: 'Understood. In every server, Chester will no longer react to you, reply to you or greet you on his own, and your messages will not be sent to an AI model for that purpose. He will also remember nothing new about you, and everything he held that came from you or from a chat you were in has been deleted. A summary of a chat you were not in, that only names you, is not covered by this: a server admin can remove it with /memory remove, or clear that server\'s memory with /memory clear. If you mention him he will still answer, since you asked. To answer, he reads the recent messages in that channel, as he always has, and that includes anyone\'s, so this does not hide your messages from a conversation someone else starts with him. Run `/quiet` again to undo this. Note: this bot is not keeping settings on disk right now, so this will be forgotten when it restarts, and you would need to run `/quiet` again.',
+        content: 'Understood. In every server, Chester will no longer react to you, reply to you or greet you on his own, and your messages will not be sent to an AI model for that purpose. He will also remember nothing new about you, and everything he held that came from you or from a chat you were in has been deleted. A note or summary from a chat you were not in, that only names you, is not covered by this: a server admin can remove it with /memory remove, or clear that server\'s memory with /memory clear. If you mention him he will still answer, since you asked. To answer, he reads the recent messages in that channel, as he always has, and that includes anyone\'s, so this does not hide your messages from a conversation someone else starts with him. Run `/quiet` again to undo this. Note: this bot is not keeping settings on disk right now, so this will be forgotten when it restarts, and you would need to run `/quiet` again.',
         flags: 64,
         allowedMentions: { parse: [] },
       },
@@ -1880,7 +1856,7 @@ const EXPECTED = {
   'quiet: the reply cannot be sent': {
     replies: [
       {
-        content: 'Understood. In every server, Chester will no longer react to you, reply to you or greet you on his own, and your messages will not be sent to an AI model for that purpose. He will also remember nothing new about you, and everything he held that came from you or from a chat you were in has been deleted. A summary of a chat you were not in, that only names you, is not covered by this: a server admin can remove it with /memory remove, or clear that server\'s memory with /memory clear. If you mention him he will still answer, since you asked. To answer, he reads the recent messages in that channel, as he always has, and that includes anyone\'s, so this does not hide your messages from a conversation someone else starts with him. Run `/quiet` again to undo this. Note: this bot is not keeping settings on disk right now, so this will be forgotten when it restarts, and you would need to run `/quiet` again.',
+        content: 'Understood. In every server, Chester will no longer react to you, reply to you or greet you on his own, and your messages will not be sent to an AI model for that purpose. He will also remember nothing new about you, and everything he held that came from you or from a chat you were in has been deleted. A note or summary from a chat you were not in, that only names you, is not covered by this: a server admin can remove it with /memory remove, or clear that server\'s memory with /memory clear. If you mention him he will still answer, since you asked. To answer, he reads the recent messages in that channel, as he always has, and that includes anyone\'s, so this does not hide your messages from a conversation someone else starts with him. Run `/quiet` again to undo this. Note: this bot is not keeping settings on disk right now, so this will be forgotten when it restarts, and you would need to run `/quiet` again.',
         flags: 64,
         allowedMentions: { parse: [] },
       },
@@ -2717,7 +2693,7 @@ describe('what memoryView still offers the commands', () => {
   test('every name it had before, and the two failure-text helpers it gained', () => {
     expect(Object.keys(view).sort()).toEqual([
       'ADMIN_CANNOT_REMOVE', 'CANNOT_CHANGE', 'CANNOT_READ', 'CAME_FROM_YOU', 'MAX_MESSAGE_CHARS', 'NAMED_ONLY',
-      'countOf', 'entryLine', 'failedText', 'fit', 'formatEntries', 'privateReply', 'refusedText',
+      'countOf', 'dayOf', 'entryLine', 'failedText', 'fit', 'formatEntries', 'privateReply', 'refusedText',
       'entryLabel', 'pagesOf', 'pageText',   // added with the date markup and the page buttons
       'entryHead', 'firstPage', 'MAX_ID_INPUT',   // added with the controls' scrub: one head for an entry, one pagesOf per listing, one id length
     ].sort());

@@ -3,22 +3,22 @@
  *
  * The rules of the per-server memory that need no files and keep no state: the numbers (how long an
  * entry lives, how many are kept, how long an entry may be, how many due reminders are handed back at a
- * time), the kinds and the reasons a request is refused, what this version of the bot does with memory
- * (`BEHAVIOURS`), the operator's switch, and what a valid entry, a valid privacy-notice record and a valid
- * entry text are (also what is read back from a file: nothing in a file is trusted).
+ * time), the kinds and the reasons a request is refused, the operator's switch, when a deletion counts as
+ * complete, and what a valid entry, a valid privacy-notice record and a valid entry text are (also what is
+ * read back from a file: nothing in a file is trusted).
  *
- * Callers use the constants and `isEnabled` through memoryStore.js, which is the door; the rest of the
- * memory files (memoryFiles.js, memoryEntries.js, memoryNoticeRecords.js) use what else is here (`KIND`,
- * `DAY_MS` and `DUE_NOTICES_LIMIT` among it: they are not exported by the door). See memoryStore.js for the
- * rules the memory as a whole keeps.
+ * Callers use the constants and the small tests (`isEnabled`, `isEntryId`, `allForgotten`) through
+ * memoryStore.js, which is the door; the rest of the memory files (memoryFiles.js, memoryEntries.js,
+ * memoryNoticeRecords.js) use what else is here (`DAY_MS` and `DUE_NOTICES_LIMIT` among it: they are not
+ * exported by the door). See memoryStore.js for the rules the memory as a whole keeps.
  */
 
 'use strict';
 
 const engagement = require('./engagement');
 const judge = require('./engagementJudge');
+const { DAY_MS } = require('./engagementLimits');
 
-const DAY_MS = 24 * 60 * 60_000;
 const TTL_DAYS = 90;
 const TTL_MS = TTL_DAYS * DAY_MS;            // an entry is forgotten this long after it was written
 const REMIND_DAYS = 90;
@@ -30,7 +30,6 @@ const MAX_ID_ATTEMPTS = 10;
 const ID_BYTES = 4;
 const ENTRY_ID_LENGTH = ID_BYTES * 2;        // an entry's id is this many hex digits
 const ENTRY_ID = new RegExp(`^[0-9a-f]{${ENTRY_ID_LENGTH}}$`);
-const ENABLED_VALUES = Object.freeze(['on', '1', 'true', 'yes']);   // as for ENGAGEMENT
 
 /** The kinds of entry, by name (use these, not the words: a misspelt word is a silently wrong comparison). */
 const KIND = Object.freeze({ NOTE: 'note', FACT: 'fact', SUMMARY: 'summary' });
@@ -68,16 +67,6 @@ const REASONS = Object.freeze({
 const UNAVAILABLE = Object.freeze({ ok: false, reason: REASONS.UNAVAILABLE });
 
 /**
- * What this version of the bot does with memory, for the commands to say what is still to come (nothing, now:
- * memoryRecall.js does the first and memoryWriter.js the second). A behaviour that is not built yet is
- * listed here with `available: false`, and the commands then say it is missing.
- */
-const BEHAVIOURS = Object.freeze({
-  recall: Object.freeze({ available: true, name: 'using memories when he answers' }),
-  remember: Object.freeze({ available: true, name: 'writing memories by himself' }),
-});
-
-/**
  * An entry. `about` is everyone whose words went into it (a fact has exactly one person).
  * @typedef {object} MemoryEntry
  * @property {string}   id
@@ -90,12 +79,21 @@ const BEHAVIOURS = Object.freeze({
 
 /** Whether the operator has switched memory on (`MEMORY=on`, also 1, true, yes). */
 function isEnabled(env = process.env) {
-  return ENABLED_VALUES.includes(String(env.MEMORY ?? '').trim().toLowerCase());
+  return engagement.isSwitchedOn(env.MEMORY);   // the same words as for ENGAGEMENT
 }
 
 const SPOILER_OR_CODE_MARKS = /\|\||`/;
 
-const isPlainObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+const { isPlainObject } = engagement;
+
+/** Whether `value` is written as an entry's id is. */
+const isEntryId = (value) => typeof value === 'string' && ENTRY_ID.test(value);
+
+/**
+ * Whether what `forgetMember` answered means everything is gone: every server's file was changed, and the
+ * folder could be listed. Only then may anyone be told that all of it was deleted.
+ */
+const allForgotten = ({ failed, listFailed }) => failed === 0 && !listFailed;
 
 /** Whether an entry is still held at time `t`: it expires `TTL_MS` after it was written. */
 const isLive = (entry, t) => t - entry.at < TTL_MS;
@@ -117,11 +115,13 @@ const isValidAbout = (kind, about) => Array.isArray(about)
  */
 function cleanEntryText(text, kind) {
   if (typeof text !== 'string') return null;
-  const clean = judge.cleanReply(text.replace(/\|\|/g, '').replace(/`/g, "'"), {}, { maxChars: LIMITS.chars[kind] });
+  const reply = (words) => judge.cleanReply(words, {}, { maxChars: LIMITS.chars[kind] });
+  const clean = reply(text.replace(/\|\|/g, '').replace(/`/g, "'"));
   // cleanReply itself removes things (hidden characters, angle brackets, a <think> block) that can bring the two
-  // halves of a mark together again ("|<|"), so the marks are looked for once more: text that has them is
-  // refused, not stored (it would be rejected, and erased, the next time the file was read).
-  return clean !== null && !SPOILER_OR_CODE_MARKS.test(clean) ? clean : null;
+  // halves of a mark, or of a label it takes off, together again ("|<|", "Con{}text:"). Text that still has a mark,
+  // or that another cleaning would change, is refused, not stored (it would be rejected, and erased, the next time
+  // the file was read).
+  return clean !== null && !SPOILER_OR_CODE_MARKS.test(clean) && reply(clean) === clean ? clean : null;
 }
 
 /**
@@ -131,7 +131,7 @@ function cleanEntryText(text, kind) {
  * @param {Function} now  () => epoch milliseconds
  */
 function readEntry(raw, now) {
-  if (!raw || typeof raw !== 'object' || typeof raw.id !== 'string' || !ENTRY_ID.test(raw.id) || !KINDS.includes(raw.kind)) return null;
+  if (!isPlainObject(raw) || !isEntryId(raw.id) || !KINDS.includes(raw.kind)) return null;
   if (!isValidAbout(raw.kind, raw.about) || !Number.isFinite(raw.at) || raw.at > now() + MAX_FUTURE_MS) return null;
   if (cleanEntryText(raw.text, raw.kind) !== raw.text) return null;
   if (raw.channel !== undefined && !engagement.isSnowflake(raw.channel)) return null;
@@ -167,8 +167,9 @@ module.exports = {
   LIMITS,
   REASONS,
   UNAVAILABLE,
-  BEHAVIOURS,
   isEnabled,
+  isEntryId,
+  allForgotten,
   isPlainObject,
   isLive,
   isReminderDue,

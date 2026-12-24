@@ -21,7 +21,6 @@
 
 'use strict';
 
-const engagement = require('./engagement');
 const memoryStore = require('./memoryStore');
 const { extractJson } = require('./engagementJudge');
 const { firstLine } = require('./engagementLog');
@@ -36,7 +35,7 @@ const MAX_NOTES = 1;
 const LLM_OPTIONS = Object.freeze({ max_tokens: 1500, temperature: 0.2 });
 
 // The lengths asked for leave room under the store's limits for a name put in place of a label.
-const { chars } = memoryStore.LIMITS;
+const { KIND, LIMITS: { chars } } = memoryStore;
 const SYSTEM_PROMPT = [
   'You keep the memory of a Discord bot called Chester. Below is what members of one channel said to him. His answers are not shown.',
   'Write down only what would be worth knowing the next time. Answer with one JSON object and nothing else:',
@@ -94,13 +93,13 @@ function entriesFrom(answer, exchanges, channel) {
 
   const entries = [];
   const summary = usable(read.summary);
-  if (summary) entries.push({ kind: 'summary', text: summary, about: everyone, channel });
+  if (summary) entries.push({ kind: KIND.SUMMARY, text: summary, about: everyone, channel });
   const facts = (Array.isArray(read.facts) ? read.facts : [])
     .map((f) => ({ who: everyone[speakerIndex(f?.who)], text: usable(f?.fact) }))
     .filter((f) => f.who && f.text);
-  entries.push(...facts.slice(0, MAX_FACTS).map((f) => ({ kind: 'fact', text: f.text, about: [f.who], channel })));
+  entries.push(...facts.slice(0, MAX_FACTS).map((f) => ({ kind: KIND.FACT, text: f.text, about: [f.who], channel })));
   const notes = (Array.isArray(read.notes) ? read.notes : []).map(usable).filter(Boolean);
-  entries.push(...notes.slice(0, MAX_NOTES).map((text) => ({ kind: 'note', text, about: everyone, channel })));
+  entries.push(...notes.slice(0, MAX_NOTES).map((text) => ({ kind: KIND.NOTE, text, about: everyone, channel })));
   return entries;
 }
 
@@ -128,7 +127,7 @@ function entriesFrom(answer, exchanges, channel) {
 function createMemoryWriter({
   llm,
   memory = memoryStore.getMemory(),
-  isOptedOut = (userId) => engagement.getStore().isOptedOut(userId),
+  isOptedOut = memoryStore.defaultIsOptedOut,
   onLlmCall = () => { },
   log = console,
   now = Date.now,
